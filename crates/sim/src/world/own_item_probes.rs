@@ -266,6 +266,7 @@ fn carried_out() -> (&'static str, Result<String, String>) {
         tag: String::new(),
         tsl: true,
         locked: 0,
+        saber_and_blaster: false,
     };
     let put_on = crate::action::Action::Equip {
         item: id,

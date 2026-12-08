@@ -340,9 +340,10 @@ const JA_OWN: &[(&str, &[&str])] = &[
 /// page says of it then. While a session runs, their rows are greyed and
 /// change nothing. The combat rules' row shows the session's rules
 /// (`ViewModel::session_rules`).
-const FIXED_IN_SESSION: [(&str, &str); 2] = [
+const FIXED_IN_SESSION: [(&str, &str); 3] = [
     (SABER_RULES_KEY, strings::SABER_RULES_FIXED),
     ("game.stance_sets", strings::STANCE_SETS_FIXED),
+    (SABER_AND_BLASTER, strings::SABER_AND_BLASTER_FIXED),
 ];
 
 /// What the page says of `key` while a session runs and keeps it.
@@ -1046,17 +1047,24 @@ pub const CHEAT_RULES: &[(&str, &str)] = &[
 /// or `false`, true while unset.
 pub const SHOW_REPLIES: &str = "game.show_replies";
 
+/// The key of "Lightsaber and blaster" (`sim::Snapshot::saber_and_blaster`):
+/// `true` or `false`, false while unset, so the game plays as KOTOR does
+/// unless the player turns it on.
+pub const SABER_AND_BLASTER: &str = "game.saber_and_blaster";
+
 /// The combat page's rows: the saber rules a session played here plays by,
 /// the three duel options, the hilts KOTOR's single- and double-bladed
 /// lightsabers are drawn with, whether characters use Movie Duels'
-/// stances, and the damage the party and the enemies take. Each one is off
-/// or at its first value while its setting is unset, and the damage rows
-/// at 100%. All nine are kjk's own. KOTOR 2 has no such options. The rows
-/// with choices of Movie Duels' own are greyed or offer fewer values
-/// without it installed (`JA_OWN`). The combat rules' row is greyed while a
-/// session runs (`FIXED_IN_SESSION`). Targeted blocks are switched off, so
-/// the page has no row for them (`Settings::targeted_blocks`).
-const SABERS: [Line; 9] = [
+/// stances, the damage the party and the enemies take, and whether a
+/// character may hold a lightsaber beside a blaster. Each one is off or at
+/// its first value while its setting is unset, and the damage rows at 100%.
+/// All ten are kjk's own. KOTOR 2 has no such options. The rows with
+/// choices of Movie Duels' own are greyed or offer fewer values without it
+/// installed (`JA_OWN`). The combat rules' row and the lightsaber and
+/// blaster row are greyed while a session runs (`FIXED_IN_SESSION`).
+/// Targeted blocks are switched off, so the page has no row for them
+/// (`Settings::targeted_blocks`).
+const SABERS: [Line; 10] = [
     stepped(
         strings::SABER_RULES,
         strings::SABER_RULES_HELP,
@@ -1106,6 +1114,11 @@ const SABERS: [Line; 9] = [
         strings::DAMAGE_ENEMIES_HELP,
         DAMAGE_ENEMIES,
         Values::Percents(&DAMAGE_PERCENTS, DAMAGE_NORMAL),
+    ),
+    ticked_by(
+        SABER_AND_BLASTER,
+        strings::SABER_AND_BLASTER,
+        strings::SABER_AND_BLASTER_HELP,
     ),
 ];
 

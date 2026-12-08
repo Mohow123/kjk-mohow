@@ -166,6 +166,7 @@ const GROUPS: &[Group] = &[
     ("doorway", sim::doorway_probes::probes),
     ("bulks in the games", bulks),
     ("dual pistols", sim::pair_probes::probes),
+    ("lightsaber and blaster", sim::saber_blaster_probes::probes),
     ("tsl effects", sim::effects_probes::probes),
     ("tsl force", sim::force_probes::probes),
     ("force scream", sim::scream_probes::probes),

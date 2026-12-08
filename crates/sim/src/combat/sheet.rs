@@ -932,6 +932,15 @@ impl Sheet {
             .all(|weapon| weapon.is_some_and(|w| matches!(w.delivery, Delivery::Blaster(_))))
     }
 
+    /// A one-handed lightsaber in the right hand and a one-handed blaster in
+    /// the left (`inventory::saber_and_blaster`), the pair a session option
+    /// allows. The lightsaber swings as a single blade, and the blaster
+    /// fires on its own button (`world::firing`).
+    pub fn saber_and_blaster(&self) -> bool {
+        matches!(self.weapons, [Some(right), Some(left)]
+            if crate::inventory::saber_and_blaster(&right, &left))
+    }
+
     /// KOTOR's wield number of what it holds (as reone numbers it,
     /// the digit of its combat clips `c3a2`, `g3r1`, `b7a1`): 1 a stun
     /// baton, 3 a staff or double blade (`TWO_HANDED_MELEE`, a double

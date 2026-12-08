@@ -359,6 +359,7 @@ crates/sim/src/input.rs GRENADE  # bit flag: a command button
 crates/sim/src/input.rs KICK  # bit flag: a held command button
 crates/sim/src/input.rs LAY_MINE  # bit flag: a command button
 crates/sim/src/input.rs MEDPAC  # bit flag: a command button
+crates/sim/src/input.rs OFF_HAND  # bit flag: a held command button
 crates/sim/src/input.rs SABER_STYLE  # bit flag: a command button
 crates/sim/src/input.rs SEATS  # a wire size: the seats a `Seat` can name
 crates/sim/src/input.rs SHIELD  # bit flag: a command button

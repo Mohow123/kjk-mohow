@@ -17,8 +17,8 @@ use crate::combat::passive;
 use crate::combat::sheet::{Sheet, Weapon};
 use crate::inventory::properties::Wearer;
 use crate::inventory::{
-    CREDITS, CRYSTAL, Catalog, Cost, FIRST_ITEM, Held, Item, ItemFacts, PARTY, has_upgrade, pairs,
-    properties, rewear, slots, upgrade_bit,
+    CREDITS, CRYSTAL, Catalog, Cost, FIRST_ITEM, Held, Item, ItemFacts, PARTY, has_upgrade,
+    pairs_in, properties, rewear, slots, upgrade_bit,
 };
 use crate::notice::Notice;
 
@@ -224,6 +224,8 @@ pub(crate) fn wearer(
         locked: view
             .appearance(who)
             .map_or(0, |row| library.locked_slots(row)),
+        // The session's option, which the caller sets (`seat_actions`).
+        saber_and_blaster: false,
     }
 }
 
@@ -1117,7 +1119,8 @@ impl State {
                 {
                     return Err(refused);
                 }
-                // The hands pair (`inventory::pairs`): an off hand takes only
+                // The hands pair (`inventory::pairs_in`, with the session's
+                // lightsaber and blaster option): an off hand takes only
                 // what goes with its main hand's weapon; a main hand's new
                 // weapon sends an off hand that no longer goes with it back.
                 if let Some(&[right, left]) = slots::SETS.iter().find(|set| set.contains(&slot)) {
@@ -1125,12 +1128,16 @@ impl State {
                         let paired = self
                             .held_weapon(catalog, who, right)
                             .zip(facts.weapon)
-                            .is_some_and(|(right, left)| pairs(&right, &left));
+                            .is_some_and(|(right, left)| {
+                                pairs_in(&right, &left, wearer.saber_and_blaster)
+                            });
                         if !paired {
                             return Err(Notice::CannotEquip);
                         }
                     } else if let Some(off) = self.held_weapon(catalog, who, left)
-                        && !facts.weapon.is_some_and(|right| pairs(&right, &off))
+                        && !facts
+                            .weapon
+                            .is_some_and(|right| pairs_in(&right, &off, wearer.saber_and_blaster))
                         && let Some(off) = self.in_slot(who, left)
                     {
                         self.carry(out, off, PARTY);

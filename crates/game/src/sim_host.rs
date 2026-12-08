@@ -841,6 +841,11 @@ struct Authority {
     /// world a save makes in play is set to it again, so it stays the same
     /// for the whole session.
     show_replies: Option<bool>,
+    /// Whether a live session played here lets a lightsaber pair with a
+    /// blaster, taken from the settings when its world was made. A world a
+    /// save makes in play is set to it again, so it stays the same for the
+    /// whole session.
+    saber_and_blaster: Option<bool>,
     slowed: Slowed,
     view_clock: ViewClock,
 }
@@ -1145,6 +1150,16 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
         if let Some(on) = show_replies {
             world.set_show_replies(on);
         }
+        // A live world lets a lightsaber pair with a blaster as the host's
+        // settings choose; a replay keeps its recording's. A headless live
+        // world has no settings and keeps what it has.
+        let saber_and_blaster = app
+            .get_resource::<crate::settings::Settings>()
+            .filter(|_| recording.is_none())
+            .map(|settings| settings.on(ui::screens::options::SABER_AND_BLASTER));
+        if let Some(on) = saber_and_blaster {
+            world.set_saber_and_blaster(on);
+        }
         let last = world.snapshot();
         let source = match recording {
             Some(recording) => Source::Replay {
@@ -1244,6 +1259,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             rules,
             damage_taken,
             show_replies,
+            saber_and_blaster,
             slowed: Slowed::default(),
             view_clock,
         });
@@ -1551,7 +1567,9 @@ pub struct CameraAim(pub [i8; 3]);
 /// chord that is also the attack under the block
 /// (`Actions::feat_under_block`) makes only a blaster's feat attack. What is
 /// in hand is read at most once, and only when the shared button, the stick,
-/// R or the next-feat key needs it.
+/// R or the next-feat key needs it. The mouse's back button (or a
+/// controller's left trigger) fires the left hand's blaster of a character
+/// holding a lightsaber and a blaster (`InHand::saber_and_blaster`).
 pub(crate) fn player_command(
     actions: &Actions,
     look: Look,
@@ -1610,7 +1628,17 @@ pub(crate) fn player_command(
     };
     let mut command = share_button(command, actions.block_shared, || *hand);
     let own_key = held(Action::DuelAltAttack);
-    if (own_key || actions.feat_under_block) && hand.blaster {
+    // A lightsaber in the right hand and a blaster in the left: the fire
+    // key fires the blaster, and takes the alternate attack and Aim that a
+    // controller's left trigger shares with it. [Feat attack] pressed with
+    // it fires the blaster's feat attack instead of throwing the lightsaber.
+    let off_hand = held(Action::FireOffHand) && hand.saber_and_blaster;
+    if off_hand {
+        command.holds |= sim::holds::OFF_HAND;
+        command.holds &= !sim::holds::AIM;
+        command.buttons &= !buttons::ALT_ATTACK;
+    }
+    if (own_key || actions.feat_under_block) && (hand.blaster || off_hand) {
         command.holds |= sim::holds::FEAT;
     } else if own_key {
         // The alternate attack's own key is never the shared button's press.
@@ -1636,6 +1664,11 @@ pub(crate) struct InHand {
     /// (`sim::combat::picks::single_blade`). The next-feat key then cycles
     /// the saber style, as the saber style key does.
     pub single_blade: bool,
+    /// It holds a lightsaber in the right hand and a blaster in the left,
+    /// with the lightsaber out, in a session that allows the pair
+    /// (`sim::Snapshot::saber_and_blaster`). Fire left-hand blaster then
+    /// fires the blaster.
+    pub saber_and_blaster: bool,
 }
 
 impl InHand {
@@ -1659,11 +1692,17 @@ impl InHand {
             let sheet = crate::cast::worn_sheet(last, entity, level);
             (entity.fighter).is_some_and(|f| sim::combat::picks::single_blade(&sheet, f.hand))
         });
+        let saber_and_blaster = last.saber_and_blaster
+            && body.is_some_and(|entity| {
+                let sheet = crate::cast::worn_sheet(last, entity, level);
+                sheet.saber_and_blaster() && entity.fighter.is_some_and(|f| f.hand == 0)
+            });
         InHand {
             rules: last.saber_rules,
             blade: matches!(delivery, Some(Delivery::Saber(_) | Delivery::Melee)),
             blaster: matches!(delivery, Some(Delivery::Blaster(_))),
             single_blade,
+            saber_and_blaster,
         }
     }
 }
@@ -2756,6 +2795,9 @@ fn advance(
                     }
                     if let Some(on) = authority.show_replies.filter(|_| live) {
                         world.set_show_replies(on);
+                    }
+                    if let Some(on) = authority.saber_and_blaster.filter(|_| live) {
+                        world.set_saber_and_blaster(on);
                     }
                     if let Some((rules, targeted)) = authority.rules {
                         world.set_saber_rules(rules);

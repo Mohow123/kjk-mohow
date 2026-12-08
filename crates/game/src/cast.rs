@@ -979,6 +979,12 @@ pub struct Figure {
     /// full too, as far as `LOCK_REACH`.
     locked: bool,
     breath: stance::Breath,
+    /// How far (0 to 1) the left arm is raised to aim the blaster in the
+    /// left hand beside a lightsaber (`sim::Sheet::saber_and_blaster`), from
+    /// the sim's `Shooting::aim`. The legs and the right arm keep the
+    /// lightsaber's stance, and only the left arm turns
+    /// (`aim_pose::off_hand`).
+    off_hand_aim: f32,
     /// What its poses ease over time: its left hand on a lone hilt and a
     /// woman's hips (`Retargeter::pose`).
     eased: Eased,
@@ -1257,6 +1263,7 @@ impl Figure {
             wield: 2,
             launcher: false,
             equipped: false,
+            off_hand_aim: 0.0,
             frames: [None; 2],
             sounded: Default::default(),
             shown_torso: None,
@@ -2187,6 +2194,15 @@ impl Figure {
                     } else {
                         g2.turn(pose, bone, angles);
                     }
+                }
+            }
+        }
+        // The left arm alone raised to aim the blaster beside a lightsaber,
+        // on top of the lightsaber's stance.
+        if self.off_hand_aim > 0.0 {
+            for (name, angles) in aim_pose::off_hand() {
+                if let Some(bone) = g2.bone(name) {
+                    g2.turn(pose, bone, angles.map(|angle| angle * self.off_hand_aim));
                 }
             }
         }
@@ -3606,6 +3622,16 @@ impl Cast {
                 member.figure.wield = held.wield_number();
                 member.figure.launcher = held.gear.has(sim::combat::gear::traits::WRIST_LAUNCHER);
                 member.figure.breath.wield = stance::wield(out, &held, &self.wields);
+                // The left hand's blaster beside a lightsaber, raised as the
+                // sim raises it: its own player's, and the other players'
+                // as the snapshots carry them.
+                let saber_and_blaster = snapshot.saber_and_blaster && held.saber_and_blaster();
+                member.figure.off_hand_aim = entity
+                    .fighter
+                    .filter(|f| saber_and_blaster && f.alive() && f.hand == 0)
+                    .map_or(0.0, |f| {
+                        f.shooting.aim as f32 / sim::combat::specials::Shooting::AIM_FULL as f32
+                    });
                 member.figure.follow(
                     &self.rig,
                     (snapshot.time_ms, snapshot.saber_rules, stances),

@@ -956,7 +956,7 @@ fn wild_deflection_is_free() -> Result<String, String> {
         fighter.saber.on = true;
         fighter.saber.duel.points = 50;
         let fate = crate::world::sabers::duel::bolt_block(
-            true,
+            (true, false),
             &mut fighter,
             &ps,
             &sheet,

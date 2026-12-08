@@ -903,6 +903,15 @@ summary = "The total is then multiplied by {duel.bolts.times[0]:bare} after a br
 source = "docs/SABER-RULES.md 7.2"
 see = "sim::combat::saber::duel::shots::cost"
 
+[bolts.one_hand]
+name = "One-Handed Deflection"
+type = "i32"
+value = 125
+unit = "%"
+summary = "A character who holds a lightsaber in the right hand and a blaster in the left has only one hand on the hilt. Each bolt that character deflects takes {duel.bolts.one_hand:bare}% of the Stamina it would take with a lightsaber alone. The extra cost applies before the Jedi Defense tier and the weapon's deflection bonus lower the total."
+source = "ours: the lightsaber and blaster option, which neither KOTOR game has"
+see = "sim::combat::saber::duel::shots::cost"
+
 [bolts.aimed]
 name = "Aimed Deflection"
 type = "f32"

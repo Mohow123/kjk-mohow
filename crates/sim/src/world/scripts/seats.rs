@@ -2,6 +2,7 @@
 //! answers, and talking to what they use.
 
 use super::*;
+use crate::inventory::properties::Wearer;
 
 /// The players' trading, equipping and item actions (`script::stores`,
 /// `script::items`; whose a member's equipment and items are,
@@ -12,7 +13,7 @@ pub(super) fn seat_actions(
     library: &script::Library,
     view: &View,
     inputs: &crate::input::TickInput,
-    party: &[(crate::input::Seat, ObjectId)],
+    (party, saber_and_blaster): (&[(crate::input::Seat, ObjectId)], bool),
     notices: &mut Vec<(Option<ObjectId>, crate::notice::Notice)>,
     out: &mut Out,
 ) -> (bool, Vec<script::Cast>) {
@@ -36,7 +37,10 @@ pub(super) fn seat_actions(
         }
         let done = match action {
             Action::Equip { .. } | Action::Unequip(_) => {
-                let wearer = script::items::wearer(library, view, state, out, player);
+                let wearer = Wearer {
+                    saber_and_blaster,
+                    ..script::items::wearer(library, view, state, out, player)
+                };
                 state
                     .wear(catalog, out, (player.0, &wearer), action.clone())
                     .inspect(|()| equipped(library, view, state, player, action))
@@ -45,7 +49,10 @@ pub(super) fn seat_actions(
             Action::EquipOn { who, .. } | Action::UnequipFrom { who, .. } => {
                 let (who, wearer) = (
                     ObjectId(*who),
-                    script::items::wearer(library, view, state, out, ObjectId(*who)),
+                    Wearer {
+                        saber_and_blaster,
+                        ..script::items::wearer(library, view, state, out, ObjectId(*who))
+                    },
                 );
                 script::items::may_dress(view, state, *seat, player, who)
                     .and_then(|()| state.wear(catalog, out, (who.0, &wearer), action.clone()))

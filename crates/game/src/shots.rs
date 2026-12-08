@@ -8,6 +8,10 @@
 //!   (`sim::muzzle`, `CalcMuzzlePoint`) along the view; a pistol in each
 //!   hand, one shot for each hand the shot left (`Shooting::hands`), each
 //!   from its own (`sim::hand_muzzle`).
+//! - A blaster in the left hand beside a lightsaber
+//!   (`Sheet::saber_and_blaster`) fires while the torso keeps the
+//!   lightsaber's stance. Its shot is a new `Shooting::fired_at` with the
+//!   left hand's bit, and it leaves the left hand's muzzle.
 //! - A joined player's own shots are found in its predictions, at its own
 //!   time, ahead of the host's snapshots: the flash plays then, and each
 //!   bolt it fired flies from the muzzle at once (`OwnBolt`), as the client
@@ -79,24 +83,41 @@ pub fn shots(
         .flat_map(|entity| {
             let ps = entity.player?;
             let sheet = cast::sheet(entity, &objects);
-            let weapon = cast::weapon(entity, &objects);
+            // A lightsaber in the right hand and a blaster in the left: the
+            // blaster fires while the torso keeps the lightsaber's stance,
+            // so its shot is told by its time (`Shooting::fired_at`), from
+            // the left hand.
+            let mixed = now.saber_and_blaster
+                && sheet.saber_and_blaster()
+                && entity.fighter.is_some_and(|f| f.hand == 0);
+            let weapon = if mixed {
+                sheet.held(1)
+            } else {
+                cast::weapon(entity, &objects)
+            };
             let Delivery::Blaster(blaster) = weapon.delivery else {
                 return None;
             };
-            let torso = ps.torso;
-            if !matches!(torso.anim, Anim::BOTH_ATTACK2 | Anim::BOTH_ATTACK3) {
-                return None;
-            }
             let earlier = cast::entity(before, entity.id)?;
-            let was = earlier.player?.torso;
-            if was.anim == torso.anim && was.flip == torso.flip
-                || threw(entity.fighter.as_ref(), before.time_ms)
-            {
-                return None;
-            }
             let shooting =
                 |e: &sim::EntityState| e.fighter.map_or_else(Default::default, |f| f.shooting);
             let (then, shooting_now) = (shooting(earlier), shooting(entity));
+            if mixed {
+                if shooting_now.fired_at == then.fired_at || shooting_now.hands != 2 {
+                    return None;
+                }
+            } else {
+                let torso = ps.torso;
+                if !matches!(torso.anim, Anim::BOTH_ATTACK2 | Anim::BOTH_ATTACK3) {
+                    return None;
+                }
+                let was = earlier.player?.torso;
+                if was.anim == torso.anim && was.flip == torso.flip
+                    || threw(entity.fighter.as_ref(), before.time_ms)
+                {
+                    return None;
+                }
+            }
             // The special its trigger was under: a charge let go, a burst
             // going, a Sniper Shot steadied.
             let special = Special::of(&sheet, blaster).filter(|special| match special {
@@ -111,13 +132,19 @@ pub fn shots(
                     .into_iter()
                     .filter(|hand| shooting_now.hands & 1 << hand != 0)
                     .collect()
+            } else if mixed {
+                vec![1]
             } else {
                 vec![0]
             };
             let shots: Vec<Shot> = hands
                 .into_iter()
                 .map(|hand| {
-                    let held = if pair { sheet.held(hand) } else { weapon };
+                    let held = if pair || mixed {
+                        sheet.held(hand)
+                    } else {
+                        weapon
+                    };
                     let own = match held.delivery {
                         Delivery::Blaster(own) => own,
                         _ => blaster,

@@ -685,7 +685,8 @@ impl Limit {
 /// subrace, feats, gender, scores, whether it is a main character or
 /// a character a player controls (what `GetIsPC` says) and its tag;
 /// whether TSL's rules are played; and the slots its body has locked
-/// (`slots::locked`'s mask: TSL's one-handed Kreia's off hands).
+/// (`slots::locked`'s mask: TSL's one-handed Kreia's off hands); and
+/// whether the session lets a lightsaber pair with a blaster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wearer {
     pub good_evil: u8,
@@ -699,6 +700,10 @@ pub struct Wearer {
     pub tag: String,
     pub tsl: bool,
     pub locked: u32,
+    /// Whether the session lets a lightsaber in the main hand pair with a
+    /// blaster in the off hand (`Snapshot::saber_and_blaster`,
+    /// `inventory::pairs_in`).
+    pub saber_and_blaster: bool,
 }
 
 /// The talk-table lines a refused equip shows, by the limit refused: K1's

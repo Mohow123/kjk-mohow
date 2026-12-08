@@ -68,17 +68,20 @@ impl Command {
         self.holds |= holds::FEAT;
     }
 
-    /// Whether this command holds an attack: [Attack], [Alt attack], or a
-    /// blaster's [Feat attack].
+    /// Whether this command holds an attack: [Attack], [Alt attack], a
+    /// blaster's [Feat attack], or the left hand's blaster beside a
+    /// lightsaber.
     pub fn attacks(&self) -> bool {
-        self.buttons & (buttons::ATTACK | buttons::ALT_ATTACK) != 0 || self.holds & holds::FEAT != 0
+        self.buttons & (buttons::ATTACK | buttons::ALT_ATTACK) != 0
+            || self.holds & (holds::FEAT | holds::OFF_HAND) != 0
     }
 
     /// Lets go of every attack: [Attack] and [Alt attack], a blaster's
-    /// [Feat attack], and [Aim], which raises the gun.
+    /// [Feat attack], [Aim], which raises the gun, and the left hand's
+    /// blaster beside a lightsaber.
     pub fn drop_attacks(&mut self) {
         self.buttons &= !(buttons::ATTACK | buttons::ALT_ATTACK);
-        self.holds &= !(holds::FEAT | holds::AIM);
+        self.holds &= !(holds::FEAT | holds::AIM | holds::OFF_HAND);
     }
 
     /// Turns this command into a walk. It holds the walking button, and its
@@ -155,6 +158,11 @@ pub mod holds {
     pub const AIM: u8 = 1 << 2;
     /// A blaster's feat attack.
     pub const FEAT: u8 = 1 << 3;
+    /// Fire the blaster in the left hand of a character holding a
+    /// lightsaber in the right (`Sheet::saber_and_blaster`). Held, it fires
+    /// at the blaster's normal rate and raises the left arm to aim. Held
+    /// with [Feat attack], the blaster fires its feat attack.
+    pub const OFF_HAND: u8 = 1 << 4;
 }
 
 /// How many seats there can be: every value of a `Seat`.

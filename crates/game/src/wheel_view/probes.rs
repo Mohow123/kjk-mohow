@@ -634,6 +634,7 @@ fn mine_stops_run() -> Result<String, String> {
             blade: false,
             blaster: false,
             single_blade: false,
+            saber_and_blaster: false,
         };
         let look = crate::sim_host::Look {
             pitch: 0.0,

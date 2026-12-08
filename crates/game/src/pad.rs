@@ -96,17 +96,19 @@ pub(crate) fn names_rb(chord: &str) -> bool {
 /// or down zooms. Tapped, it changes the style as it is let go
 /// (`TAP_ON_ORBIT`).
 ///
-/// The left trigger is both the alternate attack and Aim. LB held with the
+/// The left trigger is the alternate attack, Aim, and the left hand's
+/// blaster beside a lightsaber (`sim_host::player_command`). LB held with the
 /// right trigger is also the saber throw, kata and ranged feat action
 /// (`HELD_UNDER_BLOCK`). The weapon in hand picks which one counts, because
 /// a blaster aims and makes the feat attack, and a blade uses the alternate
 /// attack and attacks while blocking.
-const PAD: [(Action, Chord); 28] = {
+const PAD: [(Action, Chord); 29] = {
     use GamepadButton::*;
     [
         (Action::Attack, alone(RightTrigger2)),
         (Action::AltAttack, alone(LeftTrigger2)),
         (Action::Aim, alone(LeftTrigger2)),
+        (Action::FireOffHand, alone(LeftTrigger2)),
         (Action::DuelAltAttack, shifted(RightTrigger2)),
         (Action::Jump, alone(South)),
         (Action::Crouch, alone(East)),

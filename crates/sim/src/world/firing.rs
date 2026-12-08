@@ -303,7 +303,21 @@ pub(super) fn fire(
             fighter.shooting.lower();
             continue;
         }
-        let weapon = held(&sheet, fighter);
+        // A lightsaber in the right hand and a blaster in the left, in a
+        // session that allows the pair (`Snapshot::saber_and_blaster`), on
+        // a body a seat plays: the blaster fires on its own button
+        // (`holds::OFF_HAND`) and its own timer (`Shooting::off_ms`) while
+        // the lightsaber stays out. A creature's mind never fires it, so a
+        // companion left to its mind fights with the lightsaber alone.
+        let mixed = rules.2
+            && fighter.hand == 0
+            && sheet.saber_and_blaster()
+            && super::played(id.0, avatar, lent);
+        let weapon = if mixed {
+            in_hand(&sheet, fighter, 1)
+        } else {
+            held(&sheet, fighter)
+        };
         // The grenade button takes over from the trigger: a gun's timer
         // runs out (a blade's runs in its own step) and the charge begins.
         let readying = throwing
@@ -313,7 +327,9 @@ pub(super) fn fire(
                 .next(&usable, |u| u == items::Use::Grenade)
                 .is_some();
         if readying || fighter.pack.charging_from.is_some() {
-            if weapon.delivery.ranged() {
+            if mixed {
+                weapons::count_down(&mut fighter.shooting.off_ms, clock.msec);
+            } else if weapon.delivery.ranged() {
                 weapons::count_down(&mut fighter.weapon_wait_ms, clock.msec);
             }
             fighter.shooting.lower();
@@ -338,6 +354,7 @@ pub(super) fn fire(
         // switch is asked for, so it never leaves first.
         let wanted = fighter.last_command.weapon;
         let switching = !pair
+            && !mixed
             && wanted != fighter.hand
             && sheet
                 .weapons
@@ -360,7 +377,16 @@ pub(super) fn fire(
         let paced = (creature && troop.pace_ms > 0).then_some(troop.pace_ms);
         // The aim moves before the trigger, so a shot on the step the gun
         // is fully raised leaves aimed (`specials::pull` reads it).
-        raise_to_aim(fighter, &sheet, creature, clock.time_ms, clock.msec);
+        // The left arm comes up to aim while the left hand's blaster is
+        // fired (`holds::OFF_HAND`) or its feat attack held; the legs and the
+        // right arm keep the lightsaber's stance, so the walk is not slowed.
+        if mixed {
+            let held = fighter.alive()
+                && fighter.last_command.holds & (holds::OFF_HAND | holds::FEAT) != 0;
+            fighter.shooting.aim_step(held, clock.msec);
+        } else {
+            raise_to_aim(fighter, &sheet, creature, clock.time_ms, clock.msec);
+        }
         // A scene's attacker (`CutsceneAttack`, a passive attack) fires the
         // script's shots, and a gunner with a blow decided for it (an
         // assured one) that blow's: what they do is the script's (`fly`),
@@ -385,8 +411,15 @@ pub(super) fn fire(
                     as u32
             }
         });
+        // Beside a lightsaber, [Attack] swings the lightsaber, and the left
+        // hand's blaster fires on its own button.
+        let fire = if mixed {
+            fighter.alive() && fighter.last_command.holds & holds::OFF_HAND != 0
+        } else {
+            pressed(buttons::ATTACK)
+        };
         let trigger = specials::Trigger {
-            attack: pressed(buttons::ATTACK) && !feat,
+            attack: fire && !feat,
             alt: feat,
             now: clock.time_ms,
             msec: clock.msec,
@@ -417,18 +450,31 @@ pub(super) fn fire(
             );
             [0, 1].map(|hand| shots[usize::from(hand)].map(|shot| (shot, hand)))
         } else {
+            // The left hand's blaster beside a lightsaber runs on the left
+            // gun's own timer; the lightsaber's swings keep
+            // `Fighter::weapon_wait_ms`.
+            let mut off_ms = fighter.shooting.off_ms;
+            let timer = if mixed {
+                &mut off_ms
+            } else {
+                &mut fighter.weapon_wait_ms
+            };
             let shot = specials::pull(
                 &mut fighter.shooting,
-                &mut fighter.weapon_wait_ms,
+                timer,
                 &mut pool,
                 special,
                 bar.cost,
                 trigger,
             );
-            if shot.is_some() {
-                fighter.shooting.hands = 1 << fighter.hand.min(1);
+            if mixed {
+                fighter.shooting.off_ms = off_ms;
             }
-            [shot.map(|shot| (shot, fighter.hand)), None]
+            let hand = if mixed { 1 } else { fighter.hand };
+            if shot.is_some() {
+                fighter.shooting.hands = 1 << hand.min(1);
+            }
+            [shot.map(|shot| (shot, hand)), None]
         };
         bar.settle(fighter, pool);
         // The spread and kick the crosshair showed for this step: both guns
@@ -474,14 +520,16 @@ pub(super) fn fire(
             fighter.covert.attacked(clock.time_ms);
             // Attacking shows a mind-tricking character again (JA).
             fighter.force.tricked = 0;
-            if !std::mem::replace(&mut torso_started, true) {
+            // Beside a lightsaber the torso keeps the lightsaber's stance: the
+            // view finds the left hand's shot by `Shooting::fired_at`.
+            if !mixed && !std::mem::replace(&mut torso_started, true) {
                 let anim = motion::gun_shot(weapon.one_handed());
                 let shown = sent.0.get(&id.0).copied().unwrap_or(player.0.torso.anim);
                 motion::begin_torso(&mut player.0, &level.0.anims, anim, shown);
             }
             let ps = &player.0;
             let eye = mind::eye(ps);
-            let muzzle = hand_muzzle(ps, spec.muzzle, if pair { hand } else { 0 });
+            let muzzle = hand_muzzle(ps, spec.muzzle, if pair || mixed { hand } else { 0 });
             let share = (1000 / u16::from(spec.shards.max(1))).max(1);
             // A player's shot meets the others as it saw them (I25, C18).
             let view = match avatar {

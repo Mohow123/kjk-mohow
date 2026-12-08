@@ -1803,6 +1803,9 @@ pub struct Hold {
     /// hand whatever the right does, as reone hangs the left slot's model
     /// on `lhand` whatever it wields (the wield is the right hand's: fists).
     pub left_only: bool,
+    /// A lightsaber in the right hand and a blaster in the left
+    /// (`Sheet::saber_and_blaster`): both out, the blaster in the left hand.
+    pub saber_and_blaster: bool,
 }
 
 impl Hold {
@@ -1812,6 +1815,7 @@ impl Hold {
             dual: kit.blade(0).is_some() && kit.blade(1).is_some(),
             pair: sheet.pistol_pair(),
             left_only: sheet.weapons[0].is_none() && sheet.weapons[1].is_some(),
+            saber_and_blaster: sheet.saber_and_blaster(),
         }
     }
 
@@ -1828,7 +1832,7 @@ impl Hold {
         hidden: Hide,
     ) -> (Place, bool) {
         let resting = held && !lowering && out == 0 && rest && (self.left_only || !armed);
-        let in_hand = self.dual || self.pair || slot == out || resting;
+        let in_hand = self.dual || self.pair || self.saber_and_blaster || slot == out || resting;
         (place(hidden, in_hand, held), resting)
     }
 }
@@ -1896,12 +1900,17 @@ impl Wielded {
     ) -> Wielded {
         let kit = Kit::of(sheet);
         let hold = Hold::of(sheet);
-        let Hold { dual, pair, .. } = hold;
+        let Hold {
+            dual,
+            pair,
+            saber_and_blaster,
+            ..
+        } = hold;
         let mut arms = arms.map(Some);
         let mut unhung = [None, None];
         let slots = std::array::from_fn(|slot| {
             let armed = arms[slot].take().flatten()?;
-            let side = usize::from((dual || pair) && slot == 1);
+            let side = usize::from((dual || pair || saber_and_blaster) && slot == 1);
             let Some((hand, local)) = hands.held[side] else {
                 hide(commands, armed.root);
                 unhung[slot] = Some(armed);
@@ -2045,9 +2054,16 @@ impl Wielded {
     }
 
     /// The guns its shots leave, by the hand a shot names
-    /// (`Shooting::hands`): a pair's right and left; else the gun in the
-    /// hand out first.
+    /// (`Shooting::hands`): a pair's right and left; beside a lightsaber,
+    /// the blaster in the left hand second; else the gun in the hand out
+    /// first.
     pub fn guns(&self) -> [Option<(Entity, Vec3)>; 2] {
+        if self.hold.saber_and_blaster && self.out == 0 {
+            let left = self.slots[1]
+                .as_ref()
+                .and_then(|wield| Some((wield.root, wield.gun.as_ref()?.muzzle)));
+            return [None, left];
+        }
         if !self.hold.pair {
             return [self.gun(), None];
         }
@@ -2446,6 +2462,7 @@ pub fn view_probes() -> sim::probe::Checks {
             dual: false,
             pair: false,
             left_only,
+            saber_and_blaster: false,
         };
         hold.place((1, 0), (true, true, false, true), Hide::None)
     };

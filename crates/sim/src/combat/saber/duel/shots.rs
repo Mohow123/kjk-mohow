@@ -23,6 +23,9 @@ pub struct Blocker {
     pub pair: bool,
     /// Block and attack held `perfect::HELD_LONG_MS` or more.
     pub held_long: bool,
+    /// A lightsaber in the right hand and a blaster in the left
+    /// (`inventory::saber_and_blaster`): one hand on the hilt.
+    pub one_hand: bool,
 }
 
 /// Whether `fighter` holds a lit lightsaber in hand that is not thrown, as
@@ -41,7 +44,8 @@ pub fn deflects(kit: &Kit, fighter: &Fighter) -> bool {
 
 /// What turning a bolt costs (`docs/SABER-RULES.md` 7.2): the base, more
 /// by how the blocker moves, then multiplied; twice that aimed back at its
-/// shooter; rounded down.
+/// shooter; `bolts::ONE_HAND` percent of that with a blaster in the other
+/// hand; rounded down.
 pub fn cost(blocker: &Blocker, aimed: bool) -> i32 {
     let [speed, run, air, walk] = bolts::ADDS;
     let [broken, kicking, running, airborne, air_pair, held] = bolts::TIMES;
@@ -70,6 +74,9 @@ pub fn cost(blocker: &Blocker, aimed: bool) -> i32 {
     }
     if aimed {
         cost *= bolts::AIMED;
+    }
+    if blocker.one_hand {
+        cost *= bolts::ONE_HAND as f32 / 100.0;
     }
     cost as i32
 }

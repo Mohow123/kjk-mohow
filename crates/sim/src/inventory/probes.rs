@@ -276,6 +276,7 @@ fn limits() -> Checks {
         tag: String::new(),
         tsl,
         locked: 0,
+        saber_and_blaster: false,
     };
     let light_only = [Limit::Side(sides::LIGHT)];
     let all = [Limit::Side(sides::ALL)];
