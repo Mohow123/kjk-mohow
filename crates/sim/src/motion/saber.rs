@@ -220,6 +220,15 @@ impl Move<'_, '_> {
         kick || (!arms.rules.duel() && self.alternate_held())
     }
 
+    /// Whether the left hand's blaster beside the lightsaber is being fired
+    /// (`holds::OFF_HAND`) or its feat attack held: the block drops for as
+    /// long as it is, and comes back once it is let go.
+    fn firing_off_hand(&self, arms: &Arms) -> bool {
+        self.cmd.holds & (holds::OFF_HAND | holds::FEAT) != 0
+            && matches!(arms.kit.held(1), crate::combat::saber::Held::Blaster(_))
+            && arms.kit.blade(0).is_some()
+    }
+
     fn jumping(&self) -> bool {
         self.cmd.up > 0 || self.ps.flags & motion_flags::JUMP_PRESSED != 0
     }
@@ -514,7 +523,8 @@ impl Move<'_, '_> {
             || current.kick()
             || roll_playing(self.ps, self.ps.legs.anim)
             || fighter.hp <= duel::LAST_HEALTH
-            || self.cmd.buttons & others != 0;
+            || self.cmd.buttons & others != 0
+            || self.firing_off_hand(arms);
         let hold = duel::Hold {
             blade: saber.thrown.is_none(),
             meter: meter::meter(fighter),

@@ -899,6 +899,16 @@ Running and checking:
     its snapshot, so a module change, a save and a replay keep them too. In
     co-op, the host's values apply. A headless run has no settings and
     plays at 100%.
+  - Lightsaber and blaster (`game.saber_and_blaster`, off): a check box,
+    the last row. When it is on, a character may hold a standard or short
+    lightsaber in the right hand and a one-handed blaster in the left
+    (`sim::inventory::pairs_in`). Neither KOTOR game allows this pair, so
+    it starts off. The choice is fixed for a session, as the combat rules
+    are. The host takes it from the settings when its world is made or
+    loaded from the main menu. While a session runs, the row is greyed. A
+    guest plays by the host's choice, from its snapshots
+    (`Snapshot::saber_and_blaster`). Its description names the keys of
+    Attack, Fire left-hand blaster and the feat attack.
 
   The hilts are read when a run loads. A hilt the install lacks leaves
   KOTOR's, and the run's notes say why. The page's Default button puts all

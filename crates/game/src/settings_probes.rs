@@ -226,6 +226,7 @@ fn aim_command() -> Result<String, String> {
             blade: matches!(hand, Hand::Lightsaber | Hand::Blade),
             blaster: matches!(hand, Hand::Blaster),
             single_blade: false,
+            saber_and_blaster: false,
         };
         let sent = player_command(&actions, look, uses, || in_hand);
         let has = |bits: u8, bit: u8| bits & bit != 0;
@@ -1296,6 +1297,7 @@ fn shared_button() -> Result<String, String> {
         blade,
         blaster: !blade,
         single_blade: false,
+        saber_and_blaster: false,
     };
     // A lightsaber, lit or put away, and a vibroblade are each a blade
     // (`InHand::of`), whether the player moves their own character or the
@@ -1349,6 +1351,7 @@ fn next_feat_style() -> Result<String, String> {
             blade: single_blade,
             blaster: false,
             single_blade,
+            saber_and_blaster: false,
         };
         let sent = player_command(&actions, look, uses, || in_hand);
         sent.buttons & sim::buttons::SABER_STYLE != 0

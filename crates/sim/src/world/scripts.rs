@@ -477,7 +477,11 @@ pub(super) fn scripts(
         Res<LetGo>,
         ResMut<super::traps::Shot>,
     ),
-    (area, mut cheats): (Res<super::Module>, ResMut<super::CheatState>),
+    (area, mut cheats, session_rules): (
+        Res<super::Module>,
+        ResMut<super::CheatState>,
+        Res<super::Rules>,
+    ),
     mut next_id: ResMut<super::NextId>,
     mut streams: ResMut<Streams>,
     mut scripts: ResMut<Scripts>,
@@ -1139,7 +1143,7 @@ pub(super) fn scripts(
         library,
         &view,
         &inputs.0,
-        &seats,
+        (&seats, session_rules.2),
         &mut scripts.notices,
         &mut out,
     );

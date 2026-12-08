@@ -673,9 +673,11 @@ impl Kit {
 
     /// The offence a clash or a lock counts for `style` with `blade`: the
     /// style's level, `styles::DUELING` more with Dueling and one blade
-    /// alone (C8).
+    /// alone (C8). A blaster in the other hand (the lightsaber and blaster
+    /// option) is not alone, as KOTOR's Dueling needs an empty off hand.
     pub fn offence(&self, style: Style, blade: Blade, hand: u8) -> u8 {
-        let alone = self.forced_style(hand).is_none() && !blade.double;
+        let gun_beside = matches!(self.held(1 - hand.min(1)), Held::Blaster(_));
+        let alone = self.forced_style(hand).is_none() && !blade.double && !gun_beside;
         let dueling = if self.dueling > 0 && alone {
             styles::DUELING
         } else {

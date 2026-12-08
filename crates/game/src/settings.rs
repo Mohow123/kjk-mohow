@@ -79,6 +79,11 @@ pub enum Action {
     /// (`sim_host::share_button`), so this key throws the lightsaber there.
     /// Pressed with attack, it starts the kata.
     DuelAltAttack,
+    /// Held: fire the blaster in the left hand of a character holding a
+    /// lightsaber in the right (`sim::holds::OFF_HAND`), in a session that
+    /// allows the pair. With [Feat attack] it fires the blaster's feat
+    /// attack. With anything else in hand it does nothing.
+    FireOffHand,
     /// Put the weapon in hand away (`sim::action::Action::Holster`).
     Holster,
     /// Exchange the weapon sets (`sim::action::Action::SwitchWeapons`).
@@ -165,7 +170,7 @@ pub(crate) const UNBOUND: &str = "none";
 /// Each action: its settings name, its label, its default key or mouse
 /// button (none for an action that has no key until the player binds one),
 /// and whether it is a movement key.
-pub(crate) const ACTIONS: [(Action, &str, &str, Option<Input>, bool); 63] = [
+pub(crate) const ACTIONS: [(Action, &str, &str, Option<Input>, bool); 64] = [
     (
         Action::Forward,
         "forward",
@@ -374,6 +379,13 @@ pub(crate) const ACTIONS: [(Action, &str, &str, Option<Input>, bool); 63] = [
         "duel_alt_attack",
         "Saber throw/kata/ranged feat",
         Some(Input::Key(KeyCode::KeyR)),
+        false,
+    ),
+    (
+        Action::FireOffHand,
+        "fire_off_hand",
+        "Fire left-hand blaster",
+        Some(Input::Mouse(MouseButton::Back)),
         false,
     ),
     (
@@ -1001,7 +1013,7 @@ pub struct Settings {
 /// KOTOR 2 has none, and it starts off. KOTOR 2's feedback options and
 /// their defaults are listed by the Feedback page (`ui::feedback::defaults`). A settings file that
 /// already holds a value for one keeps it.
-const DEFAULTS: [(&str, &str); 44] = [
+const DEFAULTS: [(&str, &str); 45] = [
     ("mouse.sensitivity", "0.50"),
     ("pad.sensitivity", "0.50"),
     ("pad.invert", "false"),
@@ -1045,6 +1057,7 @@ const DEFAULTS: [(&str, &str); 44] = [
     (DUEL_BARS, "false"),
     (DUEL_WARNING, "false"),
     (DUEL_SLOW_MOTION, "true"),
+    (ui::screens::options::SABER_AND_BLASTER, "false"),
     (ui::screens::options::JOIN_TALKS, "true"),
     (ui::screens::options::SHOW_REPLIES, "true"),
     (HILT_SINGLE, ""),
@@ -1179,13 +1192,18 @@ pub(crate) const HOST_ID: &str = "host.id";
 /// Layout 6 added the action bar's slots 7 to 10 on the keys 7, 8, 9 and 0
 /// (`ADDED_SLOTS`). Layout 7 added Aim (`aim_on_alt`, `ADDED_7`). Layout 8
 /// made Feat attack and Saber throw and kata one action (`one_alt_feat`).
-const KEY_LAYOUT: (&str, &str) = ("keys.layout", "8");
+/// Layout 9 added Fire left-hand blaster (`ADDED_9`).
+const KEY_LAYOUT: (&str, &str) = ("keys.layout", "9");
 
 /// The settings' names of the action bar slots that layout 6 added.
 const ADDED_SLOTS: [&str; 4] = ["bar_7", "bar_8", "bar_9", "bar_10"];
 
 /// The settings' names of the actions layout 7 added.
 const ADDED_7: [&str; 1] = ["aim"];
+
+/// The settings' names of the actions layout 9 added: the left hand's
+/// blaster beside a lightsaber.
+const ADDED_9: [&str; 1] = ["fire_off_hand"];
 
 /// The settings' names of the action that layout 8 kept and of the action it
 /// merged into that one: saber throw and kata, and the feat attack.
@@ -1261,6 +1279,7 @@ fn page_keys(page: &str) -> &'static [&'static str] {
             STANCE_SETS,
             DAMAGE_PARTY,
             DAMAGE_ENEMIES,
+            ui::screens::options::SABER_AND_BLASTER,
         ],
         "options_mouse" => &["mouse.sensitivity"],
         "options_controller" => &[
@@ -1912,12 +1931,16 @@ const STICK: [Action; 5] = [
 /// and is the alternate attack otherwise, `sim_host::share_button`). The
 /// weapon in hand also picks between Aim and the actions on the right mouse
 /// button, because a blaster ignores the alternate attack and only a blade
-/// blocks. A rebinding swaps with every other action on the binding asked
-/// for.
-pub(crate) const SHARES: [[Action; 2]; 8] = [
+/// blocks. On a controller, Fire left-hand blaster shares the left trigger
+/// with the alternate attack and Aim: a character holding a lightsaber and
+/// a blaster fires the blaster with it, and anyone else uses it as before.
+/// A rebinding swaps with every other action on the binding asked for.
+pub(crate) const SHARES: [[Action; 2]; 10] = [
     [Action::AltAttack, Action::Block],
     [Action::Aim, Action::AltAttack],
     [Action::Aim, Action::Block],
+    [Action::FireOffHand, Action::AltAttack],
+    [Action::FireOffHand, Action::Aim],
     [Action::SaberStyle, Action::LeaveTalk],
     [Action::SaberStyle, Action::Orbit],
     [Action::Crouch, Action::LeaveTalk],
@@ -2092,6 +2115,7 @@ fn relayout(read: &mut BTreeMap<String, String>) -> bool {
     let placed = |name: &str| {
         (saved < 7 && (ADDED_7.contains(&name) || name == MERGED_8.0))
             || (saved < 8 && ADDED_SLOTS.contains(&name))
+            || (saved < 9 && ADDED_9.contains(&name))
     };
     place_defaults(read, placed, &["key.", "pad."]);
     read.insert(key.into(), layout.into());

@@ -2,6 +2,9 @@
 //! TSL's rules in both games, on the proving ground, no install:
 //! - equipping: a second-set hand takes what its first-set hand takes
 //!   (`inventory::slots::rules`), and nothing else;
+//! - the session's lightsaber and blaster option: a pistol beside a
+//!   lightsaber is refused while it is off and worn while it is on, in
+//!   either set, and a pistol beside a sword is refused either way;
 //! - not worn: an item in the second set gives nothing (its weapon is not in
 //!   hand, its guards not in force) until a swap brings it to the first;
 //! - the player's swap (`Action::SwitchWeapons`): the sets exchanged at
@@ -16,7 +19,7 @@
 use super::{Fighting, Id, SimWorld};
 use crate::action::Action;
 use crate::combat::Sheet;
-use crate::combat::sheet::{Blaster, Delivery, Guards, Weapon, build};
+use crate::combat::sheet::{Blaster, Delivery, Guards, SaberShape, Weapon, build};
 use crate::input::{Command, Seat, TickInput};
 use crate::inventory::{Catalog, ItemFacts, PARTY, slots};
 use crate::module::{ObjectKind, Placement};
@@ -41,12 +44,12 @@ const CATALOG: &str = "// 0\nvoid ActionSwitchWeapons();\n// 1\nvoid ActionWait(
 const SWORD_GUARD: i8 = 25;
 
 /// A one-handed weapon of base item `base` (told apart by it) for `slot`,
-/// melee or a pistol.
+/// melee, a lightsaber or a pistol.
 fn weapon(template: &str, base: u16, slot: u8) -> ItemFacts {
-    let delivery = if matches!(template, "blaster" | "pistol") {
-        Delivery::Blaster(Blaster::Pistol)
-    } else {
-        Delivery::Melee
+    let delivery = match template {
+        "blaster" | "pistol" => Delivery::Blaster(Blaster::Pistol),
+        "saber" => Delivery::Saber(SaberShape::Single),
+        _ => Delivery::Melee,
     };
     let held = Weapon {
         base_item: base,
@@ -79,6 +82,7 @@ fn catalog() -> Catalog {
         weapon("blaster", 2, slots::RIGHT_WEAPON),
         weapon("knife", 3, slots::LEFT_WEAPON),
         weapon("pistol", 4, slots::LEFT_WEAPON),
+        weapon("saber", 8, slots::RIGHT_WEAPON),
         ItemFacts {
             slots: 1 << slots::BODY,
             ..super::containers::plain("robe")
@@ -199,7 +203,7 @@ impl Ground {
     /// right then left; "-" for none).
     fn sets(&self, who: u32) -> [&'static str; 4] {
         let state = self.world.script_state();
-        let names = ["sword", "blaster", "knife", "pistol", "staff"];
+        let names = ["sword", "blaster", "knife", "pistol", "staff", "saber"];
         let [[r1, l1], [r2, l2]] = slots::SETS;
         [r1, l1, r2, l2].map(|slot| {
             state
@@ -316,10 +320,13 @@ fn none_in_a_grapple() -> Result<String, String> {
 type Case = fn() -> Result<String, String>;
 
 pub fn probes() -> Checks {
-    let cases: [(&'static str, Case); 10] = [
+    let cases: [(&'static str, Case); 13] = [
         ("none_in_a_grapple", none_in_a_grapple),
         ("set_two_takes_set_one_rules", rules),
         ("hands_pair", hands),
+        ("saber_and_pistol_with_option", saber_and_pistol),
+        ("saber_and_pistol_in_set_two", saber_and_pistol_set_two),
+        ("sword_and_pistol_with_option", sword_and_pistol),
         ("set_two_is_not_worn", not_worn),
         ("player_swap", player_swap),
         ("swap_in_a_fight_takes_a_second", fight_swap),
@@ -360,9 +367,11 @@ fn rules() -> Result<String, String> {
 }
 
 /// The hands pair (`inventory::pairs`): an off hand takes nothing beside an
-/// empty main hand, no pistol beside a sword, a knife; a two-handed staff
-/// sends the knife back; the main hand taken off takes the off hand with
-/// it; and a swap's new hands leave the dev sheet's own left pistol behind.
+/// empty main hand, no pistol beside a sword, nor beside a lightsaber while
+/// the session's lightsaber and blaster option is off (the default), a
+/// knife; a two-handed staff sends the knife back; the main hand taken off
+/// takes the off hand with it; and a swap's new hands leave the dev sheet's
+/// own left pistol behind.
 fn hands() -> Result<String, String> {
     let mut swapped = ground()?;
     let mut ground = ground()?;
@@ -372,13 +381,14 @@ fn hands() -> Result<String, String> {
     };
     let dev = base(&ground.step(&[]), ground.me);
     let me = ground.me;
-    let [sword, knife, pistol, staff] = ground.make(
+    let [sword, knife, pistol, staff, saber] = ground.make(
         PARTY,
         &[
             ("sword", None),
             ("knife", None),
             ("pistol", None),
             ("staff", None),
+            ("saber", None),
         ],
     )[..] else {
         return Err("items not made".into());
@@ -386,6 +396,9 @@ fn hands() -> Result<String, String> {
     let equip = |item, slot| Action::Equip { item, slot };
     ground.step(&[equip(knife, slots::LEFT_WEAPON)]);
     let alone = ground.sets(me);
+    ground.step(&[equip(saber, slots::RIGHT_WEAPON)]);
+    ground.step(&[equip(pistol, slots::LEFT_WEAPON)]);
+    let by_saber = ground.sets(me);
     ground.step(&[equip(sword, slots::RIGHT_WEAPON)]);
     ground.step(&[equip(pistol, slots::LEFT_WEAPON)]);
     let mixed = ground.sets(me);
@@ -403,6 +416,7 @@ fn hands() -> Result<String, String> {
     let hands = base(&swapped.step(&[]), swapped.me);
     check(
         alone == ["-"; 4]
+            && by_saber == ["saber", "-", "-", "-"]
             && mixed == ["sword", "-", "-", "-"]
             && pair == ["sword", "knife", "-", "-"]
             && two_handed == ["staff", "-", "-", "-"]
@@ -410,9 +424,81 @@ fn hands() -> Result<String, String> {
             && dev[1].is_some()
             && hands == [Some(1), None],
         format!(
-            "knife alone {alone:?}; pistol by the sword {mixed:?}; knife {pair:?}; staff \
-             {two_handed:?}; main hand off {off:?}; dev hands {dev:?}, swapped {hands:?}"
+            "knife alone {alone:?}; pistol by the saber, option off {by_saber:?}; pistol by the \
+             sword {mixed:?}; knife {pair:?}; staff {two_handed:?}; main hand off {off:?}; dev \
+             hands {dev:?}, swapped {hands:?}"
         ),
+    )
+}
+
+/// With the session's lightsaber and blaster option on, a pistol goes into
+/// the left hand beside a lightsaber in the right. A sword put into the
+/// right hand then sends the pistol back, and the lightsaber put back takes
+/// it again.
+fn saber_and_pistol() -> Result<String, String> {
+    let mut ground = ground()?;
+    ground.world.set_saber_and_blaster(true);
+    let me = ground.me;
+    let [saber, pistol, sword] =
+        ground.make(PARTY, &[("saber", None), ("pistol", None), ("sword", None)])[..]
+    else {
+        return Err("items not made".into());
+    };
+    let equip = |item, slot| Action::Equip { item, slot };
+    ground.step(&[equip(saber, slots::RIGHT_WEAPON)]);
+    ground.step(&[equip(pistol, slots::LEFT_WEAPON)]);
+    let paired = ground.sets(me);
+    ground.step(&[equip(sword, slots::RIGHT_WEAPON)]);
+    let by_sword = ground.sets(me);
+    ground.step(&[equip(saber, slots::RIGHT_WEAPON)]);
+    ground.step(&[equip(pistol, slots::LEFT_WEAPON)]);
+    let again = ground.sets(me);
+    check(
+        paired == ["saber", "pistol", "-", "-"]
+            && by_sword == ["sword", "-", "-", "-"]
+            && again == ["saber", "pistol", "-", "-"],
+        format!("paired {paired:?}; sword in the main hand {by_sword:?}; saber again {again:?}"),
+    )
+}
+
+/// With the option on, the second weapon set takes the same pair (KOTOR 2's
+/// two sets), and a swap brings it to the hands.
+fn saber_and_pistol_set_two() -> Result<String, String> {
+    let mut ground = ground()?;
+    ground.world.set_saber_and_blaster(true);
+    let me = ground.me;
+    let [saber, pistol] = ground.make(PARTY, &[("saber", None), ("pistol", None)])[..] else {
+        return Err("items not made".into());
+    };
+    let equip = |item, slot| Action::Equip { item, slot };
+    ground.step(&[equip(saber, slots::RIGHT_WEAPON_2)]);
+    ground.step(&[equip(pistol, slots::LEFT_WEAPON_2)]);
+    let second = ground.sets(me);
+    ground.step(&[Action::SwitchWeapons]);
+    ground.step(&[]);
+    let swapped = ground.sets(me);
+    check(
+        second == ["-", "-", "saber", "pistol"] && swapped[..2] == ["saber", "pistol"],
+        format!("second set {second:?}; swapped {swapped:?}"),
+    )
+}
+
+/// With the option on, a pistol is still refused beside a sword: only a
+/// lightsaber pairs with a gun.
+fn sword_and_pistol() -> Result<String, String> {
+    let mut ground = ground()?;
+    ground.world.set_saber_and_blaster(true);
+    let me = ground.me;
+    let [sword, pistol] = ground.make(PARTY, &[("sword", None), ("pistol", None)])[..] else {
+        return Err("items not made".into());
+    };
+    let equip = |item, slot| Action::Equip { item, slot };
+    ground.step(&[equip(sword, slots::RIGHT_WEAPON)]);
+    ground.step(&[equip(pistol, slots::LEFT_WEAPON)]);
+    let refused = ground.sets(me);
+    check(
+        refused == ["sword", "-", "-", "-"],
+        format!("pistol by the sword with the option on {refused:?}"),
     )
 }
 

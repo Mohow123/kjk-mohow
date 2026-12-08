@@ -1202,11 +1202,41 @@ pub fn dress<'a>(sheet: Sheet, worn: impl IntoIterator<Item = (u8, &'a ItemFacts
 /// beside a pistol, nothing beside a two-handed weapon [verify: the K1
 /// executable's own test].
 pub fn pairs(right: &Weapon, left: &Weapon) -> bool {
+    pairs_in(right, left, false)
+}
+
+/// `pairs`, in a session that lets a lightsaber pair with a blaster when
+/// `saber_and_blaster` is true (`Snapshot::saber_and_blaster`). Then a
+/// one-handed lightsaber (a standard or short one) in the main hand also
+/// takes a one-handed gun in the off hand (`saber_and_blaster`). Neither
+/// KOTOR game allows this pair.
+pub fn pairs_in(right: &Weapon, left: &Weapon, saber_and_blaster: bool) -> bool {
     use crate::combat::sheet::build;
     let single = |weapon: &Weapon| {
         weapon.build & build::ONE_HANDED != 0 && weapon.build & build::DOUBLE == 0
     };
-    single(right) && single(left) && right.delivery.ranged() == left.delivery.ranged()
+    let kotor = single(right) && single(left) && right.delivery.ranged() == left.delivery.ranged();
+    kotor || (saber_and_blaster && self::saber_and_blaster(right, left))
+}
+
+/// Whether `right` is a one-handed lightsaber (a standard or a short
+/// lightsaber, never a double-bladed one) and `left` a one-handed blaster:
+/// the pair the session option allows (`pairs_in`). A sword, a vibroblade
+/// or any other melee weapon beside a gun is not this pair, and neither is
+/// a rifle or any other two-handed gun.
+pub fn saber_and_blaster(right: &Weapon, left: &Weapon) -> bool {
+    use crate::combat::Delivery;
+    use crate::combat::sheet::SaberShape;
+    use crate::combat::sheet::build;
+    let saber = matches!(
+        right.delivery,
+        Delivery::Saber(SaberShape::Single | SaberShape::Short)
+    ) && right.build & build::ONE_HANDED != 0
+        && right.build & build::DOUBLE == 0;
+    let gun = matches!(left.delivery, Delivery::Blaster(_))
+        && left.build & build::ONE_HANDED != 0
+        && left.build & build::DOUBLE == 0;
+    saber && gun
 }
 
 /// `sheet` as wearing `after` instead of `before`: once either hand's item

@@ -817,6 +817,7 @@ pub(crate) fn assemble(
         // The session's rules hold in every module.
         saber_rules: before.saber_rules,
         targeted_blocks: before.targeted_blocks,
+        saber_and_blaster: before.saber_and_blaster,
         damage_taken: before.damage_taken,
         cheats: before.cheats,
         // An arrival is never lost.

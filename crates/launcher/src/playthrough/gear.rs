@@ -67,6 +67,7 @@ pub(super) fn feat_limits_met(
         tag: String::new(),
         tsl: false,
         locked: 0,
+        saber_and_blaster: false,
     };
     may_wear(&of_feats, &wearer).is_ok()
 }

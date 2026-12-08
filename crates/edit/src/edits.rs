@@ -272,6 +272,7 @@ impl Editor<'_> {
             // The editor warns of limits rather than holding to them, and a
             // locked slot is its player's limit only.
             locked: 0,
+            saber_and_blaster: self.save.snapshot.saber_and_blaster,
         }
     }
 }

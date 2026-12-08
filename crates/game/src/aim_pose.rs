@@ -269,6 +269,16 @@ const PAIR: &[(&str, [f32; 3])] = &[
     ("lradius", [-60.0, -25.0, 28.0]),
     ("thoracic", [0.0, 18.0, 0.0]),
 ];
+/// The left arm alone, as a pistol in each hand holds it (`PAIR`): the
+/// blaster in the left hand of a character holding a lightsaber in the
+/// right (`sim::Sheet::saber_and_blaster`). The chest and the right arm keep
+/// the lightsaber's stance.
+pub(crate) fn off_hand() -> impl Iterator<Item = (&'static str, [f32; 3])> {
+    PAIR.iter()
+        .copied()
+        .filter(|(name, _)| name.starts_with('l'))
+}
+
 /// A rifle: the arms are turned toward the shoulder here, and the rifle's
 /// stock is then placed in the shoulder (`asset_ja::rig::Aim::butt`): on
 /// Carth's body the middle of its rear end stands 12 cm in front of the

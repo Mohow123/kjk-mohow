@@ -45,6 +45,7 @@ pub mod stances;
 use std::path::{Path, PathBuf};
 
 pub use diff::{Divergence, diff};
+pub(crate) use duels::{Missing, duel_anims};
 pub use scenario::Scenario;
 
 use record::Trace;

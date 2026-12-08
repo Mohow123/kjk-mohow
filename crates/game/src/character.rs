@@ -446,7 +446,7 @@ fn refusal(assets: &mut GuiAssets, facts: &ItemFacts, wearer: &Wearer) -> Option
     Some(words)
 }
 
-/// Base item `row` as a weapon the hands pair (`sim::inventory::pairs`):
+/// Base item `row` as a weapon the hands pair (`sim::inventory::pairs_in`):
 /// how it delivers and how it is held (`baseitems.2da`); `None` for one
 /// combat does not know as a weapon.
 fn paired_as(assets: &mut GuiAssets, row: u16) -> Option<sim::combat::sheet::Weapon> {
@@ -619,6 +619,9 @@ fn view(
         let row = assets.item_ref(&item.template)?.base_item;
         paired_as(assets, row)
     };
+    // Whether the session lets a lightsaber pair with a blaster
+    // (`Snapshot::saber_and_blaster`, carried by the wearer).
+    let saber_and_blaster = wearer.is_some_and(|wearer| wearer.saber_and_blaster);
     // What each set's main hand holds, for the off hands' lists.
     let mains = sim::inventory::slots::SETS.map(|[right, _]| {
         goods
@@ -645,9 +648,9 @@ fn view(
                     previews(sheet, goods, me, item, catalog, game)
                 }),
                 unpaired: mains.map(|main| {
-                    !main
-                        .zip(off)
-                        .is_some_and(|(main, off)| sim::inventory::pairs(&main, &off))
+                    !main.zip(off).is_some_and(|(main, off)| {
+                        sim::inventory::pairs_in(&main, &off, saber_and_blaster)
+                    })
                 }),
                 ..owned(assets, id, item, bao_dur_met)
             }
@@ -875,6 +878,7 @@ fn members(
             locked: sim::script::body_row(fighter.look, data, persona)
                 .zip(level.and_then(|level| level.scripts()))
                 .map_or(0, |(row, library)| library.locked_slots(row)),
+            saber_and_blaster: snapshot.saber_and_blaster,
         };
         let who = crate::headgear::who(instances.as_ref(), entity);
         // Its bars count the most as effects and worn items leave it.

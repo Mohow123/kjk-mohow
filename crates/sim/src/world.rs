@@ -142,6 +142,8 @@ pub mod reputation_probes;
 pub mod routine_probes;
 #[cfg(feature = "probes")]
 pub mod rows_by_label_probes;
+#[cfg(feature = "probes")]
+pub mod saber_blaster_probes;
 pub(crate) mod sabers;
 mod scene;
 #[cfg(feature = "probes")]
@@ -322,10 +324,15 @@ struct NextId(u32);
 struct SeatsHeld(u8);
 
 /// The rules the blades play by (`Snapshot::saber_rules`), the session's,
-/// and whether the session chose targeted blocks
-/// (`Snapshot::targeted_blocks`).
+/// whether the session chose targeted blocks
+/// (`Snapshot::targeted_blocks`), and whether it lets a character hold a
+/// lightsaber beside a blaster (`Snapshot::saber_and_blaster`).
 #[derive(Resource, Default, Clone, Copy)]
-pub(crate) struct Rules(pub(crate) crate::combat::saber::SaberRules, pub(crate) bool);
+pub(crate) struct Rules(
+    pub(crate) crate::combat::saber::SaberRules,
+    pub(crate) bool,
+    pub(crate) bool,
+);
 
 impl Rules {
     /// Whether targeted blocks apply (`SaberRules::targeted`).
@@ -963,6 +970,21 @@ impl SimWorld {
     /// from its snapshots). A module change and a save keep the choice.
     pub fn set_targeted_blocks(&mut self, on: bool) {
         self.world.resource_mut::<Rules>().1 = on;
+    }
+
+    /// The session lets a character hold a lightsaber in the right hand
+    /// and a blaster in the left from now on when `on` is true (the
+    /// session's choice, on the host: a guest's world takes the host's from
+    /// its snapshots). A module change and a save keep the choice. Neither
+    /// KOTOR game allows this pair, so it is off unless the player turns it
+    /// on (`inventory::pairs_in`).
+    pub fn set_saber_and_blaster(&mut self, on: bool) {
+        self.world.resource_mut::<Rules>().2 = on;
+    }
+
+    /// Whether the session lets a lightsaber pair with a blaster.
+    pub fn saber_and_blaster(&self) -> bool {
+        self.world.resource::<Rules>().2
     }
 
     /// The party and the enemies take `taken` of the normal damage from now

@@ -1,0 +1,10 @@
+# A character may hold a lightsaber in the right hand and a blaster in the
+# left when the session turns the option on, and fire the blaster while the
+# lightsaber is out.
+sim = "a lightsaber in the right hand and a blaster in the left, behind a session option: the blaster fires on its own button and timer, and deflection costs more with one hand on the hilt"
+
+[formats]
+snapshot = "the world keeps whether the session lets a lightsaber pair with a blaster (`Snapshot::saber_and_blaster`)."
+
+[migrations]
+snapshot = "old saves read `saber_and_blaster = false`, so a game saved before this update plays without the pair, as KOTOR does"

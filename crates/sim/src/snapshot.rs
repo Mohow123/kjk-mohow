@@ -1609,6 +1609,10 @@ pub struct Snapshot {
     /// when the game started. It counts only under the Advanced rules
     /// (`SimWorld::targeted`).
     pub targeted_blocks: bool,
+    /// Whether the session lets a character hold a lightsaber in the right
+    /// hand and a blaster in the left, the player's choice. Neither KOTOR
+    /// game allows the pair (`inventory::pairs_in`).
+    pub saber_and_blaster: bool,
     /// In one of the party's bases (`script::party::BASES`), the creatures
     /// of the party table's available companions that stand out of the
     /// party (`Party::waiting_creatures`). The in-game pages show them
@@ -2419,6 +2423,7 @@ impl Snapshot {
         out.u16(self.damage_taken.party());
         out.u16(self.damage_taken.enemies());
         self.cheats.encode(out);
+        out.u8(u8::from(self.saber_and_blaster));
     }
 
     fn encode_tail_cold_parts(&self) -> [Arc<[u8]>; 7] {
@@ -2511,6 +2516,7 @@ impl Snapshot {
             waiting,
             damage_taken,
             cheats,
+            saber_and_blaster,
         ) = if current {
             let lost = read_fixed(&mut input, &0, |input| input.u64(), "lost flag")?;
             let in_combat = decode_bool(&mut input, "in combat flag")?;
@@ -2542,6 +2548,7 @@ impl Snapshot {
             } else {
                 Default::default()
             };
+            let saber_and_blaster = decode_saber_and_blaster(&mut input)?;
             let spawned = Arc::new(decode_spawned(&mut input)?);
             let goods = Arc::new(Goods::decode(&mut input)?);
             let progress = Arc::new(Progress::decode(&mut input)?);
@@ -2576,6 +2583,7 @@ impl Snapshot {
                 waiting,
                 damage_taken,
                 cheats,
+                saber_and_blaster,
             )
         } else {
             let spawned = Arc::new(decode_spawned(&mut input)?);
@@ -2640,6 +2648,7 @@ impl Snapshot {
                 Default::default()
             };
             let cheats = Default::default();
+            let saber_and_blaster = false;
             (
                 spawned,
                 goods,
@@ -2667,6 +2676,7 @@ impl Snapshot {
                 waiting,
                 damage_taken,
                 cheats,
+                saber_and_blaster,
             )
         };
         let stash = match stash {
@@ -2720,6 +2730,7 @@ impl Snapshot {
             waiting,
             damage_taken,
             cheats,
+            saber_and_blaster,
             shared,
             authority,
             next_id,
@@ -3508,6 +3519,21 @@ pub(crate) fn decode_targeted(input: &mut Reader) -> Result<bool, DecodeError> {
         0 => Ok(false),
         1 => Ok(true),
         _ => Err(input.invalid("targeted blocks flag", at)),
+    }
+}
+
+/// Whether the session lets a lightsaber pair with a blaster
+/// (`Snapshot::saber_and_blaster`). A snapshot from before the option reads
+/// it as off, so a game saved before it plays as KOTOR does.
+pub(crate) fn decode_saber_and_blaster(input: &mut Reader) -> Result<bool, DecodeError> {
+    if !input.since(crate::since::snapshot::LIGHTSABER_AND_BLASTER) {
+        return Ok(false);
+    }
+    let at = input.at();
+    match input.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(input.invalid("lightsaber and blaster flag", at)),
     }
 }
 

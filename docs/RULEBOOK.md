@@ -4,7 +4,7 @@
 
 Every number the game's own rules use, and what it does. The game reads these very values: change one in `data/rules/`, build, and the game plays by it. The numbers a game's data holds (a weapon's dice, a power's cost, a feat's row) are the game install's own; `kjk rules` lists them as the game reads them, beside these.
 
-Edition `ff95d6a533f52882`.
+Edition `5787087f597aad1f`.
 
 ## Contents
 
@@ -375,6 +375,16 @@ Recover Mine. A locked door offers Open and Security. The mouse wheel chooses
 which action [Use] does. On a controller, press left or right on the D-pad
 to choose. While a controller is in use, the target's panel shows
 those two buttons beside its actions.
+
+When the Lightsaber and blaster option is on, a character can hold a
+lightsaber in the right hand and a blaster pistol in the left. [Attack]
+swings the lightsaber. Holding [Fire left-hand blaster] fires the blaster at
+its normal rate, and the character raises the left arm to aim while it is
+held. The character cannot block while firing. Pressing [Saber
+throw/kata/ranged feat] while holding [Fire left-hand blaster] fires the
+blaster's feat attack, such as Rapid Shot or Sniper Shot. On a controller,
+the left trigger fires the blaster, and LB with the right trigger fires its
+feat attack while the left trigger is held.
 
 [Draw or holster weapon] takes the weapon in hand, or puts it away.
 [Switch weapons] changes to the other weapon set. [Right hand] and
@@ -12862,6 +12872,12 @@ broken parry **×1.5** · kicking **×1.5** · running player **×2.5** · in th
 The total is then multiplied by 1.5 after a broken parry, by 1.5 while kicking, and by 2.5 for a running player. It is multiplied by 2 in the air, or by 0.5 in the air with two lightsabers. It is multiplied by 2 when block and attack have been held down too long. The result is rounded down.
 
 <sub>Source: docs/SABER-RULES.md 7.2. Code: `sim::combat::saber::duel::shots::cost`.</sub>
+
+<a id="duel-bolts-one-hand"></a>**One-Handed Deflection** = **125%** · `duel.bolts.one_hand`
+
+A character who holds a lightsaber in the right hand and a blaster in the left has only one hand on the hilt. Each bolt that character deflects takes 125% of the Stamina it would take with a lightsaber alone. The extra cost applies before the Jedi Defense tier and the weapon's deflection bonus lower the total.
+
+<sub>Source: ours: the lightsaber and blaster option, which neither KOTOR game has. Code: `sim::combat::saber::duel::shots::cost`.</sub>
 
 <a id="duel-bolts-aimed"></a>**Aimed Deflection** = **×2** · `duel.bolts.aimed`
 

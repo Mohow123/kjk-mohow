@@ -2083,7 +2083,7 @@ fn bare_block(
 /// (`passive::deflect_penalty`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bolt_block(
-    (rules, player): (SaberRules, bool),
+    (rules, player, saber_and_blaster): (SaberRules, bool, bool),
     fighter: &mut Fighter,
     ps: &MotionState,
     sheet: &Sheet,
@@ -2142,7 +2142,7 @@ pub(super) fn bolt_block(
         // where it goes and the pose. A creature's pause before it blocks a
         // blade again still follows JA's bolt level.
         let fate = duel::bolt_block(
-            player,
+            (player, saber_and_blaster),
             fighter,
             ps,
             sheet,

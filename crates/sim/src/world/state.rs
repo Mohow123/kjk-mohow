@@ -197,6 +197,7 @@ impl SimWorld {
             standing: Default::default(),
             saber_rules: Default::default(),
             targeted_blocks: false,
+            saber_and_blaster: false,
             waiting: Vec::new(),
             damage_taken: Default::default(),
             cheats: Default::default(),
@@ -438,6 +439,7 @@ impl SimWorld {
             waiting,
             saber_rules: self.world.resource::<super::Rules>().0,
             targeted_blocks: self.world.resource::<super::Rules>().1,
+            saber_and_blaster: self.world.resource::<super::Rules>().2,
             damage_taken: self.world.resource::<super::DamageTaken>().0,
             cheats: self.world.resource::<super::CheatState>().0,
             shared,
@@ -523,7 +525,11 @@ fn populate_resources(
     });
     world.insert_resource(NextId(snapshot.next_id));
     world.insert_resource(SeatsHeld(snapshot.seats_held));
-    world.insert_resource(super::Rules(snapshot.saber_rules, snapshot.targeted_blocks));
+    world.insert_resource(super::Rules(
+        snapshot.saber_rules,
+        snapshot.targeted_blocks,
+        snapshot.saber_and_blaster,
+    ));
     world.insert_resource(super::DamageTaken(snapshot.damage_taken));
     world.insert_resource(super::CheatState(snapshot.cheats));
     world.insert_resource(Inputs::default());

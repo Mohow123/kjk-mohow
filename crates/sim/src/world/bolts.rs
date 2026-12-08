@@ -217,11 +217,12 @@ pub(super) fn fly(
                     )
             });
             // Its target's rules: JA's in a scene (`saber_rules`).
+            let mixed = rules.2;
             let rules = scene.saber_rules(&talking.0, hold.target, rules.0);
             let fate = saw
                 .then(|| {
                     sabers::bolt_block(
-                        (rules, played[at_target]),
+                        (rules, played[at_target], mixed),
                         &mut fighting.0,
                         &player.0,
                         &sheet,
@@ -330,6 +331,7 @@ pub(super) fn fly(
                     .map_or(0, |by| precise(sheet_of(actors[by].3, actors[by].2), bolt));
                 let (_, avatar, object, sheet, player, fighting) = &mut actors[at_target];
                 let sheet = sheet_of(*sheet, *object);
+                let mixed = rules.2;
                 let rules = scene.saber_rules(&talking.0, target, rules.0);
                 // A blade whose holder cannot defend itself (stunned, held
                 // or knocked down) stops nothing: the bolt lands on the body
@@ -344,7 +346,7 @@ pub(super) fn fly(
                 let fate = (!overwhelmed)
                     .then(|| {
                         sabers::bolt_block(
-                            (rules, played[at_target]),
+                            (rules, played[at_target], mixed),
                             &mut fighting.0,
                             &player.0,
                             &sheet,

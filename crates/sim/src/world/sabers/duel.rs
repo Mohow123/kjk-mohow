@@ -26,7 +26,7 @@ use crate::combat::saber::clash::{self, roll_between};
 use crate::combat::saber::defence::{self, BoltFate};
 use crate::combat::saber::duel::exchange::{self, Guard, Kicked, Side, Took};
 use crate::combat::saber::duel::{self, Pace, aim, meter, shots};
-use crate::combat::saber::{Blocked, Change, Kit, Move, Style, Thrown, kick, moves, power};
+use crate::combat::saber::{Blocked, Change, Held, Kit, Move, Style, Thrown, kick, moves, power};
 use crate::combat::sheet::flags;
 use crate::combat::{Fighter, Sheet};
 use crate::combat::{mind, pace};
@@ -1014,10 +1014,12 @@ impl Step<'_> {
 /// alone), back at the shooter's head (block and attack), a creature's at
 /// the shooter's chest (strayed further by `world::bolts`, `creature_fate`). Its pose by the meter left (`bolts::BANDS`). The
 /// shooter's Precise Shot takes `penalty` off the deflection bonus that
-/// lowers the cost.
+/// lowers the cost. In a session that lets a lightsaber pair with a blaster
+/// (`saber_and_blaster`), a blaster in the other hand makes each deflection
+/// cost `bolts::ONE_HAND` percent (`shots::Blocker::one_hand`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bolt_block(
-    player: bool,
+    (player, saber_and_blaster): (bool, bool),
     fighter: &mut Fighter,
     ps: &MotionState,
     sheet: &Sheet,
@@ -1050,6 +1052,9 @@ pub(crate) fn bolt_block(
         kicking: current.kick(),
         pair: fighter.saber.style == Some(Style::Dual),
         held_long: state.aimed && now >= state.aimed_at + perfect::HELD_LONG_MS,
+        one_hand: saber_and_blaster
+            && kit.blade(fighter.hand).is_some_and(|blade| blade.saber)
+            && matches!(kit.held(1 - fighter.hand.min(1)), Held::Blaster(_)),
     };
     let aimed = player && state.aimed;
     let deflect = crate::world::firing::in_hand(sheet, fighter, fighter.hand).deflect;

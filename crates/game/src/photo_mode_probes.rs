@@ -405,6 +405,7 @@ fn input() -> Result<String, String> {
             blade: true,
             blaster: false,
             single_blade: false,
+            saber_and_blaster: false,
         },
     );
     let empty = command.buttons == 0

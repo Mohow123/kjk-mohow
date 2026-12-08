@@ -33,6 +33,16 @@ which action [Use] does. On a controller, press left or right on the D-pad
 to choose. While a controller is in use, the target's panel shows
 those two buttons beside its actions.
 
+When the Lightsaber and blaster option is on, a character can hold a
+lightsaber in the right hand and a blaster pistol in the left. [Attack]
+swings the lightsaber. Holding [Fire left-hand blaster] fires the blaster at
+its normal rate, and the character raises the left arm to aim while it is
+held. The character cannot block while firing. Pressing [Saber
+throw/kata/ranged feat] while holding [Fire left-hand blaster] fires the
+blaster's feat attack, such as Rapid Shot or Sniper Shot. On a controller,
+the left trigger fires the blaster, and LB with the right trigger fires its
+feat attack while the left trigger is held.
+
 [Draw or holster weapon] takes the weapon in hand, or puts it away.
 [Switch weapons] changes to the other weapon set. [Right hand] and
 [Left hand] choose which hand to use.
