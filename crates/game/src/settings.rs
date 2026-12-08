@@ -1057,7 +1057,7 @@ const DEFAULTS: [(&str, &str); 45] = [
     (DUEL_BARS, "false"),
     (DUEL_WARNING, "false"),
     (DUEL_SLOW_MOTION, "true"),
-    (ui::screens::options::SABER_AND_BLASTER, "false"),
+    (ui::screens::options::SABER_AND_BLASTER, "true"),
     (ui::screens::options::JOIN_TALKS, "true"),
     (ui::screens::options::SHOW_REPLIES, "true"),
     (HILT_SINGLE, ""),

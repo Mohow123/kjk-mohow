@@ -7,4 +7,4 @@ sim = "a lightsaber in the right hand and a blaster in the left, behind a sessio
 snapshot = "the world keeps whether the session lets a lightsaber pair with a blaster (`Snapshot::saber_and_blaster`)."
 
 [migrations]
-snapshot = "old saves read `saber_and_blaster = false`, so a game saved before this update plays without the pair, as KOTOR does"
+snapshot = "old saves read `saber_and_blaster = false`. The game then sets the player's own choice when it loads the save in play, and that choice starts on, so a headless load alone plays without the pair"
