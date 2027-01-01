@@ -32,7 +32,7 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 6. If the chooser disconnects their gamepad, the game pauses and asks for it. If player 2 leaves the game, player 1 becomes the chooser.
 7. A menu that is open when a conversation starts is hidden, and it comes back on the same page afterwards. A store or a container closes instead, because its stock can change during the conversation.
 8. Short lines spoken over play (barks) do not take the whole screen.
-9. A computer terminal opens in the half of the player who uses it, because it works like a menu. Only that player chooses its replies.
+9. A computer terminal opens in the half of the player who uses it, because it works like a menu. Only that player chooses its replies. The other player keeps playing, and a fight near the terminal goes on. If the terminal starts a cutscene, the cutscene takes the whole screen.
 10. The character who started the conversation makes the skill checks, also after a handover. When player 2 started it, a Persuade reply uses the Persuade skill of player 2's character.
 
 The first version is for two players on one computer. Phase 10 adds three and four players later. Splitscreen together with online guests, and a left and right split for two players, are not included.
@@ -209,9 +209,10 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 4. Define what happens when both players act on shared things. Credits and items belong to the party, so the simulation decides in seat order, and the other player's open menu refreshes.
 5. Keep saving, loading, the galaxy map and party selection with player 1. Player 2 sees them greyed.
 6. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
-7. Show shared messages once, and personal messages only in the half of the player they concern.
+7. Show a terminal's security cameras in the half of the player who uses the terminal. That player's view draws from the security camera for as long as the line lasts, and then goes back to the terminal. The room it shows may be far from both characters, so it must be added to the visible rooms. The other player's view does not change.
+8. Show shared messages once, and personal messages only in the half of the player they concern.
 
-**Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
+**Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. One player can use a terminal and watch its security cameras while the other fights. A terminal that starts a cutscene is checked in Phase 7. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
 ### Phase 7. Full-screen conversations and cutscenes
 
@@ -222,7 +223,7 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other.
 6. Let either player skip a movie, and only the chooser skip conversation lines.
 
-**Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, and a conversation that changes the area.
+**Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, a cutscene started from a computer terminal, and a conversation that changes the area.
 
 ### Phase 8. Sound, joining and minigames
 
@@ -296,6 +297,6 @@ The first version that two people can try is the end of Phase 5. It has two play
 - Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
 - The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
 - Everyone is moved to a conversation only for scenes that the game starts. When a player starts one by talking to someone, the other player stays where they are. Player 1's character is moved only when player 1 takes over from player 2 (owner, 2027-01-01).
-- A computer terminal stays in the half of the player who uses it (owner, 2027-01-01).
+- A computer terminal stays in the half of the player who uses it, with its security cameras. Only a cutscene that it starts takes the whole screen (owner, 2027-01-01).
 - Menus leave the world running (owner, 2027-01-01).
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).
