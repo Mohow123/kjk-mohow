@@ -270,7 +270,8 @@ pub fn split_shaders_enabled() -> bool {
 /// precomputed `LightList` category bitmasks are active (`KJK_TILED_LIGHTS=off` disables).
 pub fn tiled_lights_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| env_enabled("KJK_TILED_LIGHTS"))
+    *ENABLED
+        .get_or_init(|| env_enabled("KJK_TILED_LIGHTS") && crate::split_views::asked().is_none())
 }
 
 /// The features a card without ray queries lacks. `KJK_RAYS=off` takes

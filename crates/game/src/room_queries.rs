@@ -152,6 +152,7 @@ impl Plugin for RoomQueriesPlugin {
 
 fn enabled() -> bool {
     std::env::var("KJK_ROOM_QUERIES").as_deref() != Ok("off")
+        && crate::split_views::asked().is_none()
 }
 
 fn auto_bypass_enabled() -> bool {

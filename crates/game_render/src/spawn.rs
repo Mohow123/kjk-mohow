@@ -127,7 +127,10 @@ impl Plugin for ScenePlugin {
                 ),
                 crate::shell::ShellPlugin,
                 kjk_game::heat_haze::HeatHazePlugin,
-                kjk_game::speed_blur::SpeedBlurPlugin,
+                (
+                    kjk_game::speed_blur::SpeedBlurPlugin,
+                    kjk_game::split_views::SplitViewsPlugin,
+                ),
                 kjk_game::temporal::TemporalPlugin,
                 kjk_game::rolloff::RollOffPlugin,
                 crate::own_fx::OwnFxPlugin,

@@ -253,6 +253,11 @@ pub(crate) enum Verb {
         /// measures the frame rate as a run in a window does
         #[arg(long)]
         headless: bool,
+        /// The splitscreen performance test. It runs each scene three
+        /// times, drawn as one view of the whole screen, as two halves and
+        /// as four quarters, and ends with a table that compares them
+        #[arg(long)]
+        split: bool,
     },
     /// How far two pictures of one size differ: the largest and the mean
     /// difference of a channel, and the share of pixels that changed. Two
@@ -594,6 +599,7 @@ pub(crate) fn run(
             trace,
             gpu,
             headless,
+            split,
         } => bench::bench(bench::BenchOptions {
             exe,
             preset,
@@ -609,6 +615,7 @@ pub(crate) fn run(
             // 1920x1080.
             size: size.map(|(width, height)| format!("{width}x{height}")),
             headless,
+            split,
         }),
         Verb::ComparePictures {
             first,

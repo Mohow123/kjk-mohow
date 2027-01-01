@@ -973,6 +973,7 @@ pub const SHADERS: &[(&str, &str)] = &[
     ("rolloff.wesl", include_str!("rolloff.wesl")),
     ("screen_copy.wesl", include_str!("screen_copy.wesl")),
     ("speed_blur.wesl", include_str!("speed_blur.wesl")),
+    ("split_view.wesl", include_str!("split_view.wesl")),
     ("sway.wesl", include_str!("sway.wesl")),
     ("tone.wesl", include_str!("tone.wesl")),
     ("ui.wesl", include_str!("ui.wesl")),

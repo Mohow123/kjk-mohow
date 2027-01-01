@@ -625,6 +625,9 @@ struct Measured {
     frame_gen: Option<Value>,
     /// Low-latency telemetry (`DumpFacts["latency"]`) from the last dump.
     latency: Option<Value>,
+    /// What the splitscreen test drew (`game::split_views`), from the last
+    /// dump.
+    split: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -797,7 +800,14 @@ pub struct BenchOptions {
     /// `WIDTHxHEIGHT` in place of the presets' size.
     pub size: Option<String>,
     pub headless: bool,
+    /// The splitscreen performance test: each scene runs once for each
+    /// count in `SPLIT_VIEWS`.
+    pub split: bool,
 }
+
+/// How many views the splitscreen performance test draws, one run each. The
+/// first is the run the others are compared with.
+const SPLIT_VIEWS: [u32; 3] = [1, 2, 4];
 
 fn script(scene: &Scene, options: &BenchOptions) -> String {
     // A scene with no arguments is the main menu, which has no world to
@@ -853,6 +863,7 @@ fn run_scene(
     settings: &Path,
     saves: &Path,
     pictures: &Path,
+    views: Option<u32>,
 ) -> Result<Measured, String> {
     let commands = script(scene, options);
     let mut command = Command::new(exe);
@@ -883,6 +894,9 @@ fn run_scene(
     }
     if options.gpu {
         command.env("KJK_GPU_TIMES", "1");
+    }
+    if let Some(views) = views {
+        command.env("KJK_SPLIT_VIEWS", views.to_string());
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let limit = Duration::from_secs(u64::from(options.warmup + options.seconds) + 240);
@@ -928,18 +942,18 @@ fn run_scene(
             None => break,
         }
     }
+    let kept = match views {
+        Some(views) => format!("{}-{}-{views}-views", scene.name, options.preset),
+        None => format!("{}-{}", scene.name, options.preset),
+    };
     let picture = folder.join("bench.png");
     if picture.is_file() {
-        let _ = std::fs::copy(
-            &picture,
-            pictures.join(format!("{}-{}.png", scene.name, options.preset)),
-        );
+        let _ = std::fs::copy(&picture, pictures.join(format!("{kept}.png")));
     }
     if options.trace {
         let trace = folder.join("trace.json");
         if trace.is_file() {
-            let kept = pictures.join(format!("{}-{}.trace.json", scene.name, options.preset));
-            let _ = std::fs::rename(&trace, &kept);
+            let _ = std::fs::rename(&trace, pictures.join(format!("{kept}.trace.json")));
         }
     }
     let log = std::fs::read_to_string(folder.join("kjk.log")).unwrap_or_else(|_| String::new());
@@ -951,6 +965,9 @@ fn run_scene(
             dumps.len(),
             tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
         ));
+    }
+    if let Some(views) = views {
+        split_all_along(&dumps, views)?;
     }
     let (first, last) = (&dumps[0], &dumps[dumps.len() - 1]);
     let tick = |dump: &Value| dump["facts"]["sim"]["tick"].as_u64();
@@ -1015,7 +1032,69 @@ fn run_scene(
             .collect(),
         frame_gen: last["facts"].get("frame_gen").cloned(),
         latency: last["facts"].get("latency").cloned(),
+        split: last["facts"].get("split_views").cloned(),
     })
+}
+
+/// Fails a run of the splitscreen test in which any dump drew another number
+/// of views than `views`, since its times would be taken for a split's.
+fn split_all_along(dumps: &[Value], views: u32) -> Result<(), String> {
+    for (index, dump) in dumps.iter().enumerate() {
+        let fact = &dump["facts"]["split_views"];
+        if fact["upscaler"].as_bool() == Some(true) {
+            return Err("the splitscreen test does not run with DLSS or FSR".into());
+        }
+        match fact["views"].as_u64() {
+            Some(drawn) if drawn == u64::from(views) => {}
+            Some(drawn) => {
+                return Err(format!(
+                    "{drawn} views drawn at dump {index}, not {views}; a longer --warmup may help"
+                ));
+            }
+            None => return Err("this kjk does not have the splitscreen test".into()),
+        }
+    }
+    Ok(())
+}
+
+/// The table that ends a run of the splitscreen test: each scene's times by
+/// the number of views, and how many times as long as with one view a frame
+/// took.
+fn print_split(rows: &[Value]) {
+    outln!("one view of the whole screen, two halves and four quarters:");
+    outln!(
+        "  {:<16} {:>5} {:>7} {:>8} {:>7} {:>8} {:>8} {:>8}",
+        "scene",
+        "views",
+        "fps",
+        "mean ms",
+        "times",
+        "main ms",
+        "rend ms",
+        "gpu ms"
+    );
+    let views = |row: &Value| row["split_views"]["views"].as_u64();
+    for row in rows {
+        let (Some(count), Some(mean)) = (views(row), row["mean_ms"].as_f64()) else {
+            continue;
+        };
+        let one = rows
+            .iter()
+            .find(|other| other["scene"] == row["scene"] && views(other) == Some(1))
+            .and_then(|other| other["mean_ms"].as_f64());
+        let number = |value: Option<f64>| value.map_or("-".to_string(), |v| format!("{v:.2}"));
+        outln!(
+            "  {:<16} {:>5} {:>7.1} {:>8.2} {:>7} {:>8} {:>8} {:>8}",
+            row["scene"].as_str().unwrap_or("?"),
+            count,
+            1000.0 / mean,
+            mean,
+            number(one.map(|one| mean / one)),
+            number(row["main_ms"].as_f64()),
+            number(row["render_ms"].as_f64()),
+            number(row["gpu_spans_ms"].as_f64()),
+        );
+    }
 }
 
 fn sim_between(first: &Value, last: &Value) -> Option<Value> {
@@ -1159,6 +1238,10 @@ pub fn bench(options: BenchOptions) -> ExitCode {
     if let Some(size) = &options.size {
         settings_values["display.size"] = json!(size);
     }
+    if options.split {
+        // Frame generation keeps one history for the whole screen.
+        settings_values["display.frame_gen"] = json!("off");
+    }
     let exe = match &options.exe {
         Some(exe) => exe.clone(),
         None => match std::env::current_exe() {
@@ -1192,6 +1275,8 @@ pub fn bench(options: BenchOptions) -> ExitCode {
             true => !scene.held_out,
             false => options.scenes.iter().any(|name| name == scene.name),
         })
+        // The main menu has no world for the splitscreen test to split.
+        .filter(|scene| !options.split || !scene.args.is_empty())
         .collect();
     let out = options
         .out
@@ -1222,7 +1307,17 @@ pub fn bench(options: BenchOptions) -> ExitCode {
         "posed"
     );
     let mut rows = Vec::new();
-    for scene in chosen {
+    let counts: Vec<Option<u32>> = match options.split {
+        true => SPLIT_VIEWS.map(Some).to_vec(),
+        false => vec![None],
+    };
+    let runs = chosen
+        .into_iter()
+        .flat_map(|scene| counts.iter().map(move |views| (scene, *views)));
+    for (scene, views) in runs {
+        if let Some(views) = views {
+            outln!("  {} with {views} views:", scene.name);
+        }
         let measured = run_scene(
             scene,
             &options,
@@ -1230,6 +1325,7 @@ pub fn bench(options: BenchOptions) -> ExitCode {
             &settings,
             &saves,
             &out_folder,
+            views,
         );
         let row = match measured {
             Ok(measured) => {
@@ -1476,6 +1572,7 @@ pub fn bench(options: BenchOptions) -> ExitCode {
                 });
                 row["frame_gen"] = json!(measured.frame_gen);
                 row["latency"] = json!(measured.latency);
+                row["split_views"] = json!(measured.split);
                 row
             }
             Err(error) => {
@@ -1496,6 +1593,9 @@ pub fn bench(options: BenchOptions) -> ExitCode {
         rows.push(row);
     }
     let _ = std::fs::remove_file(&settings);
+    if options.split {
+        print_split(&rows);
+    }
     report.finish(json!({ "label": options.label, "preset": options.preset, "rows": rows }))
 }
 

@@ -79,6 +79,7 @@ fn mode() -> Mode {
         || match std::env::var("KJK_ENTITY_CULL").as_deref().map(str::trim) {
             Ok("count") => Mode::Count,
             Ok(_) if !kjk_game::render_options::env_enabled("KJK_ENTITY_CULL") => Mode::Off,
+            _ if kjk_game::split_views::asked().is_some() => Mode::Off,
             _ => Mode::Prune,
         },
     )

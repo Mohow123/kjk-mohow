@@ -118,7 +118,7 @@ impl PrepassNeeds {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeclarePrepassNeeds;
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 pub struct DerivedPrepasses;
 
 #[derive(Resource, Default)]

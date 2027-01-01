@@ -54,6 +54,8 @@ KJK_SOFTWARE_RENDERER=1 kjk …         # a run with a window draws on a softwar
 KJK_RAYS=off kjk …                    # the render device is made without ray queries, as on a card that has none; Ultra draws as High
 KJK_RAYS=on KJK_AA=taa KJK_SHADOW_DEBUG=5 kjk …  # characters, placeables and doors show in colour where a ray from the camera meets their structures
 KJK_RAYS=on KJK_AA=taa KJK_SHADOW_DEBUG=6 kjk …  # the rooms' meshes show in colour where a ray from the camera meets their merged structures, one colour for each mesh
+KJK_SPLIT_VIEWS=2 kjk …               # the splitscreen performance test: the world is drawn as two halves, or as four quarters with 4 (`game::split_views`, and "The splitscreen test" below)
+KJK_SPLIT_TURN=0 kjk …                # how many degrees each view of that test is turned from the one before it; the views look evenly around without it
 KJK_ROOM_QUERIES=off kjk …            # the rooms hidden behind walls are drawn too: no occlusion queries, only the VIS and the fog pick the rooms (`game::room_queries`)
 KJK_PROBES=off kjk …                  # Enhanced lighting without the light probes: characters take the area's flat ambient (`game::light_probes`)
 KJK_PROBES=only kjk …                 # characters, placeables and doors show their probe light alone, with no lamps and no texture
@@ -266,6 +268,36 @@ out, so it can read higher than in older results. Each scene's
 the depth prepass (none or full) and the number of changes. It also gives
 the GPU load check's mean GPU time and render frame time over the run,
 when the GPU was timed (`docs/PREPASSES.md`).
+
+### The splitscreen test
+
+```bash
+kjk bench --split --gpu --label split       # every scene with 1, 2 and 4 views
+kjk bench --split --gpu --label split-low --preset low
+kjk bench --split --gpu --label split-crowd --scenes crowd_brawl,proving_grounds
+```
+
+`--split` measures what splitscreen would take to draw, before it is built.
+The bench runs each scene three times. The first run draws one view of the
+whole screen, the second draws two views of half the height, and the third
+draws four quarters. All the views of a run stand where the scene's camera
+stands, and they look evenly around. The last table compares the three runs.
+In its `times` column, 2.00 means that a frame took twice as long as with one
+view. A run fails when its dumps show another number of views than it asked
+for.
+
+Three savings work with one camera only, so they are off in all three runs.
+They are the rooms' occlusion queries, the tiles of the combat lights and the
+culling of objects in hidden rooms. The run with one view is therefore slower
+than the same scene in a bench without `--split`. The test does not run with a
+preset that uses DLSS or FSR, and it turns frame generation off.
+
+The test leaves some of the work of splitscreen out. The HUD is drawn once.
+There is no second player to simulate. All the views stand in one room, so a
+run does not measure two players in different parts of an area. Particles face
+the first camera in every view, and the markers over characters are in the
+wrong place. Each run's picture is kept as `SCENE-PRESET-2-views.png`. Look at
+it to see that every view shows the world.
 
 Two more scenes, Citadel Station (`telos`) and Kashyyyk's Great Walkway
 (`kashyyyk`), run only when named (`--scenes telos,kashyyyk`): a
