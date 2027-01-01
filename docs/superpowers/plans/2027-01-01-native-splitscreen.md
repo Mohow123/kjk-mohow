@@ -16,7 +16,7 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 
 1. Player 1 sits in seat 0 and plays the main character. Player 2 sits in seat 1 and plays their own character, or a companion. In a game without players' own characters, player 2 plays a companion, or flies the remote droid when no companion is free.
 2. Opening a menu does not stop the world. The character of the player in the menu stands still and can be attacked. The Pause key still pauses the game for both players.
-3. Both halves are split during play. The whole screen is used for conversations, cutscenes, movies, loading screens, the main menu and the game over screen.
+3. Both halves are split during play, including swoop races and turret sections. The whole screen is used for conversations, cutscenes, movies, loading screens, the main menu and the game over screen.
 4. The chooser is the player who picks the replies:
 
 | Conversation | Who chooses |
@@ -57,7 +57,7 @@ Pull request 883 lets up to four players bring their own characters. It changes 
 | `Conversation::initiator` records who started a conversation, and that character makes the skill, feat, ability and Force power checks | Splitscreen keeps this for the checks. Who chooses is a separate matter, because player 1 can take over a conversation that player 2 started. |
 | A guest still cannot take a story reply without the host | Splitscreen keeps the idea but hands the conversation to player 1 at once, with no request card. |
 | The scripts still see one main character | Splitscreen keeps this. Quests and alignment changes work as they do in the pull request. |
-| `SwitchPlayerCharacter` sections and minigames hide the guests' characters | Player 2 plays a companion or the droid in those sections, as an online guest does. |
+| `SwitchPlayerCharacter` sections and minigames hide the guests' characters | In `SwitchPlayerCharacter` sections, player 2 plays a companion or the droid, as an online guest does. In a minigame, player 2 has their own swoop or their own gun. |
 | The host seats players through orders that a recording replays | Player 2 joins and leaves through the same orders. |
 | The HUD shows four to six portraits, and markers stand over the other players' characters | Each half must fit the wider party bar, and must draw the marker of the other player only. |
 | Guests create characters, pick second classes and open the Your Character screen | These screens open in player 2's half. |
@@ -187,6 +187,7 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 4. The action bar, the selected power and use prompts.
 5. `Ui`, `UiOpen` and `UiIntents`, so that an action from a menu is sent for the seat that opened it.
 6. Screen effects that belong to one player, such as camera shake, screen flashes and speed blur.
+7. The camera, rig, HUD and blur in `MinigameView`, which holds one player's race or gun today.
 
 **Done when** the player state listed above no longer lives in global resources, and the single player replay and screenshot checks give the same results as before.
 
@@ -228,10 +229,17 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 1. Play each world sound once, from the position of the nearer player. Play music, conversations and menu sounds once.
 2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
 3. Pazaak opens in the half of the player who plays it.
-4. Swoop races and turret sections show player 1's view on the whole screen in the first version. The simulation already gives each seat its own race and its own gun, so they can be split later.
-5. Write the player guide, and add splitscreen to the README and the options help.
+4. Split swoop races. The simulation already gives each seat its own race on the same track.
+   - Each half shows its own player's swoop, camera, HUD and speed blur, and the other swoop as a ghost. The same swoop is solid in one half and a ghost in the other, so each view needs its own copy of it.
+   - A player who finishes first keeps their half until the race ends. The existing wait of up to 20 seconds for the other player stays.
+   - Play the engine sounds of both swoops, and the music and the countdown once.
+5. Split turret sections. The simulation already gives each seat its own gun on the same ship.
+   - Each half shows its own player's gun, aim, compass and radar. Both halves show the same fighters, every bolt and the ship's shared hit points.
+   - The gun model follows a different aim in each half, so each view needs its own copy of it.
+6. Extend `kjk play --split` to run a race and a turret section with one script for each seat.
+7. Write the player guide, and add splitscreen to the README and the options help.
 
-**Done when** two people can start, join, play, save and quit using only the menus.
+**Done when** two people can start, join, play, save and quit using only the menus. Both games' swoop races and turret sections must also be finished in splitscreen, each player seeing their own swoop or gun.
 
 ### Phase 9. Full playtest
 
@@ -277,19 +285,17 @@ The first version that two people can try is the end of Phase 5. It has two play
 3. **Phase 4 conflicts with other work.** It touches the files that change most often. Small pull requests, merged quickly, limit this.
 4. **Menus made for 4:3 screens.** KOTOR's menus may be hard to read at 400 or 540 pixels high. Try the inventory and the level-up screen first, because they hold the most text.
 5. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
-6. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. Question 1 below covers this.
+6. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. The character is therefore brought to the conversation when player 1 takes over.
 
-## Questions for the owner
+## Question for the owner
 
-Each question has a recommended answer, and the plan assumes it.
-
-1. **Should the other player be moved to a conversation?** Recommended: move them for scenes that the game starts, as co-op does today. For a conversation that a player starts by talking to someone, leave the other player where they are. Player 1's character is moved only when player 1 takes over from player 2.
-2. **Should a computer terminal stay in one half?** Recommended: yes, as rule 9 says.
-3. **Should menus leave the world running?** Recommended: yes, because pausing would interrupt the other player.
-4. **Is it acceptable for races and turrets to show only player 1's view at first?** Recommended: yes.
-5. **Is the existing list of story replies right for the handover?** Recommended: start with it. It is broad, and includes a reply that gives or takes a few credits. If player 1 takes over too often in Phase 9, use a shorter list for splitscreen, such as quests, alignment, party members and travel.
+**Is the existing list of story replies right for the handover?** Recommended: start with it. It is broad, and includes a reply that gives or takes a few credits. If player 1 takes over too often in Phase 9, use a shorter list for splitscreen, such as quests, alignment, party members and travel.
 
 ## Decisions made
 
 - Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
 - The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
+- Everyone is moved to a conversation only for scenes that the game starts. When a player starts one by talking to someone, the other player stays where they are. Player 1's character is moved only when player 1 takes over from player 2 (owner, 2027-01-01).
+- A computer terminal stays in the half of the player who uses it (owner, 2027-01-01).
+- Menus leave the world running (owner, 2027-01-01).
+- Swoop races and turret sections are split from the first release (owner, 2027-01-01).
