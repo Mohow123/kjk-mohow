@@ -2,6 +2,8 @@
 
 Status: proposed. Nothing here is built yet. This plan comes from reading the code. No build, bench or playtest was run for it.
 
+This plan is written to work with the unmerged "Multi-PC co-op" change, upstream pull request 883. That change was read at commit `0fe4854` (2026-12-30). Check this plan against it again when it merges.
+
 ## Goal
 
 Two players play one game on one computer, in one window. Player 1 has the top half of the screen and player 2 has the bottom half.
@@ -12,7 +14,7 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 
 ## Rules of play
 
-1. Player 1 sits in seat 0 and plays the main character. Player 2 sits in seat 1 and plays a companion. With no free companion, player 2 flies the remote droid, as a co-op guest does today.
+1. Player 1 sits in seat 0 and plays the main character. Player 2 sits in seat 1 and plays their own character, or a companion. In a game without players' own characters, player 2 plays a companion, or flies the remote droid when no companion is free.
 2. Opening a menu does not stop the world. The character of the player in the menu stands still and can be attacked. The Pause key still pauses the game for both players.
 3. Both halves are split during play. The whole screen is used for conversations, cutscenes, movies, loading screens, the main menu and the game over screen.
 4. The chooser of a conversation is decided when it starts:
@@ -30,6 +32,8 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 8. Short lines spoken over play (barks) do not take the whole screen.
 9. A computer terminal opens in the half of the player who uses it, because it works like a menu. Only that player chooses its replies.
 
+10. The character of the chooser also makes the skill checks. When player 2 picks a Persuade reply, the game uses the Persuade skill of player 2's character.
+
 The first version is for two players on one computer. Splitscreen together with online guests, a left and right split, and more than two local players are not included.
 
 ## What the code already has
@@ -40,6 +44,29 @@ The first version is for two players on one computer. Splitscreen together with 
 - In a hosted game, menus already leave the world running (`menu_holds_world` in `sim_host.rs`).
 - `Snapshot::talk_for(seat)` already says which conversation a seat should see.
 
+## Working with Multi-PC co-op
+
+Pull request 883 lets up to four players bring their own characters. It changes things this plan depends on, so splitscreen is built on top of it and not beside it.
+
+| What the pull request does | What splitscreen does with it |
+|---|---|
+| Each guest can create, save and keep their own character | Player 2 uses this. Splitscreen adds no second system for player characters. |
+| A player is recognised by a secret id that the install keeps, and owns at most one character | Player 2 needs an id of their own, because both players share one install. See below. |
+| A character's slot and a player's seat are different numbers | Splitscreen code finds a player's character through the seat, and never assumes that slot 1 is seat 1. |
+| `Conversation::initiator` records who started a conversation, and that character makes the skill, feat, ability and Force power checks | Splitscreen uses `initiator` as the chooser and adds no field of its own for it. |
+| A guest still cannot take a story reply without the host | Phase 2 still has to add the splitscreen rule. |
+| The scripts still see one main character | Splitscreen keeps this. Quests and alignment changes work as they do in the pull request. |
+| `SwitchPlayerCharacter` sections and minigames hide the guests' characters | Player 2 plays a companion or the droid in those sections, as an online guest does. |
+| The host seats players through orders that a recording replays | Player 2 joins and leaves through the same orders. |
+| The HUD shows four to six portraits, and markers stand over the other players' characters | Each half must fit the wider party bar, and must draw the marker of the other player only. |
+| Guests create characters, pick second classes and open the Your Character screen | These screens open in player 2's half. |
+
+**Player 2's id.** The install's secret id belongs to player 1. Player 2's id is made from that secret and a fixed label, in the way the pull request already makes a separate id for a separate saves folder (`secret_of` in `co_pcs.rs`). Player 2 therefore gets the same character back each time on the same computer. A friend who made a character online from their own computer has a different id. In splitscreen they can borrow that character, but the save still lists it as the friend's.
+
+**What can start before the pull request merges.** Phases 0, 3 and 4 do not need it, but Phase 4 edits some of the same files. Phases 1, 2, 6 and 8 need it. If it changes or is not merged, player 2 plays companions only, and Phase 2 adds `initiator` itself.
+
+Upstream's `main` also has code that lets co-op players stand in different areas, but no game mode turns it on. Splitscreen keeps both players in one area.
+
 ## What has to change
 
 ### Conversations need a new rule
@@ -47,7 +74,7 @@ The first version is for two players on one computer. Splitscreen together with 
 Today's co-op rules do not match rule 4:
 
 - When a guest picks a reply that moves the story, the reply is not taken. The guest's game asks the host to join, and the host then answers (`Step::ask` in `script/dialogue/answers.rs`).
-- A conversation started by the game listens to the main character's player, even when the guest walked into the trigger.
+- A conversation started by the game gives its story replies to the main character's player, even when the guest walked into the trigger.
 - Every player in a conversation may take the replies that do not move the story. The first answer wins.
 - A conversation that a guest starts leaves the other player playing. That cannot work when the conversation fills the screen.
 
@@ -111,25 +138,26 @@ Each phase can be merged on its own and must leave single player and online co-o
 1. Change `solo::Solo` from one client to a list of local clients, each with its own loopback and seat.
 2. Extend `Server::free_seat` so that each local peer gets its own reserved seat.
 3. Separate three meanings of "hosting" in the code: listening on a socket, having more than one player, and letting menus stop the world. Splitscreen has more than one player but no socket.
-4. Let player 2 join and leave during play. Their companion goes back to its AI when they leave.
-5. Add a `kjk play --split` option that takes a movement script for each seat.
+4. Give player 2 an id of their own, as described in "Working with Multi-PC co-op".
+5. Let player 2 join and leave during play, through the host's seating orders. When they leave, their character follows the party on its AI, and a companion goes back to its AI.
+6. Add a `kjk play --split` option that takes a movement script for each seat.
 
-**Done when** a headless run moves two characters from two scripts, crosses an area change, saves, loads, and replays to the same result.
+**Done when** a headless run moves two characters from two scripts, crosses an area change, saves, loads, and replays to the same result. After the load, player 2 has the same character again. Loading that save alone must give a normal single player game with player 2's character parked.
 
 ### Phase 2. Conversation rules
 
 This phase touches only the simulation and can run beside Phases 1, 3 and 4.
 
 1. Add a session rule, "the starter chooses", set when a splitscreen session begins. It follows the same path as the existing "Show chosen replies" rule.
-2. Add a `chooser` to `Conversation`. Fill it from the body that used the object, from the body that entered the trigger, or from the parent conversation. Otherwise it is player 1.
+2. Use `Conversation::initiator` from pull request 883 as the chooser. It already holds the character that used the object. With the rule on, also set it from the character that entered the trigger, or from the parent conversation. When no seat plays the initiator, player 1 chooses.
 3. With the rule on, accept answers, skips and leaving only from the chooser. Accept story replies from the chooser without asking the host in.
 4. With the rule on, every conversation except a computer terminal holds both players, so the world is calm while it fills the screen.
 5. Turn off the features that no longer apply: marks on replies, showing a chosen reply before it runs, and asking the host in.
-6. Keep the main character as the character that scripts see as the player. Skill checks, alignment and gender conditions therefore use the main character, even when player 2 chooses.
+6. Keep the main character as the character that scripts see as the player. Quests, alignment and gender conditions therefore use the main character. Skill checks use the chooser's character, as they already do in co-op. Feat, ability and Force power checks use the chooser's character only in a game with players' own characters, as pull request 883 decides.
 7. Hand the conversation to player 1 when the chooser leaves the game.
-8. Add a file in `bumps/` for the snapshot and save change, with the rule for reading old saves. Update `docs/DIALOGUE.md` and `docs/COOP.md`.
+8. Add a file in `bumps/` for the new session rule, with the rule for reading old saves. It must come after the bump file of pull request 883. Update `docs/DIALOGUE.md` and `docs/COOP.md`.
 
-**Done when** probes cover every row of the chooser table, a story reply taken by player 2, an answer from the wrong player, a chooser who leaves, and a trigger set off while the other player fights. The existing co-op conversation probes must pass unchanged.
+**Done when** probes cover every row of the chooser table, a story reply taken by player 2, an answer from the wrong player, a chooser who leaves, and a trigger set off while the other player fights. Run the probes with player 2 as a companion and as their own character. The existing co-op conversation probes and the probes of pull request 883 must pass unchanged.
 
 ### Phase 3. Input for each player
 
@@ -170,9 +198,10 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 3. Check every menu at those sizes. Scale a menu down to fit, and give it scrolling where the text would become too small to read.
 4. Define what happens when both players act on shared things. Credits and items belong to the party, so the simulation decides in seat order, and the other player's open menu refreshes.
 5. Keep saving, loading, the galaxy map and party selection with player 1. Player 2 sees them greyed.
-6. Show shared messages once, and personal messages only in the half of the player they concern.
+6. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
+7. Show shared messages once, and personal messages only in the half of the player they concern.
 
-**Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Headless screenshots must cover each menu at 1920x540 and 1280x400.
+**Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
 ### Phase 7. Full-screen conversations and cutscenes
 
@@ -188,7 +217,7 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 ### Phase 8. Sound, joining and minigames
 
 1. Play each world sound once, from the position of the nearer player. Play music, conversations and menu sounds once.
-2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and picks a companion. Reuse the rules of the co-op lobby. Let player 2 also join from player 1's pause menu.
+2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
 3. Pazaak opens in the half of the player who plays it.
 4. Swoop races and turret sections show player 1's view on the whole screen in the first version. The simulation already gives each seat its own race and its own gun, so they can be split later.
 5. Write the player guide, and add splitscreen to the README and the options help.
@@ -205,7 +234,9 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 
 ## Order of work
 
-Phase 0 comes first. Phase 1, Phase 2, Phase 3 and the start of Phase 4 can then run side by side. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 come last.
+Start from upstream's `main`, not from this fork's. The fork's `main` is from 2026-12-11, and upstream has since moved files and split crates. For example, the `launcher` crate became `kjk`.
+
+Phase 0 comes first. Phase 3 and the start of Phase 4 can follow at once. Phases 1 and 2 can run beside them once pull request 883 has merged. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 come last.
 
 The first version that two people can try is the end of Phase 5. It has two playable views, and no finished HUD for player 2.
 
@@ -220,7 +251,8 @@ The first version that two people can try is the end of Phase 5. It has two play
 1. **Frame rate.** The scene is drawn twice, and nobody has measured the cost. Phase 0 answers this first.
 2. **Phase 4 conflicts with other work.** It touches the files that change most often. Small pull requests, merged quickly, limit this.
 3. **Menus made for 4:3 screens.** KOTOR's menus may be hard to read at 400 or 540 pixels high. Try the inventory and the level-up screen first, because they hold the most text.
-4. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. Question 1 below covers this.
+4. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
+5. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. Question 1 below covers this.
 
 ## Questions for the owner
 
