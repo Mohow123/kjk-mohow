@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use asset_odyssey::texture::TextureIr;
+use bevy::ecs::system::StaticSystemParam;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use fmt_odyssey::mdl;
@@ -38,8 +39,11 @@ use crate::fx_model::{self, Drawing, Model, Spawned, Spawning};
 use crate::heat_haze::HeatHazeMaterial;
 use crate::lifecycle::Installer;
 use crate::lifecycle_view::SceneCamera;
-use crate::material::{GpuLight, LIGHT_COMBAT, fight_kind};
-use crate::scene::{ModelAssets, SceneContent, SceneRoot, Spawner, game_to_bevy};
+use crate::lights::{GpuLight, LIGHT_COMBAT, fight_kind};
+use crate::model_spawn::Batch;
+use crate::scene::{
+    PrimaryScene, RenderOrigin, SceneRoot, game_to_bevy, to_bevy_world, to_game_world,
+};
 use crate::script_fx::Loaded;
 use crate::sim_host::{PresentedSnapshot, SceneSwap, view_ms};
 use crate::transforms::Transforms;
@@ -56,7 +60,7 @@ const COPIES: usize = 48;
 const SPARE: usize = 4;
 /// A bolt's clip in flight, a flash's, a mine's blast (`made::exploded`).
 const TRAVEL: &str = "travel01";
-pub(crate) const IMPACT: &str = "impact";
+pub const IMPACT: &str = "impact";
 pub(crate) const ACTIVATE: &str = "activate";
 /// How long a flash without its clip is kept (ms).
 const FLASH_MS: f64 = 2000.0;
@@ -167,14 +171,14 @@ pub struct Pulse {
 
 impl Pulse {
     /// Its light `now` (the view's ms), none before it starts or once out.
-    fn light(&self, now: f64) -> Option<GpuLight> {
+    fn light(&self, now: f64, origin: Option<&RenderOrigin>) -> Option<GpuLight> {
         let t = (now - self.ms) / self.lasts;
         if !(0.0..1.0).contains(&t) {
             return None;
         }
         let left = (1.0 - t as f32).powi(2);
         Some(GpuLight {
-            position_radius: (game_to_bevy() * self.at).extend(self.radius),
+            position_radius: to_bevy_world(self.at, origin).extend(self.radius),
             color_multiplier: self.colour.extend(self.strength * left),
             kind: fight_kind(false),
             ..Default::default()
@@ -217,12 +221,15 @@ pub struct BlasterShots {
     pub tracers: Vec<Tracer>,
     pub held: Vec<Held>,
     pub pulses: Vec<Pulse>,
+    /// Per-frame dynamic lights (e.g. moving severed-stump ember glow) emitted
+    /// without pulse decay and cleared automatically each frame.
+    pub steady: Vec<GpuLight>,
 }
 
 /// The bolts' lights shown, in Bevy's space, as of this frame: candidates
-/// beside the scene's (`scene::pick_lights`).
+/// beside the scene's (`game_render::spawn::pick_lights`).
 #[derive(Resource, Default, PartialEq)]
-pub(crate) struct ShotLights(pub Vec<GpuLight>);
+pub struct ShotLights(pub Vec<GpuLight>);
 
 /// A model read: the model, its textures, and its light's colour as its
 /// `travel01` keys it (seconds, colour).
@@ -274,6 +281,8 @@ pub struct BlasterView {
     rows: Option<Loaded<BTreeMap<u16, String>>>,
     models: BTreeMap<String, Loaded<Option<Arc<Read>>>>,
     pools: BTreeMap<String, Vec<Pooled>>,
+    /// Whether the next frames make more copies (`ActiveScenes::slice`).
+    pub(crate) is_making: bool,
     live: Vec<Live>,
     /// The pulses still lit.
     pulses: Vec<Pulse>,
@@ -293,6 +302,7 @@ pub fn install(world: &mut World, installer: Option<Arc<Installer>>) {
         rows: None,
         models: BTreeMap::new(),
         pools: BTreeMap::new(),
+        is_making: false,
         live: Vec::new(),
         pulses: Vec::new(),
         next: 0,
@@ -301,26 +311,42 @@ pub fn install(world: &mut World, installer: Option<Arc<Installer>>) {
     });
 }
 
-pub struct BlasterViewPlugin;
+pub(crate) fn uninstall(world: &mut World) {
+    world.remove_resource::<BlasterView>();
+    if let Some(mut r) = world.get_resource_mut::<BlasterShots>() {
+        *r = BlasterShots::default();
+    }
+    if let Some(mut r) = world.get_resource_mut::<ShotLights>() {
+        *r = ShotLights::default();
+    }
+}
 
-impl Plugin for BlasterViewPlugin {
+pub struct BlasterViewPlugin<H>(std::marker::PhantomData<fn() -> H>);
+
+impl<H> Default for BlasterViewPlugin<H> {
+    fn default() -> Self {
+        BlasterViewPlugin(std::marker::PhantomData)
+    }
+}
+
+impl<H: crate::model_spawn::RenderHub> Plugin for BlasterViewPlugin<H> {
     fn build(&self, app: &mut App) {
         app.init_resource::<BlasterShots>()
             .init_resource::<ShotLights>()
             .add_systems(
                 PostUpdate,
-                (spawn, draw)
+                (spawn::<H>, draw::<H>)
                     .chain()
                     .run_if(resource_exists::<BlasterView>)
                     .run_if(resource_exists::<PresentedSnapshot>)
-                    .after(crate::combat_fx::FightDrawn)
+                    .after(crate::fight_effects::FightDrawn)
                     .before(bevy::asset::AssetEventSystems),
             )
             .add_systems(
                 PostUpdate,
                 forget
                     .run_if(not(resource_exists::<BlasterView>))
-                    .after(crate::combat_fx::FightDrawn),
+                    .after(crate::fight_effects::FightDrawn),
             );
     }
 }
@@ -404,16 +430,43 @@ fn feat_models(installer: &Installer, module: &str) -> BTreeMap<u16, String> {
 
 /// Reads the models asked for and makes each one's copies.
 #[allow(clippy::too_many_arguments)]
-fn spawn(
+fn spawn<H: crate::model_spawn::RenderHub>(
+    view: ResMut<BlasterView>,
+    swap: Res<SceneSwap>,
+    primary: PrimaryScene,
+    shots_kotor: (
+        Res<BlasterShots>,
+        Option<Res<crate::weapon_sounds::WeaponSounds>>,
+    ),
+    roots: Query<Entity, With<SceneRoot>>,
+    mut models: StaticSystemParam<H::Models>,
+    hazes: ResMut<Assets<HeatHazeMaterial>>,
+    commands: Commands,
+) {
+    let models = <H::Models as crate::model_spawn::ModelsParam>::models(&mut models);
+    spawn_with(
+        view,
+        swap,
+        primary,
+        shots_kotor,
+        roots,
+        models,
+        hazes,
+        commands,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with(
     mut view: ResMut<BlasterView>,
     swap: Res<SceneSwap>,
-    scene: Res<SceneContent>,
+    primary: PrimaryScene,
     (shots, kotor): (
         Res<BlasterShots>,
         Option<Res<crate::weapon_sounds::WeaponSounds>>,
     ),
     roots: Query<Entity, With<SceneRoot>>,
-    mut assets: ModelAssets,
+    models: &mut dyn crate::model_spawn::SpawnModels,
     mut hazes: ResMut<Assets<HeatHazeMaterial>>,
     mut commands: Commands,
 ) {
@@ -422,8 +475,10 @@ fn spawn(
         // Their copies went with the old scene.
         view.generation = swap.generation;
         view.rows = None;
-        view.models.clear();
-        view.pools.clear();
+        let models = std::mem::take(&mut view.models);
+        let pools = std::mem::take(&mut view.pools);
+        // Their pictures and meshes take milliseconds to drop.
+        crate::stream_loader::drop_off_thread((models, pools));
         view.live.clear();
         view.pulses.clear();
         view.drawn_ms = None;
@@ -466,6 +521,11 @@ fn spawn(
     let Some(root) = roots.iter().next() else {
         return;
     };
+    let Some((scenes, scene)) = primary.scenes().zip(primary.get()) else {
+        return;
+    };
+    let mut slice = scenes.slice();
+    view.is_making = false;
     for (name, model) in &mut view.models {
         let Some(Some(read)) = model.poll() else {
             continue;
@@ -476,19 +536,19 @@ fn spawn(
         if more == 0 {
             continue;
         }
-        let (images, stores) = assets.split();
+        if !slice.has_room() {
+            view.is_making = true;
+            break;
+        }
         let mut spawning = Spawning {
-            spawner: Spawner::sharing(
-                &read.textures,
-                scene.0.area_light(),
-                images,
-                &scene.0.images,
+            spawner: models.spawner(
+                (&read.textures, Some(&scene.images)),
+                scene.area_light(),
+                Batch::default(),
             ),
-            stores,
             hazes: &mut hazes,
             textures: &read.textures,
-            area: scene.0.area_light(),
-            lit: scene.0.lit,
+            lit: scene.lit,
             root,
             // Each batch's emitters seeded on from the copies before it.
             seed: 0x5eed ^ (copies.len() as u32).wrapping_mul(0x9e37_79b9),
@@ -498,6 +558,7 @@ fn spawn(
             spawned: spawning.spawn(read.model.copy(), true),
             shows: None,
         }));
+        slice.end_part();
     }
 }
 
@@ -588,15 +649,48 @@ fn pick(copies: &[Pooled], taken: &[bool], key: u64) -> Option<usize> {
 /// Shows what was asked for in the models' copies and draws them; their
 /// lights join the scene's.
 #[allow(clippy::too_many_arguments)]
-fn draw(
+fn draw<H: crate::model_spawn::RenderHub>(
+    view: ResMut<BlasterView>,
+    shots: ResMut<BlasterShots>,
+    presented: Res<PresentedSnapshot>,
+    guns_places: (Res<Guns>, Query<&GlobalTransform>),
+    cameras: Query<Entity, SceneCamera>,
+    posing: ParamSet<(Query<&mut Transform>, Drawing)>,
+    mut looks: StaticSystemParam<H::Looks>,
+    lights_facts: (ResMut<ShotLights>, ResMut<console::DumpFacts>),
+    lighting_origin: (
+        Option<Res<crate::rolloff::LightingMode>>,
+        Option<Res<RenderOrigin>>,
+    ),
+) {
+    let looks = <H::Looks as crate::model_spawn::LooksParam>::looks(&mut looks);
+    draw_with(
+        view,
+        shots,
+        presented,
+        guns_places,
+        cameras,
+        posing,
+        looks,
+        lights_facts,
+        lighting_origin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_with(
     mut view: ResMut<BlasterView>,
     mut shots: ResMut<BlasterShots>,
     presented: Res<PresentedSnapshot>,
     (guns, places): (Res<Guns>, Query<&GlobalTransform>),
     cameras: Query<Entity, SceneCamera>,
     mut posing: ParamSet<(Query<&mut Transform>, Drawing)>,
+    looks: &mut dyn crate::model_fx::FxLooks,
     (mut lights, mut facts): (ResMut<ShotLights>, ResMut<console::DumpFacts>),
-    lighting: Option<Res<crate::rolloff::LightingMode>>,
+    (lighting, origin): (
+        Option<Res<crate::rolloff::LightingMode>>,
+        Option<Res<RenderOrigin>>,
+    ),
 ) {
     let view = &mut *view;
     let shots = std::mem::take(&mut *shots);
@@ -670,12 +764,12 @@ fn draw(
             .map_or(FLASH_MS, |clip| f64::from(clip.length) * 1000.0),
         _ => FLASH_MS,
     };
-    let to_game = game_to_bevy().inverse();
+    let origin_ref = origin.as_deref();
     let muzzle = |by: SimId, hand: u8| {
         let guns = guns.0.get(&by)?;
         let (root, muzzle) = guns[usize::from(hand.min(1))].or(guns[0])?;
         let place = places.get(root).ok()?;
-        Some(to_game * place.transform_point(muzzle))
+        Some(to_game_world(place.transform_point(muzzle), origin_ref))
     };
     let mut shown: Vec<Shown> = shots
         .bolts
@@ -740,8 +834,9 @@ fn draw(
     let mut lit: Vec<GpuLight> = view
         .pulses
         .iter()
-        .filter_map(|pulse| pulse.light(now))
+        .filter_map(|pulse| pulse.light(now, origin_ref))
         .collect();
+    lit.extend(shots.steady);
     for live in view.live.iter().filter(|live| live.since <= now) {
         // Flashes and tracers keyed apart from the bolts.
         let key = live.key | 1 << 63;
@@ -763,7 +858,7 @@ fn draw(
                 let fading = 1.0 - (now - live.since) / GLOW_MS;
                 if glow > 0.0 && fading > 0.0 {
                     lit.push(GpuLight {
-                        position_radius: (game_to_bevy() * at).extend(GLOW_RADIUS),
+                        position_radius: to_bevy_world(at, origin_ref).extend(GLOW_RADIUS),
                         color_multiplier: tint.extend(glow * fading as f32),
                         // Ambient: at the muzzle, it would only graze the gun.
                         kind: fight_kind(true),
@@ -919,13 +1014,14 @@ fn draw(
         if let Ok(mut visible) = drawing.visibility.get_mut(copy.root) {
             *visible = Visibility::Inherited;
         }
-        drawing.effects(copy, None, (now, dt), facing);
+        drawing.effects(&mut *looks, copy, None, (now, dt), facing);
         if let Some(Loaded::Ready(Some(read))) = models.get(&model) {
             lit.extend(light(
                 read,
                 copy,
                 (at, white_as, line),
                 ((now - since) / 1000.0) as f32,
+                origin_ref,
             ));
         }
     }
@@ -979,6 +1075,7 @@ fn light(
     copy: &Spawned,
     (at, white_as, line): (Vec3, Vec3, Option<Line>),
     seconds: f32,
+    origin: Option<&RenderOrigin>,
 ) -> Option<GpuLight> {
     let ir = &copy.model.placed.ir;
     let light = ir.lights.first()?;
@@ -994,7 +1091,7 @@ fn light(
         (middle, line.way, (line.ahead + line.back) / 2.0)
     });
     Some(GpuLight {
-        position_radius: (game_to_bevy() * centre).extend(light.radius),
+        position_radius: to_bevy_world(centre, origin).extend(light.radius),
         color_multiplier: colour.extend(light.multiplier),
         kind: UVec4::new(
             u32::from(light.ambient_only),

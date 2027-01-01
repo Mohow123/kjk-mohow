@@ -95,7 +95,7 @@ impl<'a> SceneProp<'a> {
 const PROP_GLOW: f32 = 0.45;
 
 /// How much stronger a baked lightmap shows than it is stored
-/// (`BAKED_GAIN` in `odyssey.wesl`).
+/// (`BAKED_GAIN` in `odyssey_bindings.wesl`).
 const BAKED_GAIN: f32 = 2.0;
 
 /// How far over the floor (metres) a prop's light is read: where the light
@@ -122,7 +122,7 @@ fn room_glow(scene: &LoadedScene, floor: Option<(usize, bevy::math::Vec3)>) -> O
                 .to_array(),
         );
     }
-    use crate::fitted_lights::Mode;
+    use crate::light_mode::Mode;
     let kept = match scene.lighting_mode {
         Mode::Off => 1.0,
         Mode::Baked => BAKED_GAIN,
@@ -501,6 +501,52 @@ fn baked_props(bakes: &[BakeSource]) -> Vec<BakedProps> {
         .collect()
 }
 
+/// Decodes one baked lightmap named `name` (`.klm` preferred, else `.png`)
+/// from `source`. When `keep_mips` is false, a decoded `.klm` keeps only its
+/// first mip level so tightly packed per-triangle blocks do not bleed.
+pub(crate) fn decode_baked_lightmap(
+    source: &BakeSource,
+    name: &str,
+    keep_mips: bool,
+) -> Option<TextureIr> {
+    let klm_file = format!("{name}.klm");
+    if let Some(bytes) = source.read(&klm_file) {
+        match asset_odyssey::lightmap::decode_klm(&bytes) {
+            Some(mut lightmap) => {
+                if !keep_mips {
+                    lightmap.mips.truncate(1);
+                }
+                return Some(lightmap);
+            }
+            None => {
+                bevy::log::warn!(
+                    "baked lightmap {klm_file} in {} does not read",
+                    source.label()
+                );
+            }
+        }
+    }
+    let png_file = format!("{name}.png");
+    if let Some(bytes) = source.read(&png_file) {
+        match image::load_from_memory(&bytes) {
+            Ok(picture) => {
+                let picture = picture.into_rgba8();
+                let mut lightmap =
+                    lightmap_of(picture.width(), picture.height(), picture.into_raw());
+                lightmap.facts.clamp = true;
+                return Some(lightmap);
+            }
+            Err(error) => {
+                bevy::log::warn!(
+                    "baked lightmap {png_file} in {} does not read: {error}",
+                    source.label()
+                );
+            }
+        }
+    }
+    None
+}
+
 /// The lightmap a bake gives `prop`, read exclusively through [`BakeSource`].
 fn baked_lightmap(prop: SceneProp<'_>, bakes: &[BakedProps]) -> Option<TextureIr> {
     let name = baked_name(prop);
@@ -509,39 +555,8 @@ fn baked_lightmap(prop: SceneProp<'_>, bakes: &[BakedProps]) -> Option<TextureIr
         if !lines.contains(&line) {
             continue;
         }
-        let klm_file = format!("{name}.klm");
-        if let Some(bytes) = source.read(&klm_file) {
-            match asset_odyssey::lightmap::decode_klm(&bytes) {
-                Some(mut lightmap) => {
-                    lightmap.mips.truncate(1);
-                    return Some(lightmap);
-                }
-                None => {
-                    bevy::log::warn!(
-                        "baked lightmap {klm_file} in {} does not read",
-                        source.label()
-                    );
-                }
-            }
-        }
-        let png_file = format!("{name}.png");
-        if let Some(bytes) = source.read(&png_file) {
-            match image::load_from_memory(&bytes) {
-                Ok(picture) => {
-                    let picture = picture.into_rgba8();
-                    return Some(lightmap_of(
-                        picture.width(),
-                        picture.height(),
-                        picture.into_raw(),
-                    ));
-                }
-                Err(error) => {
-                    bevy::log::warn!(
-                        "baked lightmap {png_file} in {} does not read: {error}",
-                        source.label()
-                    );
-                }
-            }
+        if let Some(lightmap) = decode_baked_lightmap(source, &name, false) {
+            return Some(lightmap);
         }
     }
     None
@@ -638,6 +653,7 @@ pub fn model(name: &str, md3: &fmt_ja::md3::Md3) -> ModelIr {
         })
         .collect();
     ModelIr {
+        id: 0,
         name: name.to_string(),
         supermodel: None,
         nodes: vec![NodeIr {
@@ -830,6 +846,7 @@ pub fn panel_mesh(texture: &str, size: [f32; 3], tile: f32, offset: [f32; 2]) ->
 /// A model named `name` with one node at rest and nothing else.
 fn one_node(name: &str) -> ModelIr {
     ModelIr {
+        id: 0,
         name: name.to_string(),
         supermodel: None,
         nodes: vec![NodeIr {
@@ -901,7 +918,7 @@ pub fn add(
 ) -> (Vec<Option<usize>>, Vec<String>) {
     let mut indices = Vec::new();
     let mut notes = Vec::new();
-    let under_bake = scene.lighting_mode == crate::fitted_lights::Mode::Baked;
+    let under_bake = scene.lighting_mode == crate::light_mode::Mode::Baked;
     let bakes = if under_bake && !props.is_empty() {
         baked_props(bake_sources)
     } else {

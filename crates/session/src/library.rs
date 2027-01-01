@@ -141,6 +141,12 @@ struct StaticLibrary {
 /// fingerprint, whether it is TSL, and the game.
 static STATIC_LIBRARIES: Recent<([u8; 32], bool, String), StaticLibrary> = Recent::new(4);
 
+/// Clears the process-wide `STATIC_LIBRARIES` cache (used by cold-start probes
+/// such as Seam 10 Spike 17 so every recorded cold run truly starts cold).
+pub fn clear_static_libraries_cache() {
+    STATIC_LIBRARIES.clear();
+}
+
 /// The install's 2DA table `name`, parsed.
 fn parse_twoda(source: &dyn Source, name: &str) -> Option<TwoDa> {
     source
@@ -168,7 +174,7 @@ fn animation_rows_from_table(table: Option<&fmt_odyssey::twoda::TwoDa>) -> Vec<(
 /// name, and `combatanimations.2da` by its rows' labels (the attack's
 /// row): `hit1`, and the `parry<c>`, `dodge<c>` and `damage<c>` cells by
 /// the target's class (`NONE` where empty).
-fn rounds_from_tables(
+pub fn rounds_from_tables(
     animations: Option<&TwoDa>,
     combat: Option<&TwoDa>,
 ) -> sim::combat::rounds::Table {
@@ -183,13 +189,11 @@ fn rounds_from_tables(
         let name = animations.resref(row, "name")?.to_ascii_lowercase();
         let attack = matches!(
             name.as_bytes(),
-            &[
-                b'c' | b'g' | b'm' | b'f' | b'b',
-                b'0'..=b'9',
-                b'a',
-                b'0'..=b'9'
-            ]
-        );
+            // Attack clips of both games: `<set><0..9>a<0..9>`
+            [b'c' | b'g' | b'm' | b'f' | b'b', b'0'..=b'9', b'a', b'0'..=b'9']
+            // TSL unarmed two-digit class clips: `<g|b>10a<0..9>`
+            | [b'g' | b'b', b'1', b'0', b'a', b'0'..=b'9']
+        ) || sim::combat::rounds::feat_attack_of(&name).is_some();
         attack.then_some((name, u16::try_from(row).ok()?))
     });
     for (name, row) in named {
@@ -422,6 +426,7 @@ fn build_static_library(
     source: &dyn Source,
     tsl: bool,
     bakes: Option<(&Bakes, &str)>,
+    bounds: Option<crate::sim_bounds::SimBoundsCtx<'_>>,
     parallel: bool,
 ) -> Option<StaticLibrary> {
     let catalog_part = || {
@@ -514,14 +519,32 @@ fn build_static_library(
         };
         let rounds = rounds_from_tables(animations.as_ref(), combat.as_ref());
         let played = played_rows(&rows);
-        let body_clips = stored_body_clips(source, &rows, bakes);
+        let body_clips = stored_body_clips(source, &rows, bakes, bounds);
         (played, rounds, body_clips)
     };
-    let (catalog_part, talents_part, tables_part, anim_part) = if parallel {
+    let (bg_workers, _bg_permits) = if parallel && rules::task_budget::is_background() {
+        rules::task_budget::acquire_workers(4)
+    } else {
+        (4, None)
+    };
+    let (catalog_part, talents_part, tables_part, anim_part) = if parallel && bg_workers >= 4 {
+        let inherited = rules::task_budget::current();
         std::thread::scope(|scope| {
-            let catalog = scope.spawn(catalog_part);
-            let talents = scope.spawn(talents_part);
-            let tables = scope.spawn(tables_part);
+            let i1 = inherited.clone();
+            let catalog = scope.spawn(move || {
+                let _g = i1.as_ref().map(rules::task_budget::TaskBudget::enter);
+                catalog_part()
+            });
+            let i2 = inherited.clone();
+            let talents = scope.spawn(move || {
+                let _g = i2.as_ref().map(rules::task_budget::TaskBudget::enter);
+                talents_part()
+            });
+            let i3 = inherited.clone();
+            let tables = scope.spawn(move || {
+                let _g = i3.as_ref().map(rules::task_budget::TaskBudget::enter);
+                tables_part()
+            });
             let anim = anim_part();
             (
                 catalog.join().expect("catalog thread does not panic"),
@@ -588,6 +611,7 @@ fn static_library(
     source: &dyn Source,
     tsl: bool,
     bakes: Option<(&Bakes, &Request)>,
+    bounds: Option<crate::sim_bounds::SimBoundsCtx<'_>>,
 ) -> Option<Arc<StaticLibrary>> {
     let opt = crate::load_pace_opt_enabled();
     let cacheable = opt
@@ -600,7 +624,7 @@ fn static_library(
     });
     STATIC_LIBRARIES.get_or_build(key, || {
         let bakes = bakes.map(|(bakes, request)| (bakes, request.game.as_str()));
-        build_static_library(source, tsl, bakes, opt)
+        build_static_library(source, tsl, bakes, bounds, opt)
     })
 }
 
@@ -709,9 +733,10 @@ pub(crate) fn script_library(
     (spoken, carried): (&BTreeMap<String, String>, &[String]),
     voiced: Option<&BTreeMap<String, u32>>,
     bakes: Option<(&Bakes, &Request)>,
+    bounds: Option<crate::sim_bounds::SimBoundsCtx<'_>>,
 ) -> Option<Library> {
     let tsl = sim::combat::passive::Game::named(&data.game) == sim::combat::passive::Game::Tsl;
-    let static_lib = static_library(source, tsl, bakes)?;
+    let static_lib = static_library(source, tsl, bakes, bounds)?;
     let scripts = static_lib
         .talents
         .impacts
@@ -857,7 +882,7 @@ pub(crate) fn script_library(
             voices.insert(name, ms);
         }
     }
-    let clips = camera_clips(source, &gathered.dialogues);
+    let clips = camera_clips(source, &gathered.dialogues, bounds);
     // The lent scripts speak canonical row numbers, the rest install rows
     // (`rules::rows`).
     let lent_scripts = if static_lib.row_maps.is_identity() && static_lib.lent_icons.is_empty() {
@@ -915,6 +940,7 @@ pub(crate) fn script_library(
 fn camera_clips(
     source: &dyn Source,
     dialogues: &BTreeMap<String, Dlg>,
+    bounds: Option<crate::sim_bounds::SimBoundsCtx<'_>>,
 ) -> BTreeMap<(String, String), u32> {
     let models: Vec<String> = dialogues
         .values()
@@ -924,19 +950,29 @@ fn camera_clips(
         .into_iter()
         .collect();
     let per_model = load_map(&models, |model| {
-        let Some(mdl) = source.read(model, ResType::MDL) else {
-            return Vec::new();
+        let compute = || {
+            let Some(mdl) = source.read(model, ResType::MDL) else {
+                return Vec::new();
+            };
+            let Ok((_, timings)) = fmt_odyssey::mdl::Model::timings(&mdl) else {
+                return Vec::new();
+            };
+            timings
+                .into_iter()
+                .map(|timing| {
+                    let ms = (sim::math::fmax(timing.length, 0.0) * 1000.0).round() as u32;
+                    (timing.name.to_ascii_lowercase(), ms)
+                })
+                .collect()
         };
-        let Ok((_, timings)) = fmt_odyssey::mdl::Model::timings(&mdl) else {
-            return Vec::new();
+        let entries = match bounds {
+            Some(ctx) => ctx.camera_clips(model, compute),
+            None => compute(),
         };
-        timings
+        entries
             .into_iter()
-            .map(|timing| {
-                let ms = (timing.length.max(0.0) * 1000.0).round() as u32;
-                (model.clone(), timing.name.to_ascii_lowercase(), ms)
-            })
-            .collect()
+            .map(|(name, ms)| (model.clone(), name, ms))
+            .collect::<Vec<_>>()
     });
     let mut clips = BTreeMap::new();
     for entries in per_model {
@@ -951,25 +987,30 @@ fn camera_clips(
 /// for, and the constant each plays: the one whose name ends with the
 /// row's (`Scratch_Head` `PAUSE_SCRATCH_HEAD`, `animations.2da`'s
 /// `Idle_Scratch_Head`; `Drunk` `PAUSE_DRUNK`), the first of the numbered
-/// ones (`Victory` `VICTORY1`, `Victory_Taunt`), the looping one a row
-/// ending `_LP` asks for (`Use_Computer_LP`, `Use_Computer_Loop`), and the
-/// choke for `Choked` (`Choke`).
-/// TSL's own rows (`Nod_No`, `Shrug`, `Point`, …) play the engine clips
-/// `asset_odyssey::creature::DIALOG_CLIPS` names.
+/// ones (`Victory` `VICTORY1`, `Victory_Taunt`), and the looping one a row
+/// ending `_LP` asks for (`Use_Computer_LP`, `Use_Computer_Loop`).
+/// `Choked` (whose `ANIMATION_LOOPING_CHOKE` constant `116` collides with
+/// the fire-and-forget range) and TSL's own rows (`Nod_No`, `Shrug`,
+/// `Point`, …) play the engine clips `asset_odyssey::creature::DIALOG_CLIPS`
+/// names.
 const DIALOG_ALIASES: &[(&str, &str)] = &[
     ("VICTORY", "ANIMATION_FIREFORGET_VICTORY1"),
     ("SCRATCH_HEAD", "ANIMATION_FIREFORGET_PAUSE_SCRATCH_HEAD"),
     ("DRUNK", "ANIMATION_LOOPING_PAUSE_DRUNK"),
     ("USE_COMPUTER_LP", "ANIMATION_LOOPING_USE_COMPUTER"),
-    ("CHOKED", "ANIMATION_LOOPING_CHOKE"),
 ];
 
 /// Each `dialoganimations.2da` row's animation: the script constant named
 /// for its `name` (`Talk_Forceful` is `ANIMATION_LOOPING_TALK_FORCEFUL`,
-/// `Bow` `ANIMATION_FIREFORGET_BOW`), else the one `DIALOG_ALIASES` gives
-/// it, else TSL's engine clip for the row (`creature::DIALOG_CLIPS`); none
-/// where the row is empty or none of them names an animation.
-fn dialog_animations(source: &dyn Source, catalog: &script_ncs::Catalog) -> Vec<Option<u16>> {
+/// `Bow` `ANIMATION_FIREFORGET_BOW`), probing `ANIMATION_FIREFORGET_` first
+/// when the row marks `fireforget = 1` and `looping = 0` (so row 125
+/// `Use_Computer` picks one-shot `113` instead of looping `15`, while row 33
+/// `Worship` falls back to looping `4` since neither game defines a
+/// fire-and-forget worship constant), else the one `DIALOG_ALIASES` gives
+/// it, else the engine clip `creature::DIALOG_CLIPS` names (`Choked` ->
+/// `LOOPED + 72` and TSL's own gesture rows); none where the row is empty
+/// or none of them names an animation.
+pub fn dialog_animations(source: &dyn Source, catalog: &script_ncs::Catalog) -> Vec<Option<u16>> {
     let Some(table) = source
         .read("dialoganimations", ResType::TWO_DA)
         .and_then(|bytes| fmt_odyssey::twoda::TwoDa::parse(&bytes).ok())
@@ -985,12 +1026,19 @@ fn dialog_animations(source: &dyn Source, catalog: &script_ncs::Catalog) -> Vec<
             if name.is_empty() || name == "****" {
                 return None;
             }
+            let looping = table.flag(row, "looping");
+            let fireforget = table.flag(row, "fireforget");
+            let prefixes = if fireforget && !looping {
+                ["ANIMATION_FIREFORGET_", "ANIMATION_LOOPING_"]
+            } else {
+                ["ANIMATION_LOOPING_", "ANIMATION_FIREFORGET_"]
+            };
             let name = name.to_ascii_uppercase();
             let alias = DIALOG_ALIASES
                 .iter()
                 .find(|(row, _)| *row == name)
                 .map(|(_, constant)| constant.to_string());
-            ["ANIMATION_LOOPING_", "ANIMATION_FIREFORGET_"]
+            prefixes
                 .into_iter()
                 .map(|kind| format!("{kind}{name}"))
                 .chain(alias)
@@ -1126,6 +1174,7 @@ fn stored_body_clips(
     source: &dyn Source,
     rows: &[(String, bool)],
     bakes: Option<(&Bakes, &str)>,
+    bounds: Option<crate::sim_bounds::SimBoundsCtx<'_>>,
 ) -> BTreeMap<(u16, u16), u32> {
     let table: Vec<u8> = played_clips(rows)
         .into_iter()
@@ -1133,39 +1182,45 @@ fn stored_body_clips(
             [&animation.to_le_bytes()[..], name.as_bytes(), &[0]].concat()
         })
         .collect();
-    let place = bakes.map(|(bakes, game)| {
-        let key = store::Key::of(&format!("clips/{GATHERER}"), &[&bakes.world, &table]);
-        (bakes, format!("bake/{game}/clips-v1"), key)
-    });
-    // Each entry 8 bytes: the row, the constant, the length.
-    let decode = |bytes: &[u8]| -> Option<BTreeMap<(u16, u16), u32>> {
-        let (entries, rest) = bytes.as_chunks::<8>();
-        let entry = |&[r0, r1, a0, a1, m0, m1, m2, m3]: &[u8; 8]| {
-            let (row, animation) = (u16::from_le_bytes([r0, r1]), u16::from_le_bytes([a0, a1]));
-            ((row, animation), u32::from_le_bytes([m0, m1, m2, m3]))
+    let build_or_disk = || {
+        let place = bakes.map(|(bakes, game)| {
+            let key = store::Key::of(&format!("clips/{GATHERER}"), &[&bakes.world, &table]);
+            (bakes, format!("bake/{game}/clips-v1"), key)
+        });
+        // Each entry 8 bytes: the row, the constant, the length.
+        let decode = |bytes: &[u8]| -> Option<BTreeMap<(u16, u16), u32>> {
+            let (entries, rest) = bytes.as_chunks::<8>();
+            let entry = |&[r0, r1, a0, a1, m0, m1, m2, m3]: &[u8; 8]| {
+                let (row, animation) = (u16::from_le_bytes([r0, r1]), u16::from_le_bytes([a0, a1]));
+                ((row, animation), u32::from_le_bytes([m0, m1, m2, m3]))
+            };
+            rest.is_empty().then(|| entries.iter().map(entry).collect())
         };
-        rest.is_empty().then(|| entries.iter().map(entry).collect())
+        if let Some(clips) = place
+            .as_ref()
+            .and_then(|(bakes, kind, key)| decode(&bakes.store.get(kind, key)?))
+        {
+            return clips;
+        }
+        let clips = body_clips(source, rows);
+        if let Some((bakes, kind, key)) = &place {
+            let bytes: Vec<u8> = clips
+                .iter()
+                .flat_map(|(&(row, animation), ms)| {
+                    [row.to_le_bytes(), animation.to_le_bytes()]
+                        .concat()
+                        .into_iter()
+                        .chain(ms.to_le_bytes())
+                })
+                .collect();
+            let _ = bakes.store.put(kind, key, &bytes);
+        }
+        clips
     };
-    if let Some(clips) = place
-        .as_ref()
-        .and_then(|(bakes, kind, key)| decode(&bakes.store.get(kind, key)?))
-    {
-        return clips;
+    match bounds {
+        Some(ctx) => ctx.body_clips(&table, build_or_disk),
+        None => build_or_disk(),
     }
-    let clips = body_clips(source, rows);
-    if let Some((bakes, kind, key)) = &place {
-        let bytes: Vec<u8> = clips
-            .iter()
-            .flat_map(|(&(row, animation), ms)| {
-                [row.to_le_bytes(), animation.to_le_bytes()]
-                    .concat()
-                    .into_iter()
-                    .chain(ms.to_le_bytes())
-            })
-            .collect();
-        let _ = bakes.store.put(kind, key, &bytes);
-    }
-    clips
 }
 
 /// How long the clip each animation of `played_clips` names plays once on
@@ -1189,11 +1244,12 @@ fn body_clips(source: &dyn Source, animation_rows: &[(String, bool)]) -> BTreeMa
     let mut models: BTreeMap<(String, String), Vec<(u16, u32)>> = BTreeMap::new();
     let mut clips = BTreeMap::new();
     for row in 0..u16::try_from(rows).unwrap_or(u16::MAX) {
-        let Ok(look) = creature::resolve_appearance(source, u32::from(row), None, &mut tables)
+        let Ok((body, model_type)) =
+            creature::resolve_body_model(source, u32::from(row), &mut tables)
         else {
             continue;
         };
-        let key = (look.body.to_ascii_lowercase(), look.model_type);
+        let key = (body.to_ascii_lowercase(), model_type);
         let lengths = models.entry(key.clone()).or_insert_with(|| {
             // The model and its supermodels, nearest first (a loop stops
             // at eight).
@@ -1235,7 +1291,10 @@ fn body_clips(source: &dyn Source, animation_rows: &[(String, bool)]) -> BTreeMa
                         .then(|| length(&format!("c{name}")))
                         .flatten()
                         .or_else(|| length(name))?;
-                    Some((animation, (seconds.max(0.0) * 1000.0).round() as u32))
+                    Some((
+                        animation,
+                        (sim::math::fmax(seconds, 0.0) * 1000.0).round() as u32,
+                    ))
                 })
                 .collect()
         });
@@ -1460,12 +1519,14 @@ fn k1_clip_probes(source: &dyn Source) -> Vec<(&'static str, Result<String, Stri
     let rows = gesture_rows(source);
     let wanted = [
         (1, None),
+        (33, Some(4)),
         (44, Some(108)),
         (55, Some(102)),
         (58, Some(13)),
         (121, Some(15)),
+        (125, Some(113)),
         (148, Some(19)),
-        (150, Some(116)),
+        (150, Some(asset_odyssey::creature::LOOPED + 72)),
     ];
     let wrong: Vec<_> = wanted
         .iter()
@@ -1491,7 +1552,7 @@ fn k1_clip_probes(source: &dyn Source) -> Vec<(&'static str, Result<String, Stri
             checked(
                 wrong.is_empty() && !rows.is_empty(),
                 format!(
-                    "rows 44 Victory, 55 Scratch_Head, 58 Drunk, 121 Use_Computer_LP, 150 Choked play their aliases' constants, 148 Ready 19, the empty row 1 none (wrong: {wrong:?})"
+                    "rows 33 Worship (4), 44 Victory, 55 Scratch_Head, 58 Drunk, 121 Use_Computer_LP (15), 125 Use_Computer (113), 148 Ready (19), 150 Choked (20072), empty row 1 none (wrong: {wrong:?})"
                 ),
             ),
         ),
@@ -1803,8 +1864,16 @@ pub fn voice_resolution_probes() -> Vec<(&'static str, Result<String, String>)> 
     let empty = BTreeMap::new();
 
     let build = |voiced: Option<&BTreeMap<String, u32>>| {
-        script_library(&source, &data, Vec::new(), (&spoken, &[]), voiced, None)
-            .map(|built| built.library)
+        script_library(
+            &source,
+            &data,
+            Vec::new(),
+            (&spoken, &[]),
+            voiced,
+            None,
+            None,
+        )
+        .map(|built| built.library)
     };
 
     let unimported = build(None);

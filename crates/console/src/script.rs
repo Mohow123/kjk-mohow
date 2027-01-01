@@ -19,6 +19,38 @@ pub enum Command {
     /// giving their size (`1280x720`), then each frame's ms since the first:
     /// what a video of them is timed by.
     Film(String, Duration),
+    /// A film on its own clock (`film 80s NAME 30fps`): the game's time
+    /// moves exactly one frame's share of a second for each frame it
+    /// renders, and every frame is recorded, however long each takes to
+    /// draw. Its frames are `frames` in all, `fps` a second, and the film
+    /// clock (`Timeline`) is 0 at its first.
+    FilmFrames {
+        name: String,
+        frames: u32,
+        fps: u32,
+    },
+    /// A film on its own clock that rolls while the script goes on (`roll
+    /// NAME 60fps`): from the next frame on, the game's time moves exactly
+    /// 1/`fps` of a second for each frame it renders, and every frame is
+    /// recorded to `<name>.rgb`, as `FilmFrames` records them. The commands
+    /// after it run meanwhile, so a script can press buttons on film and
+    /// count its time in frames (`wait 30f` is half a second at 60fps).
+    /// It finishes at once.
+    Roll {
+        name: String,
+        fps: u32,
+    },
+    /// Ends a `roll`: the game's time runs with the clock again, and the
+    /// command finishes once every frame rolled is written, with
+    /// `<name>.txt` as a film's.
+    Cut,
+    /// Moves the camera along a path on the film clock (`path FILE`), or
+    /// lets it go (`path off`).
+    Path(Option<crate::path::CameraPath>),
+    /// Sets how hard it rains on the film clock, going from one intensity to
+    /// another over a time (`rain 0 1 30 8`: from 0 to 1 over 30 s, 8 s in),
+    /// or hands the rain back to the weather (`rain off`).
+    Rain(Option<crate::rain::RainRamp>),
     /// Writes the runtime's state to `<name>.json` in the run folder.
     Dump(String),
     /// Puts the camera at a point (game space, metres) looking along a yaw
@@ -114,6 +146,8 @@ const CLIP_USAGE: &str = "clip takes a name, seconds of game time and fps";
 /// captures while the game runs.
 const CLIP_FPS: u32 = 12;
 
+const RAIN_USAGE: &str =
+    "rain takes from, to, seconds and a start in seconds (rain 0 1 30 8), or off";
 const CAMERA_USAGE: &str = "camera takes five or six numbers: x y z yaw pitch [fov]";
 const SIZE_USAGE: &str =
     "size takes a width and a height in pixels, each from 1 to 8192, or 0 0 for a minimized window";
@@ -143,6 +177,26 @@ impl fmt::Display for Command {
             Command::Film(name, duration) => {
                 write!(f, "film {}ms {name}", duration.as_millis())
             }
+            Command::FilmFrames { name, frames, fps } => {
+                write!(f, "film {frames} frames at {fps} fps {name}")
+            }
+            Command::Roll { name, fps } => write!(f, "roll {name} {fps}fps"),
+            Command::Cut => f.write_str("cut"),
+            Command::Path(Some(path)) => {
+                write!(
+                    f,
+                    "path of {} keys over {} s",
+                    path.keys().len(),
+                    path.length()
+                )
+            }
+            Command::Path(None) => f.write_str("path off"),
+            Command::Rain(Some(ramp)) => write!(
+                f,
+                "rain {} {} {} {}",
+                ramp.from, ramp.to, ramp.seconds, ramp.start
+            ),
+            Command::Rain(None) => f.write_str("rain off"),
             Command::Dump(name) => write!(f, "dump {name}"),
             Command::Camera(pose) => {
                 write!(
@@ -338,6 +392,10 @@ pub fn parse_with_edits(script: &str) -> Result<Vec<Command>, ParseError> {
 fn parse_script(script: &str, edits: bool) -> Result<Vec<Command>, ParseError> {
     let mut commands = Vec::new();
     let (mut screenshots, mut dumps, mut films) = (0, 0, 0);
+    // The `roll` not yet cut, for its error: a script never ends, quits or
+    // rolls again with a film still rolling, as its frames would never all
+    // be written.
+    let mut rolling: Option<ParseError> = None;
     let pieces = commands_of(script)?;
     for (index, text) in pieces.into_iter().enumerate() {
         let error = |reason: &str| ParseError {
@@ -381,6 +439,21 @@ fn parse_script(script: &str, edits: bool) -> Result<Vec<Command>, ParseError> {
                 file_stem(name).ok_or_else(|| error("names use letters, digits, '-' and '_'"))?,
                 of.to_ascii_lowercase(),
             ),
+            ("film", [amount, name, fps]) => {
+                let usage = "a film on its own clock is film DURATION NAME FPSfps, with FPS from 16 to 120, like film 80s pad 30fps";
+                let Some(WaitFor::Time(duration)) = wait_for(amount) else {
+                    return Err(error(usage));
+                };
+                let name = file_stem(name)
+                    .ok_or_else(|| error("names use letters, digits, '-' and '_'"))?;
+                let fps = fps
+                    .strip_suffix("fps")
+                    .and_then(|fps| fps.parse::<u32>().ok())
+                    .filter(|fps| (FILM_FPS_LEAST..=120).contains(fps))
+                    .ok_or_else(|| error(usage))?;
+                let frames = (duration.as_secs_f64() * f64::from(fps)).round().max(1.0) as u32;
+                Command::FilmFrames { name, frames, fps }
+            }
             ("film", [amount, rest @ ..]) if rest.len() <= 1 => {
                 let Some(WaitFor::Time(duration)) = wait_for(amount) else {
                     return Err(error("film takes a duration like 3s, then a name"));
@@ -396,6 +469,45 @@ fn parse_script(script: &str, edits: bool) -> Result<Vec<Command>, ParseError> {
                 Command::Film(name, duration)
             }
             ("film", _) => return Err(error("film takes a duration like 3s, then a name")),
+            ("roll", [name, fps]) => {
+                let usage = "usage: roll NAME FPSfps (16 to 120, like roll hud 60fps)";
+                let name = file_stem(name)
+                    .ok_or_else(|| error("names use letters, digits, '-' and '_'"))?;
+                let fps = fps
+                    .strip_suffix("fps")
+                    .and_then(|fps| fps.parse::<u32>().ok())
+                    .filter(|fps| (FILM_FPS_LEAST..=120).contains(fps))
+                    .ok_or_else(|| error(usage))?;
+                Command::Roll { name, fps }
+            }
+            ("roll", _) => return Err(error("roll takes a name, then a rate like 60fps")),
+            ("cut", []) => Command::Cut,
+            ("cut", _) => return Err(error("cut takes no arguments")),
+            ("path", ["off"]) => Command::Path(None),
+            ("path", [file]) => {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|why| error(&format!("path: {file}: {why}")))?;
+                Command::Path(Some(
+                    crate::path::CameraPath::parse(&text)
+                        .map_err(|why| error(&format!("path: {file}: {why}")))?,
+                ))
+            }
+            ("path", _) => return Err(error("path takes a file of keys, or off")),
+            ("rain", ["off"]) => Command::Rain(None),
+            ("rain", [from, to, seconds, start @ ..]) if start.len() <= 1 => {
+                let number = |word: &str| word.parse::<f32>().ok().filter(|v| v.is_finite());
+                let ramp = (|| {
+                    Some(crate::rain::RainRamp {
+                        from: number(from)?.clamp(0.0, 1.0),
+                        to: number(to)?.clamp(0.0, 1.0),
+                        seconds: number(seconds)?.max(0.0),
+                        start: start.first().map_or(Some(0.0), |start| number(start))?,
+                    })
+                })()
+                .ok_or_else(|| error(RAIN_USAGE))?;
+                Command::Rain(Some(ramp))
+            }
+            ("rain", _) => return Err(error(RAIN_USAGE)),
             ("dump", []) => {
                 dumps += 1;
                 Command::Dump(format!("dump-{dumps}"))
@@ -489,7 +601,7 @@ fn parse_script(script: &str, edits: bool) -> Result<Vec<Command>, ParseError> {
                     [fps] => fps
                         .parse()
                         .ok()
-                        .filter(|fps| (1..=120).contains(fps))
+                        .filter(|fps| (FILM_FPS_LEAST..=120).contains(fps))
                         .ok_or_else(|| error("record: fps is 1 to 120"))?,
                     _ => unreachable!("guarded"),
                 };
@@ -526,9 +638,32 @@ fn parse_script(script: &str, edits: bool) -> Result<Vec<Command>, ParseError> {
             }
             _ => Command::Line(text.to_string()),
         };
+        match &command {
+            Command::Roll { .. } if rolling.is_some() => {
+                return Err(error("a roll is rolling already: cut it first"));
+            }
+            Command::Roll { .. } => {
+                rolling = Some(error("a roll needs a cut before the script ends"));
+            }
+            Command::Cut if rolling.take().is_none() => {
+                return Err(error("no roll is rolling"));
+            }
+            Command::Quit | Command::Crash if rolling.is_some() => {
+                return Err(error("cut the roll first"));
+            }
+            // A film sets the game's clock of its own and hands it back to
+            // the real one when it ends, under a roll still rolling.
+            Command::Film(..) | Command::FilmFrames { .. } if rolling.is_some() => {
+                return Err(error("cut the roll before another film"));
+            }
+            _ => {}
+        }
         commands.push(command);
     }
-    Ok(commands)
+    match rolling {
+        Some(error) => Err(error),
+        None => Ok(commands),
+    }
 }
 
 /// A recording: game time held at each frame's moment in turn, a
@@ -615,3 +750,9 @@ fn file_stem(name: &str) -> Option<String> {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     ok.then(|| name.to_string())
 }
+
+/// The fewest frames a second a film on its own clock may have. The game
+/// catches up at most 8 of its 125 steps a second in one frame, which is
+/// 64 ms. A frame longer than that would leave the game behind the film's
+/// clock, so a frame must be at most 1/16 of a second.
+const FILM_FPS_LEAST: u32 = 16;

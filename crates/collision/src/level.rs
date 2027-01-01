@@ -18,6 +18,7 @@
 //! sim's to keep; the level holds only the current one of each.
 
 use crate::brush::{self, Clip, Swept};
+use crate::vector::{DetFloat as _, fmax};
 use crate::{
     CONTACT_GAP, Capsule, CollisionWorld, Contents, Extents, Plane, Shape, Surface, Trace,
 };
@@ -95,12 +96,26 @@ const LEAF: usize = 4;
 /// clip epsilon.
 pub const TRIANGLE_DEPTH: f32 = 0.01;
 
+/// The furthest a corner of a level's triangle can be from the origin along
+/// any axis, in metres. The furthest corner in either KOTOR game is 10 km
+/// out. A corner further than this comes from a damaged file. Its triangle
+/// would cross the whole area, and past about 1e20 its planes overflow and
+/// the slab is solid everywhere.
+const FURTHEST: f32 = 100_000.0;
+
+/// Whether `corner` can be a corner of a level's triangle: every coordinate
+/// is a number and none is further out than [`FURTHEST`].
+pub fn plausible(corner: [f32; 3]) -> bool {
+    corner.iter().all(|c| c.abs() <= FURTHEST)
+}
+
 /// Collects brushes, then builds the tree.
 #[derive(Debug, Clone, Default)]
 pub struct LevelBuilder {
     brushes: Vec<Brush>,
     planes: Vec<Plane>,
-    /// Inputs that make no brush (degenerate triangles).
+    /// Inputs that make no brush (triangles with no area, or with a corner
+    /// that is not [`plausible`]).
     pub refused: usize,
 }
 
@@ -126,8 +141,8 @@ impl LevelBuilder {
         let mut max = [f32::NEG_INFINITY; 3];
         for p in points {
             for i in 0..3 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
+                min[i] = min[i].fmin(p[i]);
+                max[i] = max[i].fmax(p[i]);
             }
         }
         self.brushes.push(Brush {
@@ -146,11 +161,16 @@ impl LevelBuilder {
     /// behind its face (the side its corners turn anticlockwise from). The
     /// brush clip needs a solid to have an inside: through a flat one, a
     /// trace's way in and way out fall on the same fraction and it passes.
-    /// False (and counted in `refused`) when it has no area.
+    /// False (and counted in `refused`) when it has no area or a corner is
+    /// not [`plausible`].
     pub fn triangle(&mut self, corners: [[f32; 3]; 3], tag: Tag) -> bool {
         let [a, b, c] = corners;
-        let Some(normal) = brush::normalize(brush::cross(brush::sub(b, a), brush::sub(c, a)))
-        else {
+        let normal = corners
+            .into_iter()
+            .all(plausible)
+            .then(|| brush::normalize(brush::cross(brush::sub(b, a), brush::sub(c, a))))
+            .flatten();
+        let Some(normal) = normal else {
             self.refused += 1;
             return false;
         };
@@ -250,10 +270,10 @@ fn split(
     for &index in slice.iter() {
         let brush = &brushes[index as usize];
         for i in 0..3 {
-            min[i] = min[i].min(brush.min[i]);
-            max[i] = max[i].max(brush.max[i]);
-            cmin[i] = cmin[i].min(centroid(brush, i));
-            cmax[i] = cmax[i].max(centroid(brush, i));
+            min[i] = min[i].fmin(brush.min[i]);
+            max[i] = max[i].fmax(brush.max[i]);
+            cmin[i] = cmin[i].fmin(centroid(brush, i));
+            cmax[i] = cmax[i].fmax(centroid(brush, i));
         }
     }
     let here = nodes.len();
@@ -428,9 +448,13 @@ impl<T: Copy> Answers<T> {
         self.newer.insert(key, answer);
     }
 
-    #[cfg(feature = "probes")]
     fn len(&self) -> usize {
         self.newer.len() + self.older.len()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        let entry = std::mem::size_of::<MemoKey>() + std::mem::size_of::<T>() + 1;
+        (self.newer.capacity() + self.older.capacity()).saturating_mul(entry)
     }
 }
 
@@ -478,6 +502,11 @@ impl Memo {
     /// the one asked for longest ago, and the answers of the other lists
     /// stay.
     fn states(&mut self, states: &[u8]) -> u32 {
+        if let Some((number, kept)) = self.states.last()
+            && **kept == *states
+        {
+            return *number;
+        }
         if let Some(at) = (self.states.iter()).position(|(_, kept)| **kept == *states) {
             let last = self.states.len() - 1;
             self.states[at..].rotate_left(1);
@@ -587,11 +616,57 @@ impl Stated<'_> {
     }
 }
 
+impl Built {
+    /// Approximate heap memory footprint (bytes) of the static collision BVH,
+    /// brushes, planes, and entity state tables.
+    pub fn memory_bytes(&self) -> usize {
+        self.brushes.capacity() * std::mem::size_of::<Brush>()
+            + self.planes.capacity() * std::mem::size_of::<Plane>()
+            + self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.order.capacity() * std::mem::size_of::<u32>()
+            + self.entities.capacity() * std::mem::size_of::<u32>()
+            + self.states.capacity() * std::mem::size_of::<u8>()
+            + std::mem::size_of::<Built>()
+    }
+}
+
 impl Level {
     #[cfg(feature = "probes")]
     pub(crate) fn remembered_answers(&self) -> usize {
+        self.remembered_answers_count()
+    }
+
+    /// Number of trace/fit answers currently cached inside this level's
+    /// runtime `Remembered` memo.
+    pub fn remembered_answers_count(&self) -> usize {
         let memo = (self.remembered().0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         memo.traces.len() + memo.fits.len()
+    }
+
+    /// Replaces the runtime trace/fit memo with an empty default, releasing
+    /// the generational `HashMap` allocations (~25 MiB after play) when an
+    /// area becomes inactive inside `AreaCache`.
+    pub fn forget_answers(&self) {
+        let mut memo =
+            (self.remembered().0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *memo = Memo::default();
+    }
+
+    /// Approximate heap memory footprint (bytes). When `include_memo` is
+    /// `false` (for an active level with `Arc::strong_count > 1`), skips
+    /// locking the `Remembered` mutex so sim traces never contend.
+    pub fn memory_bytes(&self, include_memo: bool) -> usize {
+        let static_bytes = (**self).memory_bytes();
+        if !include_memo {
+            return static_bytes;
+        }
+        let memo = (self.remembered().0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let states_bytes: usize = memo
+            .states
+            .iter()
+            .map(|(_, s)| s.len() + std::mem::size_of::<(u32, Box<[u8]>)>())
+            .sum();
+        static_bytes + states_bytes + memo.traces.memory_bytes() + memo.fits.memory_bytes()
     }
 }
 
@@ -722,8 +797,8 @@ impl Level {
                 maxs: extents.maxs,
             }
         };
-        let min = std::array::from_fn(|i| from[i].min(to[i]) + extents.mins[i]);
-        let max = std::array::from_fn(|i| from[i].max(to[i]) + extents.maxs[i]);
+        let min = std::array::from_fn(|i| from[i].fmin(to[i]) + extents.mins[i]);
+        let max = std::array::from_fn(|i| from[i].fmax(to[i]) + extents.maxs[i]);
         let mut passes = true;
         self.visit(min, max, |_, brush| {
             let own = brush.slot == u32::MAX
@@ -1321,8 +1396,8 @@ impl Path {
             let a = (lo - start[i]) / delta[i];
             let b = (hi - start[i]) / delta[i];
             let (a, b) = if a < b { (a, b) } else { (b, a) };
-            t0 = t0.max(a);
-            t1 = t1.min(b);
+            t0 = t0.fmax(a);
+            t1 = t1.fmin(b);
             if t0 > t1 {
                 return None;
             }
@@ -1371,7 +1446,7 @@ impl DropIndex {
         if !(b >= 0.0 && a < n as f32) {
             return None;
         }
-        Some(((a.max(0.0) as u32).min(n - 1), (b as u32).min(n - 1)))
+        Some(((a.fmax(0.0) as u32).min(n - 1), (b as u32).min(n - 1)))
     }
 }
 
@@ -1419,8 +1494,8 @@ impl Level {
             let highest = corners
                 .iter()
                 .map(|[x, y]| (moved - n[0] * x - n[1] * y) / n[2])
-                .fold(f32::NEG_INFINITY, f32::max);
-            ceiling = ceiling.min(highest);
+                .fold(f32::NEG_INFINITY, fmax);
+            ceiling = ceiling.fmin(highest);
         }
         // A centimetre over, for rounding: a ceiling too high costs only a
         // clip, one too low a wrong answer.
@@ -1554,7 +1629,7 @@ impl Level {
             let clip = brush::clip(planes, start, end, &swept);
             match clip {
                 Clip::Hit { fraction, .. } if fraction < enter => {
-                    strays.hit = Some(strays.hit.map_or(fraction, |hit| hit.min(fraction)));
+                    strays.hit = Some(strays.hit.map_or(fraction, |hit| hit.fmin(fraction)));
                 }
                 Clip::StartSolid | Clip::AllSolid if enter > 0.0 => strays.inside = true,
                 _ => {}
@@ -1619,7 +1694,7 @@ impl Found {
                     trace.fraction = fraction;
                     trace.plane = plane;
                     self.best = index;
-                    self.limit = self.limit.min(fraction);
+                    self.limit = self.limit.fmin(fraction);
                 }
             }
         }
@@ -1710,6 +1785,10 @@ impl CollisionWorld for Level {
 
     fn level(&self) -> Option<&Level> {
         Some(self)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.brushes.is_empty()
     }
 }
 

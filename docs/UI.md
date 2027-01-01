@@ -103,6 +103,31 @@ and the log says why. KOTOR 2 is read as installed, `override/` included
   item, Tatooine's star map datapad) is read from that module wherever
   the item is carried, as KOTOR's save keeps the item whole
   (`GuiAssets::item`; issue 165).
+- A list's scroll bar is drawn as KOTOR 2 draws it, in both games, in
+  the skin's colours (`Painter::scrollbar`, `paint::bar_parts`). The bar
+  is drawn four fifths as wide as its place in the layout, about the
+  place's middle. The bar's frame (`BORDER`) stands between an arrow at
+  its top and an arrow at its foot. The thumb stands inside the frame, in
+  from its edges by the frame's dimension, and it is as long as the share
+  of the rows that shows. A list of rows to pick, such as the save list,
+  shows its bar at all times while it has rows, also while every row
+  shows, and the thumb then fills the frame; an empty list has no bar. A
+  menu's list of words to read, such as an item's description, also shows
+  its bar at all times, as KOTOR 2's menus do (`Painter::menu`). A popup's
+  message, and words to read elsewhere, show their bar only while the
+  words do not fit. Both arrows show whenever the bar does, and they pulse
+  at the alpha of KOTOR's pulsing borders (`Stack::pulsing`). Clicking a
+  scroll bar's arrow steps the list one row (or line, for read lists), and
+  holding the button down over the arrow repeats after a short delay. Each
+  arrow takes clicks across the whole width of the bar's place, so the
+  thinner bar is as easy to hit. The conversation's replies, the console's
+  log and the rows of the `scroll` component show their bars only while
+  they do not fit.
+- A list box's frame stops 1 before the place of a scroll bar that stands
+  inside the box at its right or at its left (`Painter::list_frame`). The
+  bar then stands outside the frame, as in KOTOR 2. The frame leaves that
+  room only while the bar shows (`Painter::bar_shows`). A popup's message
+  whose words all fit has no bar, and its frame takes its whole box.
 - KOTOR 2's full screens are opaque 800 × 600 frames, black round them in
   a larger window. The in-game bar shows the party member the pages show:
   portrait, vitality and force, name, and each class it has with its
@@ -127,11 +152,44 @@ and the log says why. KOTOR 2 is read as installed, `override/` included
   `Action::Watch`), where a click on the portrait beside it would
   make it lead; both name the member by its body (`MemberView::id`).
 - The inventory's and the store's filters sort items by kind
-  (`vm::ItemKind`, from the template). An item row shows its icon in a
-  square beside its name, as in KOTOR 2.
+  (`vm::ItemKind`, from the template). An item row shows its icon beside
+  its name in KOTOR 2's own frame (`uibit_eqp_itm1`, the frame its equip
+  screen draws round an item's icon), tinted as the row's border is: lit
+  with the row, warmer under the pointer, red where refused. Where the
+  layout's art lacks that frame, the icon stands in a square drawn as the
+  row's border. A stack stands in the frame KOTOR 2 draws with a dark box
+  at its bottom right for the count (`uibit_eqp_itm2`, and
+  `uibit_eqp_itm3` with a wider box for three digits), its count written
+  in the middle of the box.
+- The rows of the item lists are seven ninths as tall as their layout
+  gives them (`screens::fit_item_rows`). This covers the Equip and
+  Inventory pages, the store, the container, the upgrade screens and the
+  workbench. KOTOR 2 draws its save rows at about five ninths of the
+  height kjk's layout gives them, which made item rows too short, and the
+  full height looked too tall, so the share is halfway between. It has not
+  been measured on an item list. The icon beside each row's words is as
+  tall as its row, so it shrinks with it. A KOTOR 1 item row
+  (`ProtoItem`) keeps its height. The save list's rows keep the height
+  their layout gives them.
 - The main menu shows KOTOR 1's logo (KOTOR 2's own in a KOTOR 2
   campaign). The loading screen is the campaign's own layout, so it shows
   the campaign's own logo.
+- The mouse cursor is KOTOR's own arrow, from the game whose menus show
+  (`game::view_mods::show_cursor`). KOTOR 1's arrow is blue and KOTOR 2's
+  is teal. While the left or the right mouse button is held, the arrow's
+  pressed form shows, whose ring glows. Both games draw these two cursors
+  from their Windows executable, and so does kjk
+  (`fmt_odyssey::exe_cursor`). The arrow is the executable's cursor group
+  1, and the pressed arrow is group 2. An install without an executable,
+  such as a port to macOS or Linux, shows the textures `gui_mp_defaultu`
+  and `gui_mp_defaultd` instead. A view mod that frees the cursor may name
+  another of KOTOR's cursors, a texture. When a cursor is not found, the
+  system's arrow shows.
+- On the main menu, Up and Down go round at the ends of the buttons. Up
+  on Solo moves the focus to Exit, and Down on Exit moves it to Solo
+  (`Screen::focus_wraps`). A screen that goes round so moves the focus
+  round only when nothing takes it that way, by the layout's links or by
+  the controls' places.
 - The main menu is in the game played last (`game::menu_figure`): the
   newer of the newest save (one's own or a copy of a host's) and the note
   every machine keeps beside the saves of the module it last played, how
@@ -171,7 +229,9 @@ and the log says why. KOTOR 2 is read as installed, `override/` included
   figure's own `camerahook` (a human's 1.63 m, so the view's middle is at
   0.9 m), seeing 22.726° top to bottom; T3-M4, HK-47 and Zaalbar have hooks
   of their own on the stage (`camerahookt`, `camerahookh`, `camerahookz`),
-  picked by tag. The stage's lights, as the pose sets them, light the figure with
+  picked by tag or by the body's model. Hanharr uses Zaalbar's. The party
+  selection's companion stands on the same stage and has the same hooks. The
+  stage's lights, as the pose sets them, light the figure with
   no ambient (the key light's 50× strength kept to full, its hue kept: an
   assumption). A 3D view's image is drawn texel for texel (`ui.wgsl`).
   Behind it the stage's
@@ -426,6 +486,21 @@ item gone leaves the slots empty. The
 recoloured saber is drawn by its own template (`weapons::sheet_models`:
 the worn item's `ModelVariation`).
 
+The bench names who has each item equipped. This is kjk's own addition,
+and neither game does it. A player asked for it on 20 December 2026,
+because they keep every lightsaber they find and could not tell which one
+each companion holds. When a party member has an item equipped in one of
+their slots, the second weapon set included, the item's row in the list
+shows the member's name in parentheses after the item's name, as in
+"Lightsaber (Visas Marr)". The slot screen's title shows the same words.
+The name is the one the party screens show for that member. An item in
+the party's inventory, an item that a member holds without having it
+equipped, and an item whose wearer has no name show the item's name
+alone. On a base such as the Ebon Hawk, the bench also lists the items of
+the companions who wait there, so their items show their names too
+(`character::upgrades`, `UpgradeItem::worn_by` and `UpgradeItem::label`).
+UI probe `upgrade_wearer`.
+
 Party selection (`party`, KOTOR 2's `partyselect_p`, `game::script_screens`)
 is KOTOR's over the party table the host tells (`vm::PartySelectionView`,
 `docs/WORLD-STATE.md`, "The selection screen"): each available companion's
@@ -611,7 +686,10 @@ of more than one seat:
   while a guest asks the host in, each "Carth asks you to join:
   Garouk", then "Y: accept   N: end" in the highlight colour, the bound
   keys named (key mapping "Accept a join request" Y, "End a join
-  request" N). It stands in the top bar's bottom right corner while the
+  request" N). A guest at a computer needs the host for one reply only,
+  so its card reads "Carth asks you to approve a choice: Terminal", then
+  "Y: approve   N: decline". It stands in the top bar's bottom right
+  corner while the
   host walks, under the top bar while the host talks, never wider than
   half the replies, on a black backing. The keys answer the first
   guest asking (`Action::Request`) while no screen is open; while an
@@ -679,6 +757,75 @@ Running and checking:
   player who forgets the key gets the HUD back. Headless runs press it
   with `ui hotkey hide_interface`, and `dump` writes `hud_hidden` in the
   `ui` fact.
+- A game built on kjk that draws its own menu and its own play screens can
+  choose which of kjk's in-game screens the player may open in play. It
+  inserts the resource `game::ui_view::InGameScreens`, which has two
+  fields.
+  - `menu` says whether Escape (or a pad's Start), with no screen open,
+    opens kjk's menu. It also covers the HUD's options button and the
+    options tab on the bar at the top of kjk's in-game screens. When it is
+    false, none of them opens the menu. Instead, each press of Escape or
+    Start, and each click on the HUD's options button, sends the message
+    `MenuKeyPressed` once, for the game to open its own menu. The click
+    makes the HUD's click sound. A held Escape is one press, because the
+    screens' input (`ui_input::gather`) ignores the operating system's
+    repeats of Escape. That filter covers kjk's screens and the summary
+    box. The console and photo mode read the keyboard themselves and do
+    not go through it. Escape during a conversation sends the message
+    too, so the game decides what Escape does there. A press of Escape or
+    Start sends the message only when no screen is open. It sends nothing
+    in photo mode, while the console is open, or during a movie or the
+    startup splash. The HUD's options button stays shown, because its
+    click asks for the game's menu.
+  - kjk also sends `MenuKeyPressed` while the game's own menu is open,
+    because kjk cannot see that menu. Escape and the HUD's options button
+    send it the same way as before. A game should treat the message as a
+    toggle, so a second press closes its menu.
+  - `screens` is the set of `InGameScreen`s that may open: the inventory,
+    equipment, character, messages, journal, map, party, abilities and
+    action bar setup. A screen left out opens neither from its key nor
+    from the HUD.
+  - kjk writes the screens left out, and `options_in_game` when `menu` is
+    false, to the view model's `shut_screens` list. The screen stack
+    (`ui::screen::Stack::follow`) refuses every request from a screen to
+    open or turn to a screen on that list. That covers the bar's tabs,
+    the journal's Messages button and the abilities page's Action bar
+    button. The bar hides the tab of a screen left out, and the bar's
+    shoulder buttons (a pad's LB and RB) pass over it. The journal hides
+    its Messages button when the messages are left out. The abilities
+    page hides its Action bar button when the action bar setup is left
+    out. Back on the action bar setup normally turns to the abilities
+    page. When the abilities page is left out, Back closes the setup
+    instead.
+  - On the HUD, a menu button for a screen left out is hidden. The
+    minimap and the leader's portrait stay shown, because they show the
+    area and the leader. When their screen is left out, they do not light
+    up under the pointer, make no sound, and open nothing. A button that a
+    view mod makes with `@hud:open:<screen>` is different. It stays drawn
+    and still lights up under the pointer, because kjk does not know which
+    of a view mod's controls open a screen. Only its click follows the
+    setting, and a click on it for a screen left out opens nothing and
+    makes no sound. The decision for each HUD click is one function,
+    `ui_view::hud_click`, which says whether the click opens a screen,
+    asks for the game's menu, or does nothing.
+  - A screen's key still closes the screen when the screen is open.
+  - Without the resource, or with its default, every screen opens.
+  - kjk does not clear the keys' presses. `pad::Actions` keeps the
+    screens' keys while a screen, a movie or a conversation has the keys.
+    A game that reads them must check for itself whether kjk's screens are
+    open (`UiOpen`), a movie plays, or a conversation runs.
+  - The setting does not cover the settings screens, the save and load
+    screens, any other screen that a view mod opens with
+    `@hud:open:<name>`, the console, conversations, loading screens, or
+    a screen that a script or the game opens. `Stack::open`, which kjk
+    calls itself, is not checked.
+  - The Escape that skips a movie sends nothing, with or without the
+    resource. This also changes kjk's own game. Before, the Escape that
+    skipped a movie also reached play and opened kjk's menu behind the
+    movie. Now it only skips the movie. While a movie or the startup
+    splash plays, Back is removed for every screen, not only for play, so
+    a screen that is open at that moment does not get Back either.
+  - The probes are `kjk sim probes`, group "in-game screens".
 - Breaks and ready checks (`game::party_calls`, `PARTY.md`): Z calls
   or ends a break (during another's, it asks and is told it is not its
   own), Y is ready (the host's after 5 s: go now), the in-game
@@ -714,7 +861,9 @@ Running and checking:
   (the view model of that moment as a capture of play; "Captures of play"
   below), `ui press <TAG>` (`ui press <TAG> 300ms`: that long after the
   command, so a `film` that follows it films the press. With no screen
-  open, the press is dropped and the console says so),
+  open, the press is dropped and the console says so), `ui power ROW` (the
+  Force power of that `spells.2da` row chosen in the abilities page's list
+  of powers, which must be open),
   `ui nav up|down|left|right|activate`, `ui type <text>`, `ui back`,
   `ui close`, `ui security [spike]`, `ui use TAG open|close|talk|use` (a
   Use of the nearest object so tagged), `ui wear TEMPLATE` and `ui unwear
@@ -773,12 +922,12 @@ Running and checking:
 - The options (`ui::screens::options`, a table per page): gameplay's
   inverted camera and its Camera page (ours, on TSL's unused second
   reverse box, drawn as the Mouse Settings button is; `optsound`'s layout
-  with its sliders hidden and eight copies of its Advanced button in their
-  place, `screens::stack_under` and `screens::raise_to`). The eight buttons
+  with its sliders hidden and nine copies of its Advanced button in their
+  place, `screens::stack_under` and `screens::raise_to`). The nine buttons
   open the Default Camera, Melee Camera and Guns Camera pages and the
-  Reticle Settings page (below), set whether the camera glides between
-  the cameras, how closely the camera follows and the body's fade
-  (`MOVEMENT.md`), and turn the Low Health Vignette on or off
+  Reticle Settings page (below), set how the camera glides between
+  the cameras (On, Steady or Off), how closely the camera follows, whether
+  it sways after a turn and the body's fade (`MOVEMENT.md`), and turn the Low Health Vignette on or off
   (`display.low_health_vignette`, on by default). While it is on, no menu,
   conversation or photo mode is open, and the HUD shows the player alive with
   health at a quarter of its most or less, a red vignette comes in from the
@@ -850,7 +999,7 @@ Running and checking:
   Effects Quality. It steps between Low and High (`display.effects`,
   High). At High, smoke, mist and the other particles of KOTOR's emitters
   are drawn as before. At Low they are drawn at half the frame's width and
-  half its height, and then laid over the frame (`game::effects_quality`).
+  half its height, and then laid over the frame (`game_render::effects_quality`).
   KOTOR 2 has no such option, so this is also a deliberate change.
   KOTOR 2's Anisotropy row on the advanced page, just above Lighting, is
   Ambient Occlusion.
@@ -957,10 +1106,14 @@ Running and checking:
   uses (`play_view::Hands`, `ui::draw::RETICLES`):
   - Interaction Stepping (`display.interaction_stepping`): it starts on,
     and an unset setting counts as on (`draw::interaction_stepping`). On,
-    Swap to previous and next interaction and the mouse wheel step past the
-    target's interactions to other objects ("Targeting and use", "The
-    block"). Off, they only move through the target's own interactions
-    and go round again, as on `main`. With no target, they do nothing.
+    Swap to previous and next interaction step past the target's
+    interactions to other objects ("Targeting and use", "The block"). Off,
+    they only move through the target's own interactions and go round
+    again, as in v0.25.0. With no target, they do nothing. The mouse wheel
+    always works as these keys do with the option off, and it never steps
+    to another object or, locked on, to another enemy.
+    A revision 1 settings file saved it off, and its first load drops that
+    value (`camera_tune::retire_old_defaults`, `MOVEMENT.md`).
   - Interaction reticle on non-enemies (`display.interact_reticle`): the
     reticle round a target that is not hostile ("Targeting and use",
     "The reticle"). It starts on, and an unset setting counts as on
@@ -1094,9 +1247,14 @@ Running and checking:
   (the key in the highlight colour, what it does, its state at the right:
   the foe F3 calls in, god mode bright when on).
 The equip page: a slot chosen lists what the party carries that fits it,
-after "None" and, on a line of its own, what the slot holds marked
-"(Equipped)" (choosing that row changes nothing; the list's rows grow to
-their text, `ListView::fit` with `pick`); Escape (a pad's B) with a slot's list open goes back to the slots, as
+after "None" (with KOTOR's slashed circle, `inone`, as its icon) and, on a
+line of its own, what the slot holds marked "(Equipped)" (choosing that
+row changes nothing; the list's rows grow to their text, `ListView::fit`
+with `pick`). As in KOTOR 2, the slot under the pointer (or the pad's
+cursor) is named in the bar above the list (`LBL_SLOTNAME`), and while no
+slot is chosen the list shows what that slot can equip, never the whole
+inventory; it stays when the pointer leaves the slots, so it can be
+scrolled, and is empty until a slot has been looked at; Escape (a pad's B) with a slot's list open goes back to the slots, as
 the page's Back button does there, and leaves the menu open; on the slots it
 closes the menu, as Close does (`equip_back_key_returns_to_slots`). Equip wears the chosen one on the member the bar's portraits bring up
 (`GameAction::Equip { who, .. }` → `Action::EquipOn`) when the bar marks
@@ -1108,7 +1266,9 @@ slots (`BTN_INV_WEAP_R2`, `…L2`; "Config 2" in the layout) list what the
 first set's hands take and wear it in slots 18 and 19, and Switch Weapons
 (`BTN_SWAPWEAPONS`) exchanges the sets of the member shown
 (`GameAction::SwitchWeapons` → `Action::SwitchWeaponsOn`), greyed for one
-this player does not dress. The swap key (B; TSL's own is H, the
+this player does not dress. With a pad, X on the slots presses Switch
+Weapons, and in a slot's list A wears the item the cursor is on, as X
+does (`Page::activates_primary`). The swap key (B; TSL's own is H, the
 holster's here) swap the seat's body's sets (`Action::SwitchWeapons`,
 `game::weapon_set_view`), a second apart at the least as TSL's client
 keeps them. Level Up opens the level-up screen
@@ -1178,7 +1338,9 @@ The story's progress (`docs/WORLD-STATE.md`) rides in the snapshot
 
 - the journal page lists the quests, the latest updated first, each by
   name with the text of the entry reached (`global.jrl`, from the level's
-  library); a quest whose entry ends it counts 1;
+  library); a quest whose entry ends it counts 1; the pad's triggers step
+  its sort, by time, by name or by planet, round, as they step the
+  Abilities page's Skills, Powers and Feats;
 - the character page's Stance (ours, a copy of Close beside it, as far as
   the member's view reaches; `pages::Character`). It shows the stance set
   the member stands in, or the one it waits for, read from the snapshot
@@ -1383,7 +1545,13 @@ The story's progress (`docs/WORLD-STATE.md`) rides in the snapshot
   the character no more until the player lets go of them. The camera does not turn while the
   wheel is open. An item kind with two or more different items carried
   opens an outer arc that lists every item of that kind the character
-  carries, and its entry shows a stack of frames behind it. The mouse
+  carries, and its entry shows a stack of frames behind it. The mines
+  entry does the same when the party carries two or more kinds of mine
+  kit (`sim::carried_mine_kits`). Its arc lists each kind with the number
+  of kits of it, and opens on the kind the mine key lays now. Letting go on
+  another kind sends `Action::PickMine`, waits for the snapshot to show the
+  choice, and then lays that kind. The mines slot on the bar and the next
+  lay keep the chosen kind until the party has none of it left. The mouse
   wheel, or LB on a pad, steps through the arc. The ring shows up to
   28 entries at once (`RING_SHOWN`) and grows with the number of entries.
   When the character has more than 28 entries, each notch of the mouse
@@ -1464,6 +1632,13 @@ The story's progress (`docs/WORLD-STATE.md`) rides in the snapshot
   recolouring would make yellow; K1's "Item(s) Received" has no place for
   the names, so they follow it as KOTOR 2's line has them
   (`game::progress`, `ui::screens::status_summary`).
+  A status counts as new when it came later on the sim's clock than the
+  last status the view gathered. A new world starts that count over, and
+  every status in its first snapshot counts as new. Another module is a
+  new world, and so is a save loaded from the menu. A save loaded in place
+  is one too: the host's Load after the party fell, or a load during play.
+  Its ticks go on from the world before, but its clock goes back to the
+  save's, and the view tells the new world by that clock.
 
 ## The console
 
@@ -1516,6 +1691,124 @@ Saves created after using a cheat command outside test maps display
 **Cheats used** on the Load Game, Save Game, Solo, and Host screens (in
 KOTOR 2's unused time-played label). Bug reports include `console.txt`
 with the cheats flag and console log.
+
+**Characters, bookmarks, renames and select mode** on the Load Game,
+Save Game, Solo, and Host screens (`ui::screens::save_groups`). The list
+shows the saves of one character at a time, as KOTOR 2's does. Switch
+Characters shows the next character's saves. The characters come in the
+order of their latest saves. A screen opens on the saves of the
+character being played. On the main menu it opens on the character of
+the latest save. Each character made in character creation gets a number
+of its own as its new game starts, and every save of that game records
+it (`CharacterDesc::id`). Two characters with the same name therefore
+keep their saves apart. A character made before kjk gave out these
+numbers is told apart by everything else that was made in character
+creation: the class, the sex, the portrait, the attributes, the skills,
+the name and the feats (`saves::character_key`). Saves that recorded no
+character at all are listed together as "Old Save Game". The character's
+name shows above the save's picture.
+
+kjk adds no buttons to KOTOR 2's layout for these, and the list keeps
+its whole height. With the mouse and the keys, a right click on a save's
+row marks the save as one to keep, and its row then shows a small
+bookmark at its left end. The bookmark is in the interface's colour, as
+KOTOR 2's row arrows are, and in the colour of the row's words while the
+row is lit. The save's name stays centred in the row. A right click on
+that save again takes the bookmark away. A save written over a
+bookmarked save keeps the bookmark. A middle click on a save's row opens
+KOTOR's save name box with the save's name in it, titled Rename, and its
+OK gives the save the name typed. Bookmarking or renaming a save leaves
+the list where it was. A Ctrl+click on a save's row turns on select mode
+and picks that save (`UiInput::ctrl`, `Screen::other_click`). Ctrl+A
+turns on select mode and picks every save in the list that is not
+bookmarked (`Key::SelectAll`). In select mode, clicking a save picks it
+or lets it go, and a picked save's row is red. Delete then asks once,
+and deletes every picked save. In select mode the Back button reads
+Cancel. Cancel and Escape leave select mode, and Back closes the screen
+after that. While hosting, Delete is the seats button, so the Host
+screen has no select mode.
+
+With a pad (`ViewModel::pad_playing`), A loads the save the cursor is
+on, as before. X bookmarks it, or takes its bookmark away, and X never
+loads a save. Y turns on select mode, and in select mode A picks the
+save the cursor is on, Y picks every save that is not bookmarked, and B
+leaves select mode. The View button (Back, Select or Share on some pads,
+the left middle button of a Steam Deck) renames the save. LB shows the
+previous character's saves and RB the next character's, with a click.
+While no pad plays, hints along the screen's foot show what the mouse
+and the keys do, as the pad's hints show its buttons
+(`Screen::mouse_hints`): a right click (Bookmark or Remove Bookmark), a
+middle click (Rename), Ctrl and a left click (Select Saves) and Ctrl and
+A (Select All), each only where it does something. Each input is an icon
+drawn in the pad's buttons' look and at their size (`icons::INPUT_PREFIX`):
+a mouse with the pressed button or its wheel lit, and a key's cap with
+its name, CTRL or A, the two of a pair joined by a plus.
+The hints' words, the pad's and these, are in the colour the screen's
+layout writes its buttons' words in, passing over a button whose words
+are lit in the highlight colour (`screen::hint_tint`). So the journal's
+hints are in the interface's colour, as every other screen's are, and not
+in the pale highlight (yellow in KOTOR 1) its first button is written in.
+The pad's hints name each of these buttons by what it does. Y's hint
+reads Select Saves, and Select All in select mode, so it never reads the
+same as A's Select. The row the cursor is on has the focus's look while
+the list has the focus, and its words pulse, so the focus shows as it
+comes to the list, even with one save.
+
+**The save's details** follow KOTOR 2's save screens
+(`ui::screens::save_groups`). The area's name is split at its first " -
+". The planet stands in the label over the bottom of the save's picture,
+and the area stands under the picture (`save_groups::planet_and_area`).
+Under the area stands the time played, "Time: 1H 43M"
+(`saves::Meta::played`). The game counts it in real seconds while a
+world is played, from a new game's start or on from the time played of
+the save loaded. A save from before saves kept their time played shows
+when it was saved there instead, and so does a save of a game loaded
+from such a save. Each save's row shows when it was saved on a second
+line under its name, "13:41:07 - 20, 08, 2024". That time is local on
+Unix systems, and in UTC with "UTC" after it elsewhere. The inside of a
+row's frame has room for one line only, so the two lines use the row's
+whole height and run over the frame's top and bottom edges, as KOTOR 2
+draws them (`paint::Look::over_frame`). The three boxes
+under the picture show the portraits of the save's party members, the
+leader's in `LBL_PM1` (`saves::Meta::party`). For a new save, the Save
+screen's boxes show the party playing now. A box with no member stays
+empty, with its frame drawn. A new save and an autosave are named after
+the planet alone. The main menu's screen for a game alone is titled
+Single Player.
+
+**A save's screenshot** is taken as KOTOR 2 takes it
+(`game::save_shot`). As a menu opens during play, over the world or
+docked beside it, the window draws the world alone for that frame, with
+no interface over it, and the frame is captured. The world stays drawn
+under a menu that covers it for that frame (`ui_view::rest_scene`), and
+the interface is left out (`photo_mode::bare_shot`). The picture is made
+480 pixels wide and keeps the window's shape. A save made on the save
+screens keeps it, written as `screen.png` in the save's folder, and the
+Save screen's new save shows it (`ViewModel::shot_now`). A quick save
+waits for a picture of its own, taken on the frame after its key, and is
+made without one if none comes within 30 frames. An autosave keeps none.
+A save with no screenshot shows its area's loading picture. The screens
+draw a save's screenshot through the assets, by the name
+`kjkshot/<id>/<saved>` (`SaveView::shot`), and let the screenshots go
+once no save screen is open.
+
+**The pad's keyboard** (`ui::keyboard`) stands under the save rename
+box, the save name box and character creation's name box while a pad
+plays. Its keys are copies of the box's OK button, so they have the
+skin's frames, corners, font and colours, and the stack's sounds. Four
+rows of ten keys hold the digits, the letters and the marks ' , . and -.
+The row under them holds Caps, Space, Delete and Done. Caps makes the
+letters capitals, Delete takes away the last letter, and Done does what
+the box's OK does. The pad's X takes away a letter and its Y types a
+space, wherever the focus is. The rename box starts with its focus on
+the first letter key, and a key typed goes after the save's name.
+The save boxes are popups, so their keys stand under the box's root.
+KOTOR 2's name layout in character creation reaches past the box that
+it draws, so there the keys stand under the box's lowest buttons,
+Cancel and OK, and each key is at most four fifths as tall as OK.
+
+The bumpers switch the menu bar's tabs with the click that a press on a
+tab makes (`screens::tabs::key`).
 
 ## The minimap and the map page
 

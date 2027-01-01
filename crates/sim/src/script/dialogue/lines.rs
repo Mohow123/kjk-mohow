@@ -76,7 +76,10 @@ impl Step<'_> {
         let mut found = None;
         for tagged in crate::script::tagged(self.view, self.out, tag) {
             let squared: f32 = (0..3)
-                .map(|axis| (tagged.at[axis] - origin[axis]).powi(2))
+                .map(|axis| {
+                    let d = tagged.at[axis] - origin[axis];
+                    d * d
+                })
                 .sum();
             if squared <= bar || self.state.always_update.contains(&tagged.id.0) {
                 bar = squared.sqrt();
@@ -229,10 +232,17 @@ impl Step<'_> {
             c.until_ms = now + length;
             c.auto = false;
             c.marks.clear();
+            if is_computer(dlg) {
+                c.asking = ObjectId::INVALID;
+            }
             c.camera = 0;
             c.waits_for = ObjectId::INVALID;
             c.locked |= story_line(library, dlg, entry);
             c.angle = c.entry_angle(entry, node);
+        }
+        // Whoever stands at a computer counts as its asker, clicked or not.
+        if clicked && !is_computer(dlg) {
+            self.face_asker(at);
         }
         let listener = self.listener_for(node, speaker, &self.state.talk.conversations[at], player);
         self.says(at, speaker, listener);
@@ -258,7 +268,10 @@ impl Step<'_> {
         {
             self.out
                 .changes
-                .push(crate::script::Change::ResetDialogPose { who: owner });
+                .push(crate::script::Change::ResetDialogPose {
+                    who: owner,
+                    keep_posture: false,
+                });
         }
         // A lying or sitting gesture lasts through the lines that leave its
         // body out (`combat::gesture::posture`). The party knocked out on
@@ -459,7 +472,9 @@ impl Step<'_> {
     /// Whom `speaker`'s line `node` is said to (S2): the one its `Listener`
     /// names (`participant`); else the previous line's speaker
     /// (`Conversation::pair`); else, at the first line or the speaker
-    /// talking twice running, `pc` (`Step::player`). A line held for a
+    /// talking twice running, the other party (`Conversation::partner`)
+    /// when two non-players converse and it is still there, else `pc`
+    /// (`Step::player`). A line held for a
     /// speaker who left meanwhile is said by the owner (`speaker`); its
     /// `Listener` naming that owner then names no one either, so the line
     /// is not said to the one saying it. A line that names its own speaker
@@ -478,8 +493,9 @@ impl Step<'_> {
             .flatten()
             .filter(|&named| !(stood_in && named == speaker));
         let previous = c.pair.0;
+        let partner = Some(c.partner).filter(|&partner| self.view.thing(partner).is_some());
         named.unwrap_or(if previous == ObjectId::INVALID || previous == speaker {
-            pc
+            partner.unwrap_or(pc)
         } else {
             previous
         })
@@ -493,16 +509,38 @@ impl Step<'_> {
         self.face_pair(at, speaker, listener);
     }
 
-    /// At a line's start (S2), outside an `AnimatedCut` DLG: the listener
-    /// turns to the speaker, then the speaker to the listener (`turn`), at
-    /// once.
+    /// The owner of the conversation at `at`, which a player started by
+    /// using it, turns fully to that player at once, whatever its head arc,
+    /// as in the original games. This is the only turn that
+    /// `SetOrientOnClick` and the creature file's `NotReorienting` switch
+    /// off (`State::turns_on_click`). They do not stop the turns at the
+    /// starts of lines (`face_pair`).
+    fn face_asker(&mut self, at: usize) {
+        let c = &self.state.talk.conversations[at];
+        let who = c.owner;
+        let kept = (self.view.facts(who)).is_some_and(|facts| facts.not_reorienting);
+        if !self.state.turns_on_click(who.0, kept) || !self.may_turn(who, c) {
+            return;
+        }
+        let (Some(from), Some(toward)) = (self.view.thing(who), self.view.thing(c.asker)) else {
+            return;
+        };
+        let yaw = aim(from, toward);
+        self.out
+            .changes
+            .push(crate::script::Change::Face { who, yaw });
+    }
+
+    /// At a line's start (S2), outside an `AnimatedCut` DLG and a computer's
+    /// screen (`is_computer`): the listener turns to the speaker, then the
+    /// speaker to the listener (`turn`), at once.
     pub(super) fn face_pair(&mut self, at: usize, speaker: ObjectId, listener: ObjectId) {
         let c = &self.state.talk.conversations[at];
-        let animated = self
+        let still = self
             .library
             .dialogue(&c.dialog)
-            .is_none_or(|dlg| dlg.animated_cut);
-        if animated {
+            .is_none_or(|dlg| dlg.animated_cut || is_computer(dlg));
+        if still {
             return;
         }
         let turns: Vec<crate::script::Change> = [(listener, speaker), (speaker, listener)]
@@ -512,10 +550,25 @@ impl Step<'_> {
         self.out.changes.extend(turns);
     }
 
+    /// Whether `who` turns in the conversation `c`: a body that is not on
+    /// the lock-orientation list (`lock_turn`) and whose creature file lets
+    /// it walk. The originals ask nothing more. A body that lies down
+    /// (`Character::lying`) also stays as it lies, which is kjk's own rule:
+    /// the Exile on the Ebon Hawk's medbay bed must not swing round when
+    /// the player uses the body.
+    fn may_turn(&self, who: ObjectId, c: &Conversation) -> bool {
+        let Some(thing) = self.view.thing(who).filter(|thing| thing.creature()) else {
+            return false;
+        };
+        let body = self.view.facts(who).and_then(|facts| facts.body);
+        !c.lock_turn.contains(&who)
+            && !self.state.lock_turn.contains(&who.0)
+            && body.is_none_or(|body| body.walk_mps > 0.0)
+            && !(thing.character.as_ref()).is_some_and(|character| character.lying)
+    }
+
     /// How `who`, a body, turns to `to` at a line's start (S2), if it
-    /// turns: not on the lock-orientation list (`lock_turn`), nor kept from
-    /// turning (`SetOrientOnClick`, `State::orient_on_click`, or the creature
-    /// file's `NotReorienting` until a script turns it on); with a head
+    /// turns (`may_turn`): with a head
     /// arc (its template's `Body::head_arc_h`, a player's by its persona's
     /// appearance, `Library::head_arc`) its head may follow, only by
     /// θ − (arc + 1°) where the angle θ to `to` is past the arc, not at all
@@ -528,40 +581,42 @@ impl Step<'_> {
         c: &Conversation,
     ) -> Option<crate::script::Change> {
         let (from, toward) = (self.view.thing(who)?, self.view.thing(to)?);
-        let body = matches!(from.kind, None | Some(ObjectKind::Creature));
-        if who == to
-            || !body
-            || c.lock_turn.contains(&who)
-            || self.state.lock_turn.contains(&who.0)
-            || !self.state.turns_on_click(
-                who.0,
-                self.view
-                    .facts(who)
-                    .is_some_and(|facts| facts.not_reorienting),
-            )
-        {
+        if who == to || !self.may_turn(who, c) {
             return None;
         }
-        let (a, b) = (from.position, toward.position);
-        let aim = crate::math::atan2_deg(b[1] - a[1], b[0] - a[0]);
+        let aim = aim(from, toward);
+        // A turn made earlier in this step (`face_asker`) is not in the view
+        // yet.
+        let now = (self.out.changes.iter().rev())
+            .find_map(|change| match change {
+                crate::script::Change::Face { who: turned, yaw } if *turned == who => Some(*yaw),
+                _ => None,
+            })
+            .unwrap_or(from.yaw);
         let arc = match self.view.facts(who).and_then(|facts| facts.body) {
             Some(body) => body.head_arc_h,
             None => (from.persona.as_ref())
                 .map_or(0.0, |persona| self.library.head_arc(persona.appearance)),
         }
-        .max(0.0);
+        .fmax(0.0);
         let yaw =
             if arc == 0.0 || c.lock_head.contains(&who) || self.state.lock_head.contains(&who.0) {
                 aim
             } else {
-                let off = (aim - from.yaw + 180.0).rem_euclid(360.0) - 180.0;
+                let off = (aim - now + 180.0).rem_euclid(360.0) - 180.0;
                 if off.abs() <= arc {
                     return None;
                 }
-                from.yaw + off - off.signum() * (arc + self.book.dialogue.cameras.head_margin)
+                now + off - off.signum() * (arc + self.book.dialogue.cameras.head_margin)
             };
         Some(crate::script::Change::Face { who, yaw })
     }
+}
+
+/// The yaw at which `from` faces `toward` (degrees from +X).
+fn aim(from: &crate::script::Thing, toward: &crate::script::Thing) -> f32 {
+    let (a, b) = (from.position, toward.position);
+    crate::math::atan2_deg(b[1] - a[1], b[0] - a[0])
 }
 
 /// Whether a gesture's animation loops: a looping `ANIMATION_…` constant (the

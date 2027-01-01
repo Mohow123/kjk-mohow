@@ -316,23 +316,69 @@ the games' own compiled scripts; nothing of them is in the repo.
   gunner fires it (`EVENTS.md`, scripted blows), at a door or placeable
   too, aimed 0.6 m above where it stands [verify] (the Endar Spire's
   room 5: a Sith shoots the fuel cylinder its script then blows up).
-  `EffectForcePushed` and `EffectForcePushTargeted` applied outside a
-  cast's impact script (a scene's blast, a story's shove) knock their
-  target down and throw it away from the location given, else from whoever
-  applied it, at JA's first-level push strength (`world::pushed`; K1's own
-  delivery unread [verify]); in a cast's impact the shove is the power's or
-  grenade's own delivery and the effect does nothing more. While a conversation
-  holds the world, a party member's attacks, powers and throws are its
-  `CutsceneAttack`'s alone (scene mode, `scene::ROLLS`: KOTOR rolls
-  no party attack in a conversation; that this takes in powers and throws
-  is [verify]).
+  `EffectForcePushed` and `EffectForcePushTargeted` push their target away
+  from the location given, else from whoever applied it.
+  - Outside a cast's impact script (a scene's blast, a story's shove) the
+    effect always pushes its target.
+  - Inside an impact script it depends on who delivered the cast, which the
+    cast itself says (`script::CastDelivery`). In real-time combat the
+    power's or the grenade's own delivery has already moved the targets, and
+    the effect does nothing more. Classic combat has no such delivery, so the
+    effect pushes its target. The script decides whom to push, as in the
+    original games. It rolls Force Resistance and the Reflex save itself. This
+    is also so for a cast in a conversation that began in Classic combat.
+  - Under real-time movement a pushed character is knocked down and thrown at
+    JA's first-level push strength (`world::pushed`).
+  - Under Classic movement it slides straight back along the floor, as both
+    original games move it (`world::slide`, `force.push.classic` in
+    `data/rules/force.toml`). The first thing in its way stops it. That can
+    be a wall, a closed door, an object, another character or the edge of the
+    walkable floor. The slide goes up a step that a walk goes up. The height
+    of the place that the push comes from does not matter. The character
+    stays down for as long as the script's effect lasts and for `rise_ms`
+    more, and it cannot act or walk before it stands. A script's walk goes on
+    after that. A character that is already down slides too. A dead one does
+    not. A script that moves the character elsewhere ends its slide.
+  - Under Classic movement a creature that never moves, such as a turret,
+    neither slides nor falls (`world::immobile`).
+  - `EffectForcePushTargeted`'s second argument tells the original games to
+    skip the look along the way. kjk ignores it and always looks.
+
+  `GetFirstObjectInShape` and `GetNextObjectInShape` follow the same mark. In
+  real-time combat an impact script gets the characters that the delivery
+  caught. In Classic combat it gets every object of the asked type in the
+  shape that the script names, from the least X coordinate up
+  (`script::shapes`). A Classic grenade's script does the same, from the floor
+  below the place where the grenade bursts. A character who is away from the
+  area is not found. A cone with no length contains nobody. Neither original
+  game looks at the line of sight argument, and the dead and the caster are in
+  the list, because the scripts leave them out themselves.
+
+  `GetFirstObjectInArea` and `GetNextObjectInArea` go through the area from the
+  least X coordinate up. KOTOR keeps one place in the area's list for these two
+  and for the shape routines (read in K1's program). A script may therefore
+  begin with `GetFirstObjectInArea` and go on with `GetNextObjectInShape`,
+  which takes up the list after that object and gives the ones in its own
+  shape. KOTOR 2's repaired protocol droids blow up with such a script
+  (`k_fab_prot_user`). kjk keeps the place for each caller. A search of a shape
+  that runs inside a walk of the area does not move the walk's place, as it
+  would in KOTOR.
+
+  While a conversation holds the world, a party member's attacks, powers and
+  throws are its `CutsceneAttack`'s alone (scene mode, `scene::ROLLS`: KOTOR
+  rolls no party attack in a conversation; that this takes in powers and
+  throws is [verify]).
 - Items, inventories, equipment and gold (`script::items`):
   `WORLD-STATE.md`.
 - Names (the whole-game sweep's most reached gaps): a plan reads the
   install's talk table (`dialog.tlk`, `vfs::resolver::TalkTable`, read
-  once a base). `GetModuleName` is the IFO's `Mod_Name` as the game shows
-  it (K1's own text, `end_m01aa`; TSL's talk-table line, `101PER`: TSL's
-  scripts compare it); `GetName` an object's (a creature's first and last
+  once a base). K1's `GetModuleName` is the IFO's `Mod_Name` as the game
+  shows it (K1's own text, `end_m01aa`). TSL's is the module's file name,
+  which TSL's scripts compare (`101per`). TSL's own IFOs mostly read the
+  same as the file name (`101PER`), but a mod's module may reuse another
+  module's IFO, as Edge of Darkness's 091EBO does with 003EBO's. kjk's
+  `GetName` of the module is its `Mod_Name` in both games. `GetName` of
+  anything else is the object's own name (a creature's first and last
   names, another's `LocName` or `LocalizedName`), the area's `Name`, an
   item's; a player's character has none yet. `GetStringByStrRef` reads
   the talk table. The library's digest holds the lines its levels may
@@ -588,9 +634,10 @@ the games' own compiled scripts; nothing of them is in the repo.
   natural healing (`world::powers`: each `regeneration.2da` `TimePerHP`,
   the out-of-combat or in-combat base, the Constitution and Treat Injury
   (a droid's Repair) bonuses, more with the Regenerate feat);
-  `SetOrientOnClick` false keeps a creature from turning to whoever talks
-  to it, and true lets it turn again, even one whose creature file says
-  `NotReorienting`; `IsMeditating` is false (only the meditative stance, which no
+  `SetOrientOnClick` false keeps a creature from turning to a player who
+  uses it to start a conversation, and true lets it turn again, even one
+  whose creature file says `NotReorienting` (it still turns at the start of
+  each line, `DIALOGUE.md`); `IsMeditating` is false (only the meditative stance, which no
   action here takes, sets it).
 - TSL's `ActionSwitchWeapons` (the party AI's `GN_CheckRangedPreferred`
   in `k_inc_generic`, compiled into 63 scripts: in Ranged Support it
@@ -816,11 +863,16 @@ them:
 - `EffectForceResistanceDecrease` lowers the Force resistance a target has
   from effects.
 - `EffectSeeInvisible` is KOTOR's true seeing.
-- `MagicalEffect`, `SupernaturalEffect`, `ExtraordinaryEffect`,
-  `VersusAlignmentEffect` and `VersusRacialTypeEffect` return the effect
-  they are given. The subtype and the restriction to an alignment or a
-  race are not kept.
-- `GetEffectSubType` answers magical for every effect.
+- `MagicalEffect`, `SupernaturalEffect` and `ExtraordinaryEffect` return the
+  effect with that subtype. Every effect starts as a magical one, and a link
+  made with `EffectLinkEffects` is magical again. All the parts of an effect
+  have its subtype when it is applied (`Lasting::subtype`). The subtype
+  changes nothing about what an effect does.
+- `VersusAlignmentEffect` and `VersusRacialTypeEffect` return the effect they
+  are given. The restriction to an alignment or a race is not kept.
+- `GetEffectSubType` answers the effect's subtype, for an effect on a
+  character and for one that is not applied yet. Mods use it to find their own
+  effect and remove it before they apply it again.
   `GetEffectDurationType` answers permanent for an effect that runs until
   it is removed, and temporary for one that runs for a time.
 - `TouchAttackMelee` and `TouchAttackRanged` roll a d20 plus the attacker's

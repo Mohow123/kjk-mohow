@@ -287,7 +287,57 @@ const MAGIC: &[u8; 4] = b"KJKV";
 /// (`State::seen_templates`) and current galaxy planet (`Galaxy::current`). Old
 /// saves: old saves initialize `seen_templates` empty and seed from currently
 /// carried datapads once loaded.
-pub const VERSION: u32 = 107 + crate::pending::SAVE;
+/// 108: Phase 4: saved sim-affecting mod manifest records (`Save::mods`) for
+/// mid-save lifecycle checks and upgrades. Old saves: old saves read empty
+/// `Save::mods`; active mods with pre-existing rows receive `from_schema =
+/// LEGACY (u32::MAX)`.
+/// 109: kept party sheets carry `Sheet::force_levels` and `PLAYER_CHARACTER`;
+/// deferred casts carry `Cast::from_item` and `Cast::area_effect`. Old saves:
+/// old saves read `force_levels = [0; 4]`, `PLAYER_CHARACTER` cleared,
+/// `from_item = false`, and `area_effect = None`.
+/// 110: the scripts' state keeps whether a story restore's first step is still
+/// to come (`State::load_from_save`), which `GetLoadFromSaveGame` reads. Old
+/// saves: old saves read `load_from_save = false`, so `GetLoadFromSaveGame`
+/// returns 0 for them, as it always did before.
+/// 111: a conversation and a conversation asked for keep their other party when
+/// two non-players converse (`Conversation::partner`, `Start::partner`). Old
+/// saves: an old save's conversations and starts read `partner = INVALID`:
+/// their lines fall back to the player, as they did when the game was saved.
+/// 112: script `locals` use collision-free `LocalOwnerKey`;
+/// `Delayed`/`Pending`/`Action::Code` carry `origin_cell`; `places`/`locations`
+/// carry `CellId`; optional `UniverseHead` & per-cell incremental stash. A
+/// cell's frame keeps its origin in millimetres, what moves the origin, how
+/// time passes, how often the origin was moved and how far. A universe keeps
+/// which ids each cell has, which ids are left, how far the box of each portal
+/// was moved, until when a character that went through a portal may not go
+/// back, whom `StartNewModule` moves, which modules players wait for, and once
+/// for all cells which modules the party left. A universe and each of its
+/// stored cells name the versions of the save, snapshot and pack formats that
+/// they are in. A cell keeps the facts and the numbers of the characters who
+/// came from another cell, and which of its own characters are in another cell.
+/// Old saves: old saves decode u32 `locals` keys into
+/// `LocalOwnerKey::Entity`/`LegacyHash` (resolving live item IDs), default
+/// `origin_cell = CellId(0)` and `location`/`place` cells to `CellId(0)`, and
+/// load as single-cell.
+/// 113: a cast that deferred code keeps says who finds its targets and pushes
+/// them back: a real-time delivery or its own script
+/// (`script::Cast::delivery`). Old saves: old saves read `delivery =
+/// CastDelivery::RealTime`: a power cast before the save goes on as it began,
+/// and its script's push moves nobody.
+/// 114: a universe with several cells keeps whether its portals wait for the
+/// players' clients, and which cells each client has loaded. A game that is
+/// loaded begins without either of them, because only its host knows its
+/// clients. Old saves: no released build saved a universe with several cells,
+/// so every older save is a save of one cell and has neither..
+/// 115: a waiting event keeps which deferred code runs before it
+/// (`Pending::after`). Old saves: old saves read `after = 0`, so an event that
+/// waits in one runs before the deferred code, as it did before..
+/// 116: a script's effect value keeps its subtype (`Effect::Marked`), and one
+/// that names an effect on a character keeps which of the linked effects it is
+/// (`Effect::Slot::part`). Old saves: old saves have no marked effect values,
+/// and read `part = 0`, the first of the linked effects, as scripts did
+/// before..
+pub const VERSION: u32 = 116 + crate::pending::SAVE;
 /// The version this build writes, for a save's meta to name.
 pub const FORMAT: u32 = VERSION;
 
@@ -930,7 +980,8 @@ fn read_row_labels(input: &mut Reader) -> Result<Vec<(u16, String)>, DecodeError
 /// Fits `snapshot`, made with the sets `was`, to `level`'s sets
 /// (`Snapshot::fit_stances`). The sets it is fitted to are the level's when
 /// the snapshot's rules are MDA, and none under JA's rules, as
-/// `SimWorld::stance_ids` gives them. Returns those sets and the names of the
+/// `SimWorld::stance_ids` gives them. In a level without Jedi Academy's
+/// skeleton no fighter keeps a pose. Returns those sets and the names of the
 /// sets that are gone.
 fn fit_snapshot(
     snapshot: &mut Snapshot,
@@ -982,19 +1033,101 @@ pub fn restore_player_gender(
 /// the fit found gone. Under MDA in a level with sets, a fighter the fit left
 /// in no set takes its table row's set. Under JA's rules, or in a level
 /// without sets, no stance upkeep runs, so the world is the saved one.
+fn fit_sim_modes(
+    snapshot: &mut Snapshot,
+    saved_mods: &[SavedModRecord],
+    diff: &SaveModDiff,
+    level: &Level,
+) {
+    let has_non_builtin = snapshot
+        .active_sim_modes
+        .iter()
+        .copied()
+        .chain(snapshot.pending_mode_switch.map(|p| p.mod_index))
+        .any(|idx| !combat_api::is_builtin_index(idx));
+    if !has_non_builtin {
+        return;
+    }
+    let hooks = level.mods().map(|mods| mods.hooks());
+    let switchable_indices: BTreeSet<u16> = hooks
+        .as_ref()
+        .map_or(&[][..], |h| h.sim_modes.as_slice())
+        .iter()
+        .filter(|spec| spec.switchable)
+        .map(|spec| spec.mod_index)
+        .collect();
+    let added_indices: BTreeSet<u16> = if diff.added.is_empty() {
+        BTreeSet::new()
+    } else if let Some(hooks) = hooks.as_ref() {
+        let added_ids: BTreeSet<&str> = diff.added.iter().map(String::as_str).collect();
+        hooks
+            .mod_ids
+            .iter()
+            .filter(|(_, id)| added_ids.contains(id.as_str()))
+            .filter_map(|(&idx, _)| u16::try_from(idx).ok())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let was_saved_builtin = |idx: u16| {
+        saved_mods.get(usize::from(idx)).is_some_and(|saved| {
+            level.combat_modes().by_id(&saved.id).is_some_and(|entry| {
+                entry
+                    .mod_index_u16()
+                    .is_some_and(combat_api::is_builtin_index)
+            })
+        })
+    };
+    let keep = |idx: u16| {
+        combat_api::is_builtin_index(idx)
+            || (switchable_indices.contains(&idx)
+                && !added_indices.contains(&idx)
+                && !was_saved_builtin(idx))
+    };
+    snapshot.active_sim_modes.retain(|&idx| keep(idx));
+    if let Some(pending) = snapshot.pending_mode_switch
+        && !keep(pending.mod_index)
+    {
+        snapshot.pending_mode_switch = None;
+    }
+}
+
 fn fit_components(snapshot: &mut Snapshot, level: &Level) -> Vec<String> {
-    let descriptors = level.mods().map_or(&[][..], |mods| mods.components());
+    let mut descriptors = level
+        .mods()
+        .map_or_else(Vec::new, |mods| mods.components().to_vec());
+    for registered in level.combat_modes().entries() {
+        let mod_id = &registered.description().id;
+        for comp in &registered.description().components {
+            let desc = crate::hooks::ComponentDescriptor {
+                mod_id: mod_id.clone(),
+                component_id: comp.component_id.clone(),
+                mod_index: registered.mod_index(),
+                local_index: comp.local_index,
+                size: comp.size,
+                sync: comp.sync,
+            };
+            if let Some(slot) = descriptors
+                .iter_mut()
+                .find(|d| d.mod_id == desc.mod_id && d.component_id == desc.component_id)
+            {
+                *slot = desc;
+            } else {
+                descriptors.push(desc);
+            }
+        }
+    }
     let mut gone = Vec::new();
     crate::components::fit_sections(
-        &mut snapshot.mod_components,
+        snapshot.mod_components.as_mut_vec(),
         crate::hooks::ComponentSync::AllPeers,
-        descriptors,
+        &descriptors,
         &mut gone,
     );
     crate::components::fit_sections(
-        &mut snapshot.authority_components,
+        snapshot.authority_components.as_mut_vec(),
         crate::hooks::ComponentSync::AuthorityOnly,
-        descriptors,
+        &descriptors,
         &mut gone,
     );
     let mut stashed_changed = false;
@@ -1005,13 +1138,13 @@ fn fit_components(snapshot: &mut Snapshot, level: &Level) -> Vec<String> {
         crate::components::fit_sections(
             &mut stashed.mod_components,
             crate::hooks::ComponentSync::AllPeers,
-            descriptors,
+            &descriptors,
             &mut gone,
         );
         crate::components::fit_sections(
             &mut stashed.authority_components,
             crate::hooks::ComponentSync::AuthorityOnly,
-            descriptors,
+            &descriptors,
             &mut gone,
         );
         if stashed.mod_components.len() != before_all
@@ -1130,9 +1263,17 @@ impl Save {
     /// active mod profile (client-only mods are ignored).
     pub fn diff_mods(&self, level: &Level) -> SaveModDiff {
         let active: &[SavedModRecord] = level.mods().map_or(&[][..], |m| m.mod_records());
+        let builtin_mode_ids: BTreeSet<&str> = level
+            .combat_modes()
+            .entries()
+            .iter()
+            .filter(|m| m.mod_index_u16().is_some_and(combat_api::is_builtin_index))
+            .map(|m| m.description().id.as_str())
+            .collect();
         let mut diff = SaveModDiff::default();
         if self.mods.is_empty() {
-            let active_ids: BTreeSet<&str> = active.iter().map(|m| m.id.as_str()).collect();
+            let mut active_ids: BTreeSet<&str> = active.iter().map(|m| m.id.as_str()).collect();
+            active_ids.extend(builtin_mode_ids.iter().copied());
             for active_mod in active {
                 let has_trace = snapshot_has_trace_of_mod(&self.snapshot, &active_mod.id);
                 if has_trace {
@@ -1168,6 +1309,9 @@ impl Save {
             self.mods.iter().map(|m| (m.id.as_str(), m)).collect();
 
         for saved_mod in &self.mods {
+            if builtin_mode_ids.contains(saved_mod.id.as_str()) {
+                continue;
+            }
             match active_by_id.get(saved_mod.id.as_str()) {
                 None => diff.removed.push(saved_mod.id.clone()),
                 Some(active_mod) => {
@@ -1227,6 +1371,76 @@ impl Save {
     /// [`ColdCx`] in `sim_mod_index` order BEFORE `fit_components()`, strips
     /// removed component sections, and keeps removed mods' `authority_kv`
     /// dormant on disk.
+    /// Verifies that every active or pending built-in combat mode recorded in
+    /// the save's snapshot is registered on `level`.
+    pub fn check_combat_modes(&self, level: &Level) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for &mod_index in &self.snapshot.active_sim_modes {
+            if combat_api::is_builtin_index(mod_index)
+                && level
+                    .combat_modes()
+                    .by_mod_index(u32::from(mod_index))
+                    .is_none()
+                && !missing.contains(&mod_index)
+            {
+                missing.push(mod_index);
+            }
+        }
+        if let Some(pending) = self.snapshot.pending_mode_switch
+            && pending.active
+            && combat_api::is_builtin_index(pending.mod_index)
+            && level
+                .combat_modes()
+                .by_mod_index(u32::from(pending.mod_index))
+                .is_none()
+            && !missing.contains(&pending.mod_index)
+        {
+            missing.push(pending.mod_index);
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let known_mods: BTreeSet<&str> = level
+            .mods()
+            .map_or(&[][..], |m| m.mod_records())
+            .iter()
+            .map(|r| r.id.as_str())
+            .chain(
+                level
+                    .combat_modes()
+                    .entries()
+                    .iter()
+                    .map(|m| m.description().id.as_str()),
+            )
+            .collect();
+        let unknown_ids: Vec<String> = self
+            .snapshot
+            .mod_components
+            .iter()
+            .chain(self.snapshot.authority_components.iter())
+            .map(|s| s.mod_id.as_str())
+            .filter(|id| !known_mods.contains(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let index_list = missing
+            .iter()
+            .map(|idx| format!("0x{idx:04X}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if unknown_ids.is_empty() {
+            Err(format!(
+                "this save requires a built-in combat mode that is not included in this build (mode index {index_list})"
+            ))
+        } else {
+            Err(format!(
+                "this save requires built-in combat mode {} (mode index {index_list}), which is not included in this build",
+                unknown_ids.join(", ")
+            ))
+        }
+    }
+
     pub fn world_with_policy(
         &self,
         level: &Level,
@@ -1235,6 +1449,8 @@ impl Save {
         rules: Arc<rules::RuleBook>,
         policy: SaveLoadPolicy,
     ) -> Result<SimWorld, SaveLoadError> {
+        self.check_combat_modes(level)
+            .map_err(SaveLoadError::Other)?;
         let diff = self.diff_mods(level);
         if !diff.downgraded.is_empty() {
             return Err(SaveLoadError::DowngradeRefused(diff));
@@ -1288,7 +1504,7 @@ impl Save {
                         }
                     }
                 }
-                let (mod_kv, authority_kv) = kv.to_sections();
+                let (mod_kv, authority_kv) = kv.to_shared_sections();
                 snapshot.mod_kv = mod_kv;
                 snapshot.authority_kv = authority_kv;
                 let (mod_comp, auth_comp) = components.to_sections();
@@ -1330,6 +1546,7 @@ impl Save {
             level,
         );
         let components_gone = fit_components(&mut snapshot, level);
+        fit_sim_modes(&mut snapshot, &self.mods, &diff, level);
         // The companions' kept templates the level lacks, as an install adds
         // them (`install::with_party_templates`).
         let level = crate::install::with_party_templates(level.clone(), &self.script.party);
@@ -1349,7 +1566,9 @@ impl Save {
                 entities: &mut snapshot.entities,
                 spawned: Arc::make_mut(&mut snapshot.spawned),
                 roster: &mut roster,
-                next_id: &mut snapshot.next_id,
+                // Only a module left lists creatures to make.
+                awaited: &mut Vec::new(),
+                ids: &mut snapshot.ids,
                 snap: restamp.is_some(),
             };
             let report = reconcile(held, &level, &party);
@@ -1489,7 +1708,8 @@ impl Save {
         let members = self.script.party.members.clone();
         for npc in members.iter().filter(|npc| !wanted.contains(npc)) {
             let name = calls::dismiss(*npc)?;
-            (self.script.pending).push(crate::script::Pending::new(&name, crate::script::MODULE));
+            (self.script.pending)
+                .push_back(crate::script::Pending::new(&name, crate::script::MODULE));
         }
         for npc in wanted.iter().filter(|npc| !members.contains(npc)) {
             let npc = i32::from(*npc);
@@ -1502,7 +1722,8 @@ impl Save {
                 Call::Routine("AddPartyMember", 2),
             ];
             let name = calls::queued(&[step])?;
-            (self.script.pending).push(crate::script::Pending::new(&name, crate::script::MODULE));
+            (self.script.pending)
+                .push_back(crate::script::Pending::new(&name, crate::script::MODULE));
         }
         Ok(())
     }

@@ -294,6 +294,7 @@ fn dump_cheats(
     mut shown: Local<Option<sim::cheats::Cheats>>,
 ) {
     let Some(presented) = presented else {
+        *shown = None;
         return;
     };
     let cheats = presented.0.current().cheats;
@@ -382,6 +383,18 @@ pub(crate) struct Asked {
 /// completes from. Enter runs the line as typed. A suggestion is taken only
 /// when the player picks it: Tab, Up or Down choose one, and Enter or a
 /// click takes it.
+pub(crate) fn uninstall(world: &mut World) {
+    if let Some(mut r) = world.get_resource_mut::<WarpMark>() {
+        r.0 = false;
+    }
+    if let Some(mut r) = world.get_resource_mut::<WarpLater>() {
+        r.0 = None;
+    }
+    if let Some(mut overlay) = world.get_resource_mut::<Overlay>() {
+        overlay.open = false;
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct Overlay {
     open: bool,
@@ -1379,13 +1392,22 @@ fn mods_listed() -> Vec<String> {
             vfs::Game::Kotor2 => "KOTOR 2",
             _ => "KOTOR",
         };
+        let played = crate::installs::played(game);
         let folder = install.data_root.join("override");
         let files = std::fs::read_dir(&folder).map_or(0, |entries| entries.flatten().count());
+        let off = match &played {
+            Some(loaded) if !loaded.profile.uses_override() => ", off in the profile",
+            _ => "",
+        };
         lines.push(format!(
-            "{name} override: {} ({files} files)",
+            "{name} override: {} ({files} files{off})",
             folder.display()
         ));
-        let items = install.workshop_items().items;
+        let items = match &played {
+            Some(loaded) => install.workshop_items_for(&loaded.profile),
+            None => install.workshop_items(),
+        }
+        .items;
         if items.is_empty() {
             lines.push(format!("{name} Workshop: none"));
         }
@@ -1414,8 +1436,9 @@ fn facts(
     target: Option<u32>,
     assets: Option<&mut ui::assets::GuiAssets>,
 ) -> Facts {
+    let stamp = crate::build_stamp();
     let mut facts = Facts {
-        version: concat!(env!("KJK_VERSION"), " (", env!("KJK_GIT_SHA"), ")").into(),
+        version: format!("{} ({})", stamp.version, stamp.git_sha),
         ..Facts::default()
     };
     let Some(swap) = swap else {

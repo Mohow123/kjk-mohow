@@ -13,7 +13,9 @@
 //! and what it shows: the host's snapshots, rebuilt, in
 //! `PresentedSnapshot`, and its own predictions in `OwnView`. Every
 //! snapshot it rebuilt goes into `rebuilt.txt` (epoch, tick, hash), to be
-//! compared with the host's `hashes.txt`.
+//! compared with the host's `hashes.txt`. In a session with several cells the
+//! file has a line for each snapshot of a cell (`cell`, its id, epoch, tick and
+//! check), and `net_cells` loads and shows the cells.
 //!
 //! A connection that times out joins again by itself with its seat's
 //! token for `REJOIN` (the host keeps the seat a minute): the player is
@@ -27,14 +29,16 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use console::{DumpFacts, RunFolder, States};
-use net::io::{Socket, Udp};
+use net::io::{PublicAddresses, Socket, Udp};
 use net::netem::{Conditions, Netem};
+use net::session::cells_msg::CellPlace;
 use net::session::{Cause, Client, ClientConfig, ClientEvent, InstallRequest, LevelRequest};
 use net::{NetTime, Peer, Transport};
-use sim::{Level, Presented, Seat, Snapshot, TickRate};
+use sim::{CellId, Level, Presented, Seat, Snapshot, TickRate};
 
+use crate::net_cells::NetCells;
 use crate::net_thread::{NetThread, Shared, lock};
-use crate::scene::SceneContent;
+use crate::scene::set_primary_scene_commands;
 use crate::sim_host::{
     Controls, Driver, Job, Lifecycle, Loading, Look, OwnSeat, OwnView, PlayerInput,
     PresentedSnapshot, Read, SceneSwap, SelectedPower, player_command,
@@ -44,9 +48,48 @@ use crate::sim_host::{
 pub const PORT: u16 = ui::intent::DEFAULT_PORT;
 /// How long joining waits for the host to accept and name its level.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a join by code waits for the host's first answer. The host
+/// first hears about the guest from the signaling server, and then both
+/// sides open a direct path through their routers.
+const CODE_GIVE_UP: Duration = Duration::from_secs(20);
+/// How long a join by code waits for the host to accept and name its level.
+const CODE_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long a connection that timed out tries to join again: well inside
 /// the host's `RECONNECT_US`, which starts at about the same moment.
 const REJOIN: Duration = Duration::from_secs(45);
+
+/// What a joined player's run loads before it starts.
+pub enum Begins {
+    /// The host's stage.
+    Stage(String),
+    /// The host's module.
+    Module(InstallRequest),
+    /// The cell with the player's character, in a session with several cells.
+    Cell(CellId, InstallRequest),
+}
+
+impl Begins {
+    /// `event` as the thing that the run waits for. None when it is another one.
+    fn of(event: &ClientEvent) -> Option<Result<Begins, String>> {
+        Some(match event {
+            ClientEvent::NeedLevel(LevelRequest::Stage(id)) => Ok(Begins::Stage(id.name.clone())),
+            ClientEvent::NeedLevel(LevelRequest::Module(announcement)) => {
+                Ok(Begins::Module(InstallRequest::of(announcement)))
+            }
+            ClientEvent::NeedCell {
+                cell,
+                place,
+                urgent: true,
+            } => match place {
+                CellPlace::Module(install) => Ok(Begins::Cell(*cell, install.clone())),
+                CellPlace::Record(_) | CellPlace::Space { .. } => {
+                    Err(crate::net_cells::CANNOT_LOAD.to_string())
+                }
+            },
+            _ => return None,
+        })
+    }
+}
 
 /// A connection that has joined: the client, shared with the net thread
 /// that pumps it.
@@ -54,9 +97,11 @@ pub struct Joining {
     client: Shared<Client>,
     net: Option<NetThread>,
     host: Peer,
-    /// The host's level (the stage the run loaded), and the host's seat
-    /// for this player.
-    pub request: LevelRequest,
+    /// Where the host's world is (the stage the run loaded), and the host's
+    /// seat for this player.
+    pub begins: Begins,
+    /// The cells that the host named before the one in `begins`.
+    announced: Vec<ClientEvent>,
     pub seat: Seat,
     /// How many seats the host's world has.
     pub seats: u8,
@@ -67,6 +112,10 @@ pub struct Joining {
     pub epoch: u16,
     /// Whether the host allows client-only mods (`Welcome::allow_client_mods`).
     pub allow_client_mods: bool,
+    /// Whether the host's session uses Jedi Academy assets (`Welcome::ja_assets`).
+    /// When `false`, guests load `AnimTable::stand_in()` and lock Classic KOTOR
+    /// even if Jedi Academy is installed locally.
+    pub ja_assets: bool,
     /// Session rulebook verified against the host during handshake.
     pub rules: Arc<rules::RuleBook>,
     /// How much longer each module's plan takes here (`--plan-delay`).
@@ -76,17 +125,25 @@ pub struct Joining {
 }
 
 impl Joining {
-    fn now(&self) -> NetTime {
+    pub(crate) fn now(&self) -> NetTime {
         crate::solo::now()
     }
 
     /// The client, locked from the net thread.
-    fn client(&self) -> MutexGuard<'_, Client> {
+    pub(crate) fn client(&self) -> MutexGuard<'_, Client> {
         lock(&self.client)
     }
 
+    /// Plays the host's session by `rules`. They are the rules of the mods
+    /// that the host's session has ([`way_for`]). Call it before the first
+    /// level is provided.
+    pub fn set_rules(&mut self, rules: Arc<rules::RuleBook>) {
+        self.client().set_rules(Arc::clone(&rules));
+        self.rules = rules;
+    }
+
     /// Wakes the net thread immediately so outbound packets leave without delay.
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         if let Some(net) = &self.net {
             net.wake();
         }
@@ -109,7 +166,7 @@ pub fn planned(install: &InstallRequest) -> session::Request {
 /// Logs the digests of the level this machine built for the host's world,
 /// as the host logs its own when it installs. When the host refuses the
 /// level, the two logs show which data the machines read differently.
-fn log_built(level: &Level) {
+pub(crate) fn log_built(level: &Level) {
     info!(
         target: "net",
         level = level.name(),
@@ -150,12 +207,35 @@ pub fn address(host: &str) -> Result<SocketAddr, String> {
         .ok_or(format!("{host}: no address"))
 }
 
-/// The host `host` names: `steam:<id>`, an address, or else a Steam friend
-/// hosting now by name (any case). Steam is opened only for a name that is
-/// no address.
+/// Process-wide CLI override for join-code signaling URL (`--relay-url`),
+/// falling back to `KJK_RELAY_URL` / `DEFAULT_RELAY_URL`.
+#[cfg(feature = "relay")]
+static RELAY_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets an optional join-code signaling URL override for upcoming joins.
+pub fn configure_relay(url: Option<String>) {
+    #[cfg(feature = "relay")]
+    {
+        let mut slot = RELAY_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = url;
+    }
+    #[cfg(not(feature = "relay"))]
+    {
+        let _ = url;
+    }
+}
+
+/// The host `host` names: `steam:<id>`, a join code (`code:XXX-XXX` or
+/// `XXX-XXX`), an address, or else a Steam friend hosting now by name (any
+/// case). Steam is opened only for a name that is no address.
 pub fn peer(host: &str) -> Result<Peer, String> {
     if let Some(id) = net::parse_steam(host) {
         return Ok(Peer::Steam(id));
+    }
+    if let Some(code_id) = net::encode_relay_code(host) {
+        return Ok(Peer::Relay(code_id));
     }
     let by_address = address(host);
     #[cfg(feature = "steam")]
@@ -170,13 +250,26 @@ pub fn peer(host: &str) -> Result<Peer, String> {
 }
 
 /// The socket a player joins `host` from: UDP on any free port for an
-/// address, Steam for a Steam ID.
+/// address, Steam for a Steam ID, or a join-code relay for a room code.
 fn socket_for(host: Peer, clock: net::io::Clock) -> Result<Socket, String> {
     match host {
         #[cfg(feature = "steam")]
         Peer::Steam(_) => net::io::Steam::open(clock).map(Socket::steam),
         #[cfg(not(feature = "steam"))]
         Peer::Steam(_) => Err("this build joins by address only (no Steam)".into()),
+        #[cfg(feature = "relay")]
+        Peer::Relay(id) => {
+            let code =
+                net::decode_relay_code(id).ok_or_else(|| format!("{host}: invalid join code"))?;
+            let url_override = RELAY_OVERRIDE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let config = net::io::RelayConfig::resolve(url_override.as_deref())?;
+            net::io::Relay::join(&code, config, clock).map(Socket::relay)
+        }
+        #[cfg(not(feature = "relay"))]
+        Peer::Relay(_) => Err("this build does not include join-code support".into()),
         Peer::Addr(address) => {
             let local: SocketAddr = if address.is_ipv4() {
                 "0.0.0.0:0"
@@ -253,40 +346,342 @@ pub fn connect_with_rules_and_client_mods(
     rules: Arc<rules::RuleBook>,
     client_mods: Vec<String>,
 ) -> Result<Joining, String> {
-    let kept = if remember {
+    let way = JoinWay {
+        rules,
+        client_mods,
+        ..JoinWay::plain(credentials.games.clone())
+    };
+    let offer = Offer {
+        ways: std::slice::from_ref(&way),
+        tried: 0,
+    };
+    connect_once(host, credentials, key, conditions, remember, offer)
+        .map_err(|failed| failure_text(host, failed, &way.client_mods))
+}
+
+/// What one join attempt offers the host.
+#[derive(Clone, Copy)]
+struct Offer<'a> {
+    /// Every way to join the host.
+    ways: &'a [JoinWay],
+    /// The number of the way that this attempt tries.
+    tried: usize,
+}
+
+impl<'a> Offer<'a> {
+    fn way(self) -> &'a JoinWay {
+        &self.ways[self.tried]
+    }
+}
+
+/// One join, with the seat token kept for `host` when there is one.
+fn connect_once(
+    host: Peer,
+    credentials: net::handshake::Credentials,
+    key: Option<net::handshake::JoinKey>,
+    conditions: Conditions,
+    remember: bool,
+    offer: Offer<'_>,
+) -> Result<Joining, Attempt> {
+    // Ephemeral join codes are not persisted in `seats.json` (avoids token
+    // collisions on recycled codes and repeated `/join` calls on retry).
+    let remember_host = remember && !matches!(host, Peer::Relay(_));
+    let kept = if remember_host {
         crate::seat_tokens::recall(&host)
     } else {
         None
     };
     let joined = match kept {
-        Some(token) => match with_token(
-            host,
-            token,
-            &credentials,
-            key,
-            conditions,
-            Arc::clone(&rules),
-            &client_mods,
-        ) {
+        Some(token) => match with_token(host, token, &credentials, key, conditions, offer) {
             Err(Attempt::Refused(net::handshake::Refusal::InUse)) => {
                 info!(target: "net", "the seat's kept token is in use: joining as a new player");
-                attempt(host, credentials, key, conditions, rules, &client_mods)
+                attempt(host, credentials, key, conditions, offer)
             }
             joined => joined,
         },
-        None => attempt(host, credentials, key, conditions, rules, &client_mods),
+        None => attempt(host, credentials, key, conditions, offer),
     };
-    let joining = joined.map_err(|failed| match failed {
-        Attempt::Refused(why) => format!(
-            "{host}: {}",
-            crate::stance_sets::refusal_text_with_client_mods(&why, &client_mods)
-        ),
-        Attempt::Failed(error) => error,
-    })?;
-    if remember && let Some(token) = joining.client().token() {
+    let joining = joined?;
+    if remember_host && let Some(token) = joining.client().token() {
         crate::seat_tokens::keep(&host, token);
     }
     Ok(joining)
+}
+
+/// What a join that failed says.
+fn failure_text(host: Peer, failed: Attempt, client_mods: &[String]) -> String {
+    match failed {
+        Attempt::Refused(why) => format!(
+            "{host}: {}",
+            crate::stance_sets::refusal_text_with_client_mods(&why, client_mods)
+        ),
+        Attempt::Failed(error) => error,
+    }
+}
+
+/// One way to join a host: the rules, client-only mods and game data of one
+/// game's profile, or of no profile.
+#[derive(Clone)]
+pub struct JoinWay {
+    /// The game of the profile. It is `None` for the way without a profile.
+    pub game: Option<vfs::Game>,
+    pub rules: Arc<rules::RuleBook>,
+    pub client_mods: Vec<String>,
+    /// The fingerprint of each game on this machine, with the mods of this
+    /// way.
+    pub data: Vec<net::handshake::GameFingerprint>,
+    /// The profile that this way plays.
+    pub profile: Option<Arc<crate::profile::LoadedProfile>>,
+}
+
+impl JoinWay {
+    /// The way without a profile: the default rules and no client-only mods.
+    pub fn plain(data: Vec<net::handshake::GameFingerprint>) -> JoinWay {
+        JoinWay {
+            game: None,
+            rules: Arc::new(rules::RuleBook::defaults()),
+            client_mods: Vec::new(),
+            data,
+            profile: None,
+        }
+    }
+
+    /// The digest of this way's data of the game with the key `game`.
+    fn digest(&self, game: &str) -> Option<[u8; 32]> {
+        (self.data.iter().find(|data| data.game == game)).map(|data| data.digest)
+    }
+
+    /// The digest that another way sends for this way's mods of `game`, in a
+    /// session with Jedi Academy (`ja_assets`) or without it.
+    fn mods_digest(&self, game: vfs::Game, ja_assets: bool) -> Option<[u8; 32]> {
+        let data = (self.data.iter()).find(|data| data.game == game.key())?;
+        Some(mods_entry(data, ja_assets, &self.rules, &self.client_mods).digest)
+    }
+
+    /// Whether a session with Jedi Academy (`ja_assets`) or without it can
+    /// play this way (`LoadedProfile::fits_session`).
+    fn fits(&self, ja_assets: bool) -> bool {
+        (self.profile.as_deref()).is_none_or(|loaded| loaded.fits_session(ja_assets))
+    }
+}
+
+/// The mods of one profile, in a session with Jedi Academy or without it.
+pub struct ProfileMods {
+    pub loaded: Arc<crate::profile::LoadedProfile>,
+    /// The fingerprint of the profile's game with these mods. It is `None`
+    /// when this machine does not have the game.
+    pub data: Option<net::handshake::GameFingerprint>,
+    pub client_mods: Vec<String>,
+}
+
+impl ProfileMods {
+    /// What the guest sends of these mods when it joins with other mods.
+    fn entry(&self, ja_assets: bool) -> Option<net::handshake::GameFingerprint> {
+        let data = self.data.as_ref()?;
+        let entry = mods_entry(data, ja_assets, &self.loaded.rules, &self.client_mods);
+        Some(entry)
+    }
+}
+
+/// What a guest sends of a list of mods beside its own mods
+/// (`GameFingerprint::of_mods`). `data` is the fingerprint of the game with
+/// the mods.
+fn mods_entry(
+    data: &net::handshake::GameFingerprint,
+    ja_assets: bool,
+    rules: &rules::RuleBook,
+    client_mods: &[String],
+) -> net::handshake::GameFingerprint {
+    data.of_mods(
+        ja_assets,
+        rules.handshake_edition(),
+        !client_mods.is_empty(),
+    )
+}
+
+/// The ways to join a host with `profiles`, and then the way without a
+/// profile. `data` has the fingerprint of each game on this machine.
+///
+/// Each profile comes with its mods as the profile is set. A profile with a
+/// mod that needs Jedi Academy has a second list for a session with the
+/// other choice about Jedi Academy, because the host makes that choice. The
+/// guest does not know the host's game either. Each way therefore also sends
+/// what every profile plays with Jedi Academy and without it, when that is
+/// not the way's own list. The host can then check the right list, and check
+/// it again when its lobby switches.
+pub fn join_ways(
+    profiles: &[Vec<ProfileMods>],
+    data: Vec<net::handshake::GameFingerprint>,
+) -> Vec<JoinWay> {
+    let mut ways = Vec::new();
+    for (of, lists) in profiles.iter().enumerate() {
+        for (at, mods) in lists.iter().enumerate() {
+            let mut data = data.clone();
+            if let Some(new) = &mods.data
+                && let Some(old) = data.iter_mut().find(|old| old.game == new.game)
+            {
+                *old = new.clone();
+            }
+            for (other, lists) in profiles.iter().enumerate() {
+                data.extend([true, false].into_iter().filter_map(|ja_assets| {
+                    let plays = |mods: &ProfileMods| mods.loaded.fits_session(ja_assets);
+                    let list = lists.iter().position(plays)?;
+                    let own = other == of && list == at;
+                    lists[list].entry(ja_assets).filter(|_| !own)
+                }));
+            }
+            ways.push(JoinWay {
+                game: Some(mods.loaded.profile.game),
+                rules: Arc::clone(&mods.loaded.rules),
+                client_mods: mods.client_mods.clone(),
+                data,
+                profile: Some(Arc::clone(&mods.loaded)),
+            });
+        }
+    }
+    ways.push(JoinWay::plain(data));
+    ways
+}
+
+/// The way to try after the host refused the way at `tried` with `refusal`.
+/// It is the next way that has the host's rules, the next way without
+/// client-only mods, or the next way that has other data of the game that
+/// differs, as the refusal asks. It is `None` when no later way can answer
+/// the refusal.
+pub fn next_way(
+    ways: &[JoinWay],
+    tried: usize,
+    refusal: &net::handshake::Refusal,
+) -> Option<usize> {
+    use net::handshake::Refusal;
+    ways.iter()
+        .enumerate()
+        .skip(tried + 1)
+        .find(|(_, way)| match refusal {
+            Refusal::RulesEdition { host, .. } => way.rules.handshake_edition() == *host,
+            Refusal::ClientMods { .. } => way.client_mods.is_empty(),
+            Refusal::GameData { game, .. } => way.digest(game) != ways[tried].digest(game),
+            _ => false,
+        })
+        .map(|(index, _)| index)
+}
+
+/// What the host decided about its session, as a guest learns it when it
+/// joins.
+#[derive(Debug, Clone, Copy)]
+pub struct HostSession {
+    /// The game of the host's module. It is `None` on a stage that is no
+    /// module, for example the proving ground.
+    pub game: Option<vfs::Game>,
+    /// `Welcome::ja_assets`.
+    pub ja_assets: bool,
+    /// `Welcome::allow_client_mods`.
+    pub allow_client_mods: bool,
+}
+
+/// The way that plays the game of `host`, with Jedi Academy or without it as
+/// the host decided.
+///
+/// It is `accepted`, the way that the host took, when that way fits.
+/// Otherwise it is the way of that game's profile that fits, or else the way
+/// without a profile. When the host has no game, the guest plays the profile
+/// of the way that the host took.
+pub fn way_for(ways: &[JoinWay], host: &HostSession, accepted: usize) -> usize {
+    let Some(game) = host.game.or_else(|| ways.get(accepted)?.game) else {
+        return accepted;
+    };
+    let plays = |way: &JoinWay| way.game == Some(game);
+    let fits = |way: &JoinWay| plays(way) && way.fits(host.ja_assets);
+    if ways.get(accepted).is_some_and(fits) {
+        return accepted;
+    }
+    ways.iter()
+        .position(fits)
+        .or_else(|| ways.iter().position(plays))
+        .or_else(|| ways.iter().position(|way| way.game.is_none()))
+        .unwrap_or(accepted)
+}
+
+/// Whether `host` agrees with the mods of the way at `playing`, when it took
+/// the way at `accepted`.
+///
+/// The way at `accepted` can send the list of mods for the host's session
+/// beside its own mods. The host then compared that list, so `playing` must
+/// be that list. Otherwise the host compared the way's own mods. `playing`
+/// must then have the same files of the host's game and the same rules. In
+/// both cases it can have client-only mods only when the host allows them.
+/// The files and the client-only mods of another game never count.
+pub fn checked(ways: &[JoinWay], playing: usize, host: &HostSession, accepted: usize) -> bool {
+    let (Some(playing), Some(accepted)) = (ways.get(playing), ways.get(accepted)) else {
+        return false;
+    };
+    let allowed = host.allow_client_mods || playing.client_mods.is_empty();
+    if !allowed || !playing.fits(host.ja_assets) {
+        return false;
+    }
+    if let Some(game) = host.game {
+        let name = net::handshake::GameFingerprint::mods_name(game.key(), host.ja_assets);
+        if let Some(compared) = accepted.digest(&name) {
+            return playing.mods_digest(game, host.ja_assets) == Some(compared);
+        }
+        if playing.digest(game.key()) != accepted.digest(game.key()) {
+            return false;
+        }
+    }
+    playing.rules.handshake_edition() == accepted.rules.handshake_edition()
+}
+
+/// The client-only mods that the guest plays in the session that `lobby` is
+/// set to, when the host took the way at `accepted`. It is `None` while the
+/// host is choosing a save, because the lobby then has no game.
+pub fn lobby_client_mods<'a>(
+    ways: &'a [JoinWay],
+    lobby: &session::lobby::Lobby,
+    accepted: usize,
+) -> Option<&'a [String]> {
+    let host = HostSession {
+        game: Some(crate::lobby_host::install_of(lobby.summary.as_ref()?.game)),
+        ja_assets: lobby.ja_assets,
+        allow_client_mods: lobby.allow_client_mods,
+    };
+    let way = ways.get(way_for(ways, &host, accepted))?;
+    Some(&way.client_mods)
+}
+
+/// Joins `host` with the first of `ways`. When the host refuses a way for
+/// its rules or its client-only mods, the join tries the way that
+/// [`next_way`] names. It answers the joining and the index of the way that
+/// the host took. `credentials` makes the credentials of a way.
+pub fn connect_with_ways(
+    host: Peer,
+    ways: &[JoinWay],
+    credentials: &dyn Fn(&JoinWay) -> net::handshake::Credentials,
+    key: Option<net::handshake::JoinKey>,
+    conditions: Conditions,
+    remember: bool,
+) -> Result<(Joining, usize), String> {
+    let mut tried = 0;
+    loop {
+        let way = ways
+            .get(tried)
+            .ok_or_else(|| "there is no way to join".to_string())?;
+        let offer = Offer { ways, tried };
+        let failed = match connect_once(host, credentials(way), key, conditions, remember, offer) {
+            Ok(joining) => return Ok((joining, tried)),
+            Err(failed) => failed,
+        };
+        let next = match &failed {
+            Attempt::Refused(refusal) => next_way(ways, tried, refusal),
+            Attempt::Failed(_) => None,
+        };
+        match next {
+            Some(next) => {
+                info!(target: "net", "the host refused the rules or mods of one profile: trying the next one");
+                tried = next;
+            }
+            None => return Err(failure_text(host, failed, &way.client_mods)),
+        }
+    }
 }
 
 /// Join attempts with the kept `token`. While the host answers that the
@@ -299,8 +694,7 @@ fn with_token(
     credentials: &net::handshake::Credentials,
     key: Option<net::handshake::JoinKey>,
     conditions: Conditions,
-    rules: Arc<rules::RuleBook>,
-    client_mods: &[String],
+    offer: Offer<'_>,
 ) -> Result<Joining, Attempt> {
     let started = Instant::now();
     let patience = Duration::from_micros(net::link::TIMEOUT_US);
@@ -310,14 +704,7 @@ fn with_token(
             reconnect: Some(token),
             ..credentials.clone()
         };
-        match attempt(
-            host,
-            credentials,
-            key,
-            conditions,
-            Arc::clone(&rules),
-            client_mods,
-        ) {
+        match attempt(host, credentials, key, conditions, offer) {
             Err(Attempt::Refused(net::handshake::Refusal::InUse))
                 if started.elapsed() < patience =>
             {
@@ -348,10 +735,9 @@ fn attempt(
     credentials: net::handshake::Credentials,
     key: Option<net::handshake::JoinKey>,
     conditions: Conditions,
-    rules: Arc<rules::RuleBook>,
-    client_mods: &[String],
+    offer: Offer<'_>,
 ) -> Result<Joining, Attempt> {
-    let joined = attempt_through_lobby(host, credentials, key, conditions, rules, client_mods);
+    let joined = attempt_through_lobby(host, credentials, key, conditions, offer);
     crate::lobby_guest::ended();
     joined
 }
@@ -362,12 +748,15 @@ fn attempt_through_lobby(
     credentials: net::handshake::Credentials,
     key: Option<net::handshake::JoinKey>,
     conditions: Conditions,
-    rules: Arc<rules::RuleBook>,
-    client_mods: &[String],
+    offer: Offer<'_>,
 ) -> Result<Joining, Attempt> {
-    let started = Instant::now();
+    let way = offer.way();
     let clock = crate::solo::clock();
     let socket = socket_for(host, clock.clone())?;
+    // The wait starts once the socket is open: a join by code first talks
+    // to the signaling server, and that time is not the host's to answer.
+    let started = Instant::now();
+    let (give_up, join_timeout) = patience(host);
     let nonce = u64::from_le_bytes(crate::solo::random_key()[..8].try_into().unwrap_or([7; 8]));
     let mut client = Client::connect(
         credentials,
@@ -386,21 +775,24 @@ fn attempt_through_lobby(
             rebase_on: net::session::client::RebaseOn::Thread,
             rebase_every_us: net::session::client::REBASE_EVERY_US,
             rebuild_beside: true,
-            rules: Arc::clone(&rules),
-            client_mod_names: client_mods.to_vec(),
+            rules: Arc::clone(&way.rules),
+            client_mod_names: way.client_mods.clone(),
+            give_up_us: give_up.as_micros() as u64,
+            cell_scenes: true,
             ..ClientConfig::default()
         },
     )
     .map_err(|error| format!("the join request: {error}"))?;
     let mut socket = Netem::new(socket, conditions);
-    let (mut seat, mut seats, mut stances, mut epoch, mut allow_client_mods) =
-        (Seat(0), 1, false, 0, true);
+    let (mut seat, mut seats, mut stances, mut epoch, mut allow_client_mods, mut ja_assets) =
+        (Seat(0), 1, false, 0, true, true);
     // In a host's co-op lobby the join waits for the host to start the
     // game, for as long as the connection lasts: the timeout covers the
     // handshake only.
     let mut in_lobby = false;
+    let mut announced = Vec::new();
     let result = loop {
-        if !in_lobby && started.elapsed() >= JOIN_TIMEOUT {
+        if !in_lobby && started.elapsed() >= join_timeout {
             break None;
         }
         if in_lobby && let Some(left) = send_chosen(&mut client) {
@@ -410,9 +802,38 @@ fn attempt_through_lobby(
         pump(&mut client, &mut socket);
         let mut done = None;
         while let Some(event) = client.poll_event() {
+            if let Some(begins) = Begins::of(&event) {
+                let begins = begins?;
+                let recv_buffer = socket.inner().recv_buffer();
+                let client = Arc::new(Mutex::new(client));
+                let net = NetThread::spawn(socket, client.clone(), clock)
+                    .map_err(|error| format!("the net thread: {error}"))?;
+                return Ok(Joining {
+                    client,
+                    net: Some(net),
+                    host,
+                    begins,
+                    announced,
+                    seat,
+                    seats,
+                    stances,
+                    epoch,
+                    allow_client_mods,
+                    ja_assets,
+                    rules: Arc::clone(&way.rules),
+                    plan_delay: Duration::ZERO,
+                    recv_buffer,
+                });
+            }
             match event {
+                ClientEvent::NeedCell { .. } => announced.push(event),
                 ClientEvent::LobbyState { slot, lobby } => {
                     in_lobby = true;
+                    // The host may have taken the mods of another game, and
+                    // it may have switched the lobby since.
+                    if let Some(mods) = lobby_client_mods(offer.ways, &lobby, offer.tried) {
+                        client.set_client_mods(mods);
+                    }
                     crate::lobby_guest::received(slot, *lobby);
                 }
                 ClientEvent::Starting => {
@@ -429,6 +850,7 @@ fn attempt_through_lobby(
                     stances = welcome.stances;
                     epoch = welcome.epoch;
                     allow_client_mods = welcome.allow_client_mods;
+                    ja_assets = welcome.ja_assets;
                     let collision =
                         session::Collision::from_code(welcome.collision).ok_or_else(|| {
                             "the host builds its levels with a collision this build does not know"
@@ -436,32 +858,13 @@ fn attempt_through_lobby(
                         })?;
                     session::set_collision(collision);
                 }
-                ClientEvent::NeedLevel(request) => {
-                    let recv_buffer = socket.inner().recv_buffer();
-                    let client = Arc::new(Mutex::new(client));
-                    let net = NetThread::spawn(socket, client.clone(), clock)
-                        .map_err(|error| format!("the net thread: {error}"))?;
-                    return Ok(Joining {
-                        client,
-                        net: Some(net),
-                        host,
-                        request,
-                        seat,
-                        seats,
-                        stances,
-                        epoch,
-                        allow_client_mods,
-                        rules: Arc::clone(&rules),
-                        plan_delay: Duration::ZERO,
-                        recv_buffer,
-                    });
-                }
                 ClientEvent::Ended(net::handshake::Refusal::Timeout) => {
                     let unreachable = socket
                         .inner()
                         .udp_end()
                         .is_some_and(|udp| udp.stats().errors > 0);
-                    return Err(no_answer(host, client.heard_host(), unreachable).into());
+                    let addresses = socket.inner().relay_public_addresses();
+                    return Err(no_answer(host, client.heard_host(), unreachable, addresses).into());
                 }
                 ClientEvent::Ended(why) => return Err(Attempt::Refused(why)),
                 _ => {}
@@ -476,13 +879,26 @@ fn attempt_through_lobby(
         Err(if client.heard_host() {
             format!(
                 "{host}: The host answered, but did not send its level within {} seconds. Try joining again.",
-                JOIN_TIMEOUT.as_secs()
+                join_timeout.as_secs()
             )
         } else {
-            no_answer(host, false, false)
+            no_answer(host, false, false, socket.inner().relay_public_addresses())
         }
         .into())
     })
+}
+
+/// How long a join to `host` waits for the host's first answer, and for the
+/// host to accept and name its level. A join by code waits longer than one
+/// by address or through Steam.
+fn patience(host: Peer) -> (Duration, Duration) {
+    match host {
+        Peer::Relay(_) => (CODE_GIVE_UP, CODE_JOIN_TIMEOUT),
+        Peer::Addr(_) | Peer::Local(_) | Peer::Steam(_) => (
+            Duration::from_micros(net::handshake::GIVE_UP_US),
+            JOIN_TIMEOUT,
+        ),
+    }
 }
 
 /// Sends what the player chose in the host's co-op lobby
@@ -506,12 +922,18 @@ fn send_chosen(client: &mut Client) -> Option<Attempt> {
 /// What a player is told when the host did not answer its join in time
 /// (issue 340): by what came back. `heard`: the host answered at least
 /// once. `unreachable`: the host's machine said that nothing takes that
-/// port (Windows reports it on the next receive).
-fn no_answer(host: Peer, heard: bool, unreachable: bool) -> String {
-    let seconds = net::handshake::GIVE_UP_US / 1_000_000;
+/// port (Windows reports it on the next receive). `addresses`: for a join
+/// code, which ends got a public address from STUN.
+fn no_answer(
+    host: Peer,
+    heard: bool,
+    unreachable: bool,
+    addresses: Option<PublicAddresses>,
+) -> String {
+    let seconds = patience(host).0.as_secs();
     let port = match host {
         Peer::Addr(address) => address.port(),
-        Peer::Local(_) | Peer::Steam(_) => PORT,
+        Peer::Local(_) | Peer::Steam(_) | Peer::Relay(_) => PORT,
     };
     let advice = match host {
         _ if heard => format!(
@@ -523,6 +945,15 @@ fn no_answer(host: Peer, heard: bool, unreachable: bool) -> String {
         Peer::Steam(_) => format!(
             "The host did not answer through Steam within {seconds} seconds. Check that the host has finished loading and is still hosting."
         ),
+        Peer::Relay(_) if addresses.is_some_and(|a| !a.here) => format!(
+            "Could not reach the host within {seconds} seconds. This computer did not get its public address from the STUN servers, so the host had no address to reach it on. A firewall that blocks UDP, or a network without internet access, can cause this. Try another network, or join by the host's IP address."
+        ),
+        Peer::Relay(_) if addresses.is_some_and(|a| !a.host) => format!(
+            "Could not reach the host within {seconds} seconds. The host's computer did not get its public address from the STUN servers when it opened the room, so only players on the host's own network can join with this code. The host can leave the lobby and host again, or give out an IP address instead."
+        ),
+        Peer::Relay(_) => format!(
+            "Could not reach the host within {seconds} seconds. Check that the join code is right and that the host is still in the lobby. Some routers and firewalls block the direct connection that join codes use (a strict or symmetric NAT). If that happens, join by the host's IP address instead."
+        ),
         Peer::Addr(_) | Peer::Local(_) => format!(
             "The host did not answer within {seconds} seconds. Check that this is the host's address and that the host has finished loading. The host's firewall must let kjk receive UDP on port {port}. Windows usually treats a VPN network, such as Radmin VPN or Hamachi, as a public network, so the host must allow kjk on public networks too."
         ),
@@ -533,19 +964,28 @@ fn no_answer(host: Peer, heard: bool, unreachable: bool) -> String {
 /// The joined player's state in the app.
 #[derive(Resource)]
 pub(crate) struct Joined {
-    joining: Joining,
-    /// The level the client plays in now (the stage's, then each install's).
-    level: Level,
+    pub(crate) joining: Joining,
+    /// The level the client plays in now (the stage's, then each install's, or
+    /// that of the cell with the player's character).
+    pub(crate) level: Level,
     driver: Driver,
     look: Look,
     controls: Controls,
-    lifecycle: Option<Lifecycle>,
+    pub(crate) lifecycle: Option<Lifecycle>,
     job: Option<Job>,
-    generation: u32,
+    /// The cells of a session with several.
+    pub(crate) cells: NetCells,
+    pub(crate) generation: u32,
+    pub(crate) session_generation: u32,
+    welcome_epoch: u16,
     /// The level is still to be handed over (the stage finished loading).
     provide: bool,
     rebuilt: Option<std::io::BufWriter<std::fs::File>>,
+    folder: std::path::PathBuf,
     ended: Option<String>,
+    /// True after `ClientEvent::Rejoining` until `Welcome` or `Ended`.
+    pub(crate) rejoining: bool,
+    left: bool,
     frames: u64,
     /// The last frame's report, written to `net.json` at the end with the
     /// net feel's samples.
@@ -565,7 +1005,7 @@ pub(crate) fn joined(joined: Option<Res<Joined>>) -> bool {
 /// `Net::Join` run here; its systems are `sim_host`'s plugin's).
 pub fn install(
     app: &mut World,
-    joining: Joining,
+    mut joining: Joining,
     level: Level,
     start: Snapshot,
     driver: Driver,
@@ -615,14 +1055,29 @@ pub fn install(
     app.init_resource::<SelectedPower>();
     app.insert_resource(SceneSwap {
         generation: 0,
+        session_generation: 1,
+        cell_rev: 0,
         body: None,
         level: level.clone(),
         scene: false,
+        resolver: None,
     });
     app.get_resource_or_insert_with(States::default)
         .0
         .extend(states.0);
     app.insert_resource(waiting_screen(&level, lifecycle.as_ref()));
+    let initial_epoch = joining.epoch;
+    let mut cells = NetCells::of(lifecycle.as_ref());
+    for event in joining.announced.drain(..) {
+        cells.hear(&event);
+    }
+    let begins_in_cell = match &joining.begins {
+        Begins::Cell(cell, install) => {
+            cells.begin_in(*cell, CellPlace::Module(install.clone()), level.clone());
+            true
+        }
+        Begins::Stage(_) | Begins::Module(_) => false,
+    };
     app.insert_resource(Joined {
         joining,
         level,
@@ -634,10 +1089,16 @@ pub fn install(
         controls: Controls::default(),
         lifecycle,
         job: None,
+        cells,
         generation: 0,
-        provide: true,
+        session_generation: 1,
+        welcome_epoch: initial_epoch,
+        provide: !begins_in_cell,
         rebuilt,
+        folder,
         ended: None,
+        rejoining: false,
+        left: false,
         frames: 0,
         facts: serde_json::Value::Null,
         feel: crate::net_feel::Feel::default(),
@@ -657,37 +1118,44 @@ pub fn install(
 /// part of the host's world, which the guest has not got yet, and the host's
 /// own screen advances them.
 fn waiting_screen(level: &Level, lifecycle: Option<&Lifecycle>) -> Loading {
-    let screen = level
+    let module = level
         .module()
-        .zip(lifecycle)
-        .map(|(module, lifecycle)| lifecycle.installer.loading_screen(&module.name, None));
-    let (image, image_name, bar) = screen.map_or((None, None, None), |screen| {
-        (screen.image, screen.name, screen.bar)
-    });
+        .map_or(String::new(), |module| module.name.clone());
+    let screen = lifecycle
+        .filter(|_| !module.is_empty())
+        .map(|lifecycle| lifecycle.installer.loading_screen(&module, None));
     Loading {
-        active: true,
-        module: level
-            .module()
-            .map_or(String::new(), |module| module.name.clone()),
         title: Some(WAITING_FOR_HOST.to_string()),
-        images: u32::from(image.is_some()),
-        image,
-        image_name,
-        bar,
         progress: 1.0,
-        committed: None,
-        started: Some(Instant::now()),
         screen: true,
+        ..Loading::of_module(module, screen, 0)
     }
 }
 
 impl Joined {
-    /// Live network facts + `feel` samples for bug reports (`report::make`)
-    /// before the run exits and writes `net.json` to disk.
+    /// Live network facts, the frames around the crossings and the `feel`
+    /// samples, for bug reports (`report::make`) and for the run's `net.json`.
     pub fn live_net_json(&mut self) -> serde_json::Value {
         let mut report = self.facts.clone();
+        report["crossings"] = serde_json::json!(self.cells.crossings());
         report["feel"] = self.feel.report();
         report
+    }
+
+    /// Ends the session from this side. The host is told that the player left,
+    /// and the player reads `why`. Does nothing when the session ended before.
+    pub(crate) fn end(&mut self, why: String, told: Option<&mut crate::loot::Told>) {
+        if self.ended.is_some() {
+            return;
+        }
+        error!(target: "net", "{why}");
+        if let Some(told) = told {
+            told.0.push(format!("Session ended: {why}."));
+        }
+        let now = self.joining.now();
+        let left = net::handshake::Refusal::Left;
+        self.joining.client().leave(now, left);
+        self.ended = Some(why);
     }
 
     /// Non-blocking snapshot of client network counters for `net_graph`.
@@ -698,6 +1166,7 @@ impl Joined {
         let clock = client.clock();
         let path = match self.joining.host {
             Peer::Steam(_) => "Steam P2P",
+            Peer::Relay(_) => "UDP P2P (Code)",
             Peer::Addr(_) => "UDP Direct",
             Peer::Local(_) => "Loopback",
         };
@@ -741,7 +1210,7 @@ pub(crate) fn advance(
     (mut autopilot, camera_aim, bar_use, picture): (
         Option<ResMut<crate::target_view::Autopilot>>,
         Res<crate::sim_host::CameraAim>,
-        Option<Res<crate::bar_view::BarUse>>,
+        Option<Res<crate::hud_api::BarUse>>,
         Option<Res<crate::lifecycle_view::Picture>>,
     ),
     (
@@ -756,7 +1225,7 @@ pub(crate) fn advance(
             ui_open,
             camera_taken,
             watching,
-            host_rig,
+            mut host_rig,
         ),
         mut copies,
     ): (
@@ -771,7 +1240,7 @@ pub(crate) fn advance(
             Option<Res<crate::ui_view::UiOpen>>,
             Option<Res<crate::play_view::CameraTaken>>,
             Option<Res<crate::dialogue_view::Watching>>,
-            Option<Res<crate::combat_modes::HostCameraRig>>,
+            Option<ResMut<crate::combat_modes::HostCameraRig>>,
         ),
         Option<ResMut<crate::save_view::Received>>,
     ),
@@ -816,6 +1285,7 @@ pub(crate) fn advance(
         joined.joining.wake();
     }
     for event in events {
+        joined.cells.hear(&event);
         match event {
             ClientEvent::Installing(request) => {
                 info!(
@@ -907,7 +1377,9 @@ pub(crate) fn advance(
             ClientEvent::SaveCopy(copy) => {
                 let kept = crate::save_view::folder()
                     .ok_or_else(|| "no folder for saves here".to_string())
-                    .and_then(|root| saves::copies::receive(&root, &copy, env!("KJK_GIT_SHA")));
+                    .and_then(|root| {
+                        saves::copies::receive(&root, &copy, crate::build_stamp().git_sha)
+                    });
                 match &kept {
                     Ok(id) => info!(target: "saves", id, bytes = copy.len(), "copy kept"),
                     Err(why) => warn!(target: "saves", "copy refused: {why}"),
@@ -935,12 +1407,16 @@ pub(crate) fn advance(
                 }
                 *swap = SceneSwap {
                     generation: 1,
+                    session_generation: joined.session_generation,
+                    cell_rev: swap.cell_rev,
                     body: None,
                     level: joined.level.clone(),
                     scene: false,
+                    resolver: None,
                 };
             }
             ClientEvent::Rejoining { .. } => {
+                joined.rejoining = true;
                 warn!(target: "net", "the connection to the host timed out: joining again");
                 if let Some(told) = told.as_deref_mut() {
                     told.0
@@ -953,22 +1429,22 @@ pub(crate) fn advance(
             // view follow the old seat's body, so the session ends rather
             // than drive someone else's.
             ClientEvent::Welcome(welcome) if welcome.seat != joined.joining.seat => {
+                joined.rejoining = false;
                 let why = format!(
                     "the host gave this player seat {} on joining again, not its seat {}: join again",
                     welcome.seat.0, joined.joining.seat.0
                 );
-                error!(target: "net", "{why}");
-                if let Some(told) = told.as_deref_mut() {
-                    told.0.push(format!("Session ended: {why}."));
-                }
-                joined
-                    .joining
-                    .client()
-                    .leave(now, net::handshake::Refusal::Left);
-                joined.ended = Some(why);
+                joined.end(why, told.as_deref_mut());
             }
             ClientEvent::Welcome(welcome) => {
+                joined.rejoining = false;
+                own.followed = None;
                 info!(target: "net", seat = welcome.seat.0, "joined again");
+                if welcome.epoch != joined.welcome_epoch {
+                    joined.welcome_epoch = welcome.epoch;
+                    joined.session_generation = joined.session_generation.wrapping_add(1);
+                    swap.session_generation = joined.session_generation;
+                }
                 if let Some(mod_notices) = mod_notices.as_deref_mut() {
                     mod_notices.set_epoch(welcome.epoch);
                 }
@@ -982,14 +1458,22 @@ pub(crate) fn advance(
             // Joined again: the host names its level. The one played here
             // is handed over; another (it installed meanwhile) is planned.
             ClientEvent::NeedLevel(request) => {
+                crate::stream_loader::StreamLoader::global().cancel_all();
                 let same = match &request {
-                    LevelRequest::Module(announcement) => announcement.check(&joined.level).is_ok(),
+                    LevelRequest::Module(announcement) => announcement
+                        .check(&announcement.adopt_voices(joined.level.clone()))
+                        .is_ok(),
                     LevelRequest::Stage(id) => id.check(&joined.level).is_ok(),
                 };
                 let mut client = joined.joining.client();
                 match (&request, &joined.lifecycle) {
-                    _ if same => client.provide_level(now, Ok(joined.level.clone())),
+                    _ if same => {
+                        client.provide_level(now, Ok(joined.level.clone()));
+                        drop(client);
+                        joined.joining.wake();
+                    }
                     (LevelRequest::Module(announcement), Some(lifecycle)) => {
+                        drop(client);
                         joined.job = Some(Job::spawn(
                             lifecycle.installer.clone(),
                             planned(&InstallRequest::of(announcement)),
@@ -1000,11 +1484,32 @@ pub(crate) fn advance(
                         ));
                     }
                     _ => {
-                        client.provide_level(now, Err("the host's level is not this run's".into()))
+                        client.provide_level(now, Err("the host's level is not this run's".into()));
+                        drop(client);
+                        joined.joining.wake();
                     }
                 }
             }
+            ClientEvent::LevelMismatch { module, report } => {
+                error!(target: "net", "level mismatch details for {module}:\n{report}");
+                let safe: String = module
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let path = joined.folder.join(format!("coop-mismatch-{safe}.txt"));
+                if let Err(err) = std::fs::write(&path, &report) {
+                    warn!(target: "net", "failed to write {}: {err}", path.display());
+                }
+            }
             ClientEvent::Ended(why) => {
+                joined.rejoining = false;
+                crate::stream_loader::StreamLoader::global().cancel_all();
                 error!(target: "net", "the session ended: {why}");
                 joined.ended.get_or_insert_with(|| why.to_string());
             }
@@ -1020,6 +1525,12 @@ pub(crate) fn advance(
             Ok(prepared) => {
                 joined.level = prepared.plan.level.clone();
                 log_built(&joined.level);
+                // The creatures that play may make in the new area, as the
+                // host's area change sets them (`sim_host`).
+                commands.insert_resource(crate::made::Forecast::new(
+                    joined.level.name(),
+                    prepared.plan.facts.made.clone(),
+                ));
                 let mut client = joined.joining.client();
                 // Held back until the new area is drawn (`unseen` above).
                 client.hold_loaded(picture.is_some());
@@ -1038,13 +1549,16 @@ pub(crate) fn advance(
                         }
                         None => scene,
                     };
-                    commands.insert_resource(SceneContent(Box::new(scene)));
+                    set_primary_scene_commands(&mut commands, Box::new(scene));
                 }
                 *swap = SceneSwap {
                     generation: joined.generation,
+                    session_generation: joined.session_generation,
+                    cell_rev: swap.cell_rev,
                     body,
                     level: joined.level.clone(),
                     scene,
+                    resolver: prepared.resolver,
                 };
                 loading.progress = 1.0;
                 loading.committed = Some(Instant::now());
@@ -1062,6 +1576,7 @@ pub(crate) fn advance(
         (client.running(), client.next_tick())
     };
     let waiting = joined.generation == 0 && joined.ended.is_none();
+    let waiting = waiting || joined.cells.waits();
     let shown_loading = loading.active && (joined.job.is_some() || !running || waiting);
     states.0.insert("loading".into(), shown_loading);
     states.0.insert("world".into(), !shown_loading);
@@ -1117,6 +1632,18 @@ pub(crate) fn advance(
             is_steer_protected,
         );
     }
+    if let Some(rig) = host_rig.as_deref_mut() {
+        let paused_fp = rig.is_first_person()
+            && own.presented.current().paused_by.is_some()
+            && !is_steer_protected
+            && matches!(joined.driver, Driver::Player(None));
+        rig.set_paused_first_person_view(paused_fp.then(|| {
+            crate::sim_host::look_view_angles(
+                joined.look,
+                crate::sim_host::view_offset_deg(own.presented.current(), joined.joining.seat),
+            )
+        }));
+    }
     // A scripted run's screens answer into the script's command, as the
     // host's do (`Controls::scripted`).
     let talk = authority.0.talk_for(joined.joining.seat);
@@ -1136,7 +1663,7 @@ pub(crate) fn advance(
     let bar = bar_use
         .as_deref()
         .cloned()
-        .unwrap_or(crate::bar_view::BarUse::default());
+        .unwrap_or(crate::hud_api::BarUse::default());
     if let Some(power) = bar.force {
         selected.0 = power;
     }
@@ -1164,6 +1691,7 @@ pub(crate) fn advance(
     // Its shots go where the middle of its screen looks.
     let command = sim::Command {
         aim: camera_aim.0,
+        holds: command.holds | camera_aim.1,
         ..command
     };
     // Wait for any background rebuild / step / initial rewind OUTSIDE
@@ -1190,7 +1718,9 @@ pub(crate) fn advance(
     let frame = client.frame(now, command);
     let stepped = frame.as_ref().map_or(0, |f| f.stepped);
     drop(span);
-    if let Some(frame) = frame {
+    let home = frame.as_ref().and_then(|frame| frame.cell);
+    let shows = joined.cells.shows(home, &joined.level);
+    if let Some(frame) = frame.filter(|_| shows) {
         // The same snapshots, not ones of the same ticks: an install's
         // first snapshot has the tick of the last one before it.
         let same = |a: &Presented, b: &Presented| {
@@ -1207,7 +1737,7 @@ pub(crate) fn advance(
         own.presented.set_alpha(frame.predicted.alpha());
         own.correction = frame.correction;
     }
-    if let Some(snap) = client.authority_arc() {
+    if let Some(snap) = client.authority_arc().filter(|_| shows) {
         authority.0 = snap;
     }
     // A break holds the host's world: the sounds wait with it, the beds go
@@ -1219,13 +1749,17 @@ pub(crate) fn advance(
     if let Some(mut frozen) = frozen {
         frozen.0 = on_break;
     }
-    let kept = client.take_snapshots();
+    let mut kept = client.take_snapshots();
+    if !shows {
+        kept.rebuilt.clear();
+        kept.predicted.clear();
+    }
     presented.1 = kept.rebuilt;
     own.fresh = kept.predicted;
-    let audit = if joined.rebuilt.is_some() {
-        client.take_audit()
+    let (audit, cell_audit) = if joined.rebuilt.is_some() {
+        (client.take_audit(), client.take_cell_audit())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     #[cfg(feature = "steam")]
@@ -1298,13 +1832,24 @@ pub(crate) fn advance(
     if stepped > 0 || dialog_woke {
         joined.joining.wake();
     }
+    crate::crash::note_play(
+        presented.0.current(),
+        &joined.level,
+        Some(joined.joining.seat),
+    );
     if let Some(file) = &mut joined.rebuilt {
         for (epoch, tick, hash) in audit {
             let _ = writeln!(file, "{epoch} {tick} {hash}");
         }
+        for made in cell_audit {
+            let check = u64::from_be_bytes(made.check.0);
+            let (cell, epoch, tick) = (made.cell.0, made.epoch, made.tick);
+            let _ = writeln!(file, "cell {cell} {epoch} {tick} {check:016x}");
+        }
     }
     let path = match joined.joining.host {
         Peer::Steam(_) => "steam",
+        Peer::Relay(_) => "relay",
         _ => "udp",
     };
     #[cfg_attr(not(feature = "steam"), allow(unused_mut))]
@@ -1344,6 +1889,7 @@ pub(crate) fn advance(
             "view_lag_ticks": clock.map(|c| c.delay),
             "rtt_ms": link.map(|l| l.rtt_us as f64 / 1000.0),
             "loss_percent": link.map(|l| l.loss_ppm as f64 / 10_000.0),
+            "cells": joined.cells.counts(),
             "bytes_up": link.map(|l| l.bytes_sent),
             "bytes_down": link.map(|l| l.bytes_received),
     });
@@ -1368,21 +1914,63 @@ pub(crate) fn advance(
 /// world (issue 261). Scripted and headless runs go on to their script's
 /// end, the session's end in their log and `net.json`.
 pub(crate) fn leave_ended(
-    joined: Res<Joined>,
+    mut joined: ResMut<Joined>,
     player: Option<Res<crate::crash::PlayerRun>>,
+    headless: Option<Res<crate::scene::Headless>>,
+    mut flow: Option<ResMut<crate::session_flow::Flow>>,
     mut exit: MessageWriter<AppExit>,
-    mut left: Local<bool>,
 ) {
-    let Some(why) = joined.ended.as_deref() else {
+    let Some(why) = joined.ended.clone() else {
         return;
     };
-    if *left || !player.is_some_and(|player| player.0) {
+    if joined.left || !player.is_some_and(|player| player.0) {
         return;
     }
-    *left = true;
+    joined.left = true;
     info!(target: "session", "back to the main menu: the session ended");
-    crate::session_flow::back_to_menu_saying(format!("The session ended: {why}."));
-    exit.write(AppExit::Success);
+    let notice = format!("The session ended: {why}.");
+    let headless = headless.is_some_and(|headless| headless.0);
+    if !headless
+        && let Some(flow) = flow.as_deref_mut()
+        && flow.can_return_to_menu()
+    {
+        flow.request_return_to_menu(Some(notice));
+    } else {
+        crate::session_flow::back_to_menu_saying(notice);
+        exit.write(AppExit::Success);
+    }
+}
+
+fn flush_joined(joined: &mut Joined, folder: &std::path::Path) {
+    let mut socket = joined.joining.net.take().and_then(NetThread::stop);
+    let now = joined.joining.now();
+    let mut client = joined.joining.client();
+    client.leave(now, net::handshake::Refusal::Left);
+    while let Some((to, bytes)) = client.poll_transmit(now) {
+        if let Some(socket) = &mut socket {
+            socket.inner_mut().send(to, &bytes);
+        }
+    }
+    drop(client);
+    if let Some(file) = &mut joined.rebuilt {
+        let _ = file.flush();
+    }
+    crate::solo::write_json(&folder.join("net.json"), &joined.live_net_json());
+}
+
+/// Flushes and removes the joined client state when returning to the main
+/// menu in-process.
+pub(crate) fn uninstall(world: &mut World) {
+    let folder = world
+        .get_resource::<RunFolder>()
+        .map(|folder| folder.0.clone());
+    if let (Some(folder), Some(mut joined)) =
+        (folder.as_deref(), world.get_resource_mut::<Joined>())
+    {
+        flush_joined(&mut joined, folder);
+    }
+    world.remove_resource::<Joined>();
+    world.remove_resource::<OwnView>();
 }
 
 /// The run ends: the host is told this player left (straight through the
@@ -1397,21 +1985,5 @@ pub(crate) fn flush(
     if exits.read().next().is_none() {
         return;
     }
-    let joined = &mut *joined;
-    let mut socket = joined.joining.net.take().and_then(NetThread::stop);
-    let now = joined.joining.now();
-    let mut client = joined.joining.client();
-    client.leave(now, net::handshake::Refusal::Left);
-    while let Some((to, bytes)) = client.poll_transmit(now) {
-        if let Some(socket) = &mut socket {
-            socket.inner_mut().send(to, &bytes);
-        }
-    }
-    drop(client);
-    if let Some(file) = &mut joined.rebuilt {
-        let _ = file.flush();
-    }
-    let mut report = joined.facts.clone();
-    report["feel"] = joined.feel.report();
-    crate::solo::write_json(&folder.0.join("net.json"), &report);
+    flush_joined(&mut joined, &folder.0);
 }

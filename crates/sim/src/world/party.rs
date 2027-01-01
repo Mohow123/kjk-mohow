@@ -43,17 +43,7 @@ use crate::notice::Notice;
 use crate::snapshot::{ReadyCheck, SimId};
 use crate::world::Level;
 
-/// The party's calls but the fight (`super::InCombat`): restored from a
-/// snapshot, written by the step.
-#[derive(Resource, Default)]
-pub(super) struct PartyState {
-    pub(super) paused_by: Option<Seat>,
-    pub(super) ready: Option<ReadyCheck>,
-    /// This step is a zero-time step: a break holds, and the step carries an
-    /// action that runs during a pause (`passes_break_with`). No time passes
-    /// in it, and only the pause-safe stages run. Set by `breaks` each step.
-    pub(super) zero_dt: bool,
-}
+pub(super) use sim_world::party::PartyState;
 
 /// A character as the in-combat test sees it.
 #[derive(Debug, Clone, Copy)]
@@ -225,7 +215,7 @@ pub(super) fn rules<'a>(level: &'a Level, scripts: &'a super::scripts::Scripts) 
 
 /// The party members a fight is near (`embattled`), by id, as the step's
 /// in-combat test leaves them: not state.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Embattled(pub(super) Vec<SimId>);
 
 /// The in-combat test, after the step's hurts, every step (prediction
@@ -467,26 +457,27 @@ pub fn kept(
 /// The seats whose ready this step leaves the unlocked conversation or the
 /// store their bodies are in (R11), with those bodies: the scripts' step
 /// leaves them (`world::scripts`). Not state.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Leaving(pub(super) Vec<(Seat, SimId)>);
 
 /// A walk into an exit this step (`interact`, in seat order): the move it
 /// asks for, and the exit's object index when entering made the seat its
 /// tenant (a trigger, an open doorway), so it can be undone; none for a
 /// door run into or used.
+#[derive(Clone)]
 pub(super) struct Ask {
     pub(super) transition: crate::snapshot::Transition,
     pub(super) entered: Option<u32>,
 }
 
 /// The step's walks into exits. Not state.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Asked(pub(super) Vec<Ask>);
 
 /// The seats told this stay that an exit is refused in combat: told once
 /// while they keep walking into it. Not state: a restore tells again at
 /// worst.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Refused(u64);
 
 /// Seat `seat`'s bit in a set of seats (none past `MAX_SEATS`: a garbage
@@ -553,6 +544,7 @@ pub(super) fn ready(
         ResMut<Leaving>,
     ),
     bodies: Query<(&Avatar, &Id, &Player, &Fighting)>,
+    companions: Query<(&Id, &Player), Without<Avatar>>,
     mut objects: Query<(&Id, &mut Object)>,
 ) {
     let authority = clock.reason != StepReason::Predict;
@@ -565,7 +557,15 @@ pub(super) fn ready(
         .filter(|(.., fighting)| fighting.0.alive())
         .map(|(avatar, id, player, _)| {
             let body = super::acting_body(avatar.0, id.0, lent);
-            (avatar.0, body, player.0)
+            let motion = if body == id.0 {
+                player.0
+            } else {
+                companions
+                    .iter()
+                    .find(|(cid, _)| cid.0 == body)
+                    .map_or(player.0, |(_, cp)| cp.0)
+            };
+            (avatar.0, body, motion)
         })
         .collect();
     standing.sort_by_key(|(seat, ..)| *seat);
@@ -705,8 +705,3 @@ pub(super) fn ready(
         check => check,
     };
 }
-
-#[cfg(feature = "probes")]
-mod probes;
-#[cfg(feature = "probes")]
-pub use probes::probes;

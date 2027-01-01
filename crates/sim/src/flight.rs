@@ -22,7 +22,11 @@ pub const MAGIC: &[u8; 4] = b"KJKF";
 /// file of 1 is refused rather than read misaligned.
 /// 3: a tick's command carries its extra input bits (`Command::extra`, varint)
 /// and ticks may carry `Action::Mod` (Phase 2B.2).
-pub const VERSION: u32 = 3;
+/// 4: a tick's command held flags (`Command::holds`) widen from `u8` to `u16`.
+/// 5: a cast in the scripts' state says who finds its targets
+/// (`script::Cast::delivery`), so a file of 4 is refused rather than read
+/// misaligned.
+pub const VERSION: u32 = 5;
 
 /// Ticks a chunk holds: a second at the default rate.
 pub const BATCH: u64 = 60;
@@ -159,6 +163,8 @@ pub fn read(bytes: &[u8]) -> Result<Recording, DecodeError> {
         // Nor does it carry the mod profile, which is not checked either.
         profile: None,
         profile_legacy_v1: false,
+        combat_modes: None,
+        ja_free: false,
     };
     while let Some((TICKS, payload)) = next_chunk(&mut input) {
         let Ok((ticks, at)) = read_ticks(payload) else {
@@ -193,8 +199,3 @@ fn read_ticks(
     input.finish()?;
     Ok((ticks, at))
 }
-
-#[cfg(feature = "probes")]
-mod probes;
-#[cfg(feature = "probes")]
-pub use probes::probes;

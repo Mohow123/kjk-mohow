@@ -49,17 +49,18 @@ impl Told {
         holds_world(&self.conversations, seat_bodies)
     }
 
-    pub(crate) fn encode(&self, out: &mut Writer) {
+    pub fn encode(&self, out: &mut Writer) {
         encode_told(out, &self.conversations, &self.barks, &self.tokens);
         encode_picked(out, self.picked.as_ref());
     }
 
     /// As a snapshot carries it.
-    pub(crate) fn decode(input: &mut Reader) -> Result<Told, DecodeError> {
+    pub fn decode(input: &mut Reader) -> Result<Told, DecodeError> {
         let mut told = Told::decode_since(
             input,
             crate::since::snapshot::REEL_NOTES,
             crate::since::snapshot::FEAT_COOP_SHARED_TALK,
+            crate::since::snapshot::FIX_NPC_CONVERSATION_CAMERA,
         )?;
         if input.since(crate::since::snapshot::PERAGUS_TELOS_2026_12_04) {
             told.picked = decode_picked(input)?;
@@ -68,12 +69,14 @@ impl Told {
     }
 
     /// As bytes carry it whose format gained `Conversation::clip_from_ms`
-    /// at `clip` and `Conversation::chosen` at `chosen` (a snapshot's, or a
-    /// save's scripts' state).
+    /// at `clip`, `Conversation::chosen` at `chosen` and
+    /// `Conversation::partner` at `partner` (a snapshot's, or a save's
+    /// scripts' state).
     pub(crate) fn decode_since(
         input: &mut Reader,
         clip: crate::wire::Since,
         chosen: crate::wire::Since,
+        partner: crate::wire::Since,
     ) -> Result<Told, DecodeError> {
         let mut told = Told::default();
         for _ in 0..input.u32()? {
@@ -145,12 +148,19 @@ impl Told {
             } else {
                 None
             };
+            // Older bytes: a player takes part, as every conversation was read.
+            let partner = if input.since(partner) {
+                ObjectId(input.u32()?)
+            } else {
+                ObjectId::INVALID
+            };
             told.conversations.push(Conversation {
                 id,
                 dialog,
                 owner,
                 pc,
                 asker,
+                partner,
                 entry,
                 speaker,
                 replies,
@@ -164,6 +174,7 @@ impl Told {
                 joined,
                 party: flags & 4 != 0,
                 locked: flags & 8 != 0,
+                runs_on: flags & 16 != 0,
                 asking,
                 waits_for,
                 dealt,
@@ -238,7 +249,8 @@ pub(super) fn encode_told(
         out.u8(u8::from(c.auto)
             | u8::from(c.paused) << 1
             | u8::from(c.party) << 2
-            | u8::from(c.locked) << 3);
+            | u8::from(c.locked) << 3
+            | u8::from(c.runs_on) << 4);
         out.u8(c.marks.len() as u8);
         for (seat, nth) in &c.marks {
             out.u8(*seat);
@@ -285,6 +297,7 @@ pub(super) fn encode_told(
                 out.u64(shown.until_ms);
             }
         }
+        out.u32(c.partner.0);
     }
     out.u32(barks.len() as u32);
     for bark in barks {

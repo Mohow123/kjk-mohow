@@ -37,7 +37,7 @@ const JOLT_LIMIT_CM: f32 = 12.0;
 
 type AssetProbe = fn(&Assets) -> Result<String, String>;
 
-const ASSET_PROBES: [(&str, AssetProbe); 8] = [
+const ASSET_PROBES: [(&str, AssetProbe); 9] = [
     ("1a shown.is_empty gait strafe exit", probe_1a),
     ("1b shown.is_empty fast turn entry", probe_1b),
     ("2 whole fast path entry and exit", probe_2),
@@ -46,6 +46,7 @@ const ASSET_PROBES: [(&str, AssetProbe); 8] = [
     ("4 acting::or_talk gesture to tlknorm", probe_4),
     ("5 conversation start turn and end", probe_5),
     ("6 stale fading clip never resurrects", probe_6),
+    ("7 unarmed finisher keeps facing direction", probe_7),
 ];
 
 pub fn probes() -> Checks {
@@ -66,6 +67,7 @@ pub fn probes() -> Checks {
             "frame-zero clip event fires on replacing clip",
             frame_zero_event(),
         ),
+        ("still poses of length 0 are drawn", still_poses_drawn()),
     ];
     let asset_checks: Checks = match Assets::load() {
         Ok(harness_data) => ASSET_PROBES
@@ -87,6 +89,7 @@ pub fn probes() -> Checks {
 struct Assets {
     ja: Ja,
     body: ModelIr,
+    head: Option<ModelIr>,
     rest: Vec<(Option<usize>, Vec3, Quat)>,
     body_rig: Arc<BodyRig>,
     gesture: Option<u16>,
@@ -108,12 +111,13 @@ impl Assets {
         let index = crate::k1_index().ok_or("no K1 install")?;
         let resolver = crate::k1_open(&index, None)?;
         let ir = viewer::model(&resolver, "pmbal")?.ok_or("pmbal: no model")?;
+        let head = viewer::model(&resolver, "pmha01")?;
         let mut cache = BTreeMap::new();
         let mut clips = [None, None, None];
         for (clip, name) in clips.iter_mut().zip(gait::NAMES) {
-            *clip = viewer::clip(&mut cache, &resolver, vfs::Game::Kotor1, &ir, name)?;
+            *clip = viewer::clip(&mut cache, &resolver, &ir, name)?;
         }
-        let acted = viewer::scripted_clips(&mut cache, &resolver, (vfs::Game::Kotor1, false), &ir)?;
+        let acted = viewer::scripted_clips(&mut cache, &resolver, false, &ir)?;
         let gesture = [105u16, 108, 107, 104, 106]
             .into_iter()
             .find(|id| acted.iter().any(|(a, _)| a == id))
@@ -144,6 +148,7 @@ impl Assets {
         Ok(Assets {
             ja,
             body: ir,
+            head,
             rest,
             body_rig,
             gesture,
@@ -224,6 +229,24 @@ impl Peak {
 
 impl RigState {
     fn new(assets: &Assets) -> Result<RigState, String> {
+        let (rig, _) = Self::build(assets, None)?;
+        Ok(rig)
+    }
+
+    fn new_with_head(
+        assets: &Assets,
+        head: &ModelIr,
+    ) -> Result<(RigState, usize, Entity, Vec<Entity>), String> {
+        let (rig, hung) = Self::build(assets, Some(head))?;
+        let (hook, head_root, head_nodes) = hung.ok_or("pmbal missing headhook")?;
+        Ok((rig, hook, head_root, head_nodes))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build(
+        assets: &Assets,
+        head: Option<&ModelIr>,
+    ) -> Result<(RigState, Option<(usize, Entity, Vec<Entity>)>), String> {
         let mut sim_world = sim::SimWorld::new(sim::WorldConfig::one_seat(), sim::Level::arena())
             .map_err(|e| e.to_string())?;
         let snap = sim_world.snapshot().clone();
@@ -245,8 +268,45 @@ impl RigState {
                     .id()
             })
             .collect();
+        let mut scene_models = vec![placed];
+        let mut models = vec![Some((root, nodes.clone()))];
+        let mut hung = None;
+        if let Some(head_ir) = head
+            && let Some(hook) = assets
+                .body
+                .nodes
+                .iter()
+                .position(|n| n.name.eq_ignore_ascii_case("headhook"))
+        {
+            let head_rest = rest_of(head_ir);
+            let head_root = world
+                .spawn((Transform::IDENTITY, Visibility::Inherited))
+                .id();
+            let head_nodes: Vec<Entity> = head_rest
+                .iter()
+                .map(|&(_, t, r)| {
+                    world
+                        .spawn((
+                            Transform::from_translation(t).with_rotation(r),
+                            Visibility::Inherited,
+                        ))
+                        .id()
+                })
+                .collect();
+            let mut head_placed = Placed::at(head_ir.clone(), [0.0; 3]);
+            head_placed.attach = Some([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]);
+            head_placed.hook = Some((0, hook));
+            scene_models.push(head_placed);
+            models.push(Some((head_root, head_nodes.clone())));
+            hung = Some((hook, head_root, head_nodes));
+        }
         let scene = LoadedScene {
-            models: vec![placed],
+            models: scene_models,
             ..LoadedScene::default()
         };
         let bodies = Bodies {
@@ -269,7 +329,6 @@ impl RigState {
             vec![Arc::clone(&assets.body_rig)],
             stance::Wields::default(),
         );
-        let models = vec![Some((root, nodes.clone()))];
         let mut hitboxes = Hitboxes(BTreeMap::new(), BTreeSet::new());
         let mut state: SystemState<Commands> = SystemState::new(&mut world);
         let mut commands = state.get_mut(&mut world).expect("commands");
@@ -283,17 +342,20 @@ impl RigState {
         );
         state.apply(&mut world);
         let draw_state = SystemState::new(&mut world);
-        Ok(RigState {
-            world,
-            draw_state,
-            cast,
-            level: sim::Level::arena(),
-            root,
-            nodes,
-            history: Vec::new(),
-            snap,
-            id,
-        })
+        Ok((
+            RigState {
+                world,
+                draw_state,
+                cast,
+                level: sim::Level::arena(),
+                root,
+                nodes,
+                history: Vec::new(),
+                snap,
+                id,
+            },
+            hung,
+        ))
     }
 
     fn step(
@@ -757,6 +819,121 @@ fn probe_6(assets: &Assets) -> Result<String, String> {
     check(peak.ok(), peak.report())
 }
 
+/// 7: A standing unarmed finisher turns `body.root` to the character's facing
+/// direction and yields `HeadBone::level` to the KOTOR finisher clip, so the
+/// body rotates with the attacker and the hung head is not wrenched toward JA's
+/// background melee pose.
+fn probe_7(assets: &Assets) -> Result<String, String> {
+    let head_ir = assets.head.as_ref().ok_or("pmha01: no head model")?;
+    let head_rest = rest_of(head_ir);
+    let head_idx = ["hturn_g", "head_g", "head"]
+        .iter()
+        .find_map(|name| {
+            head_ir
+                .nodes
+                .iter()
+                .position(|n| n.name.eq_ignore_ascii_case(name))
+        })
+        .ok_or("pmha01 missing head turn node")?;
+    let run = |target_yaw_deg: f32, bg_anim: Anim| -> Result<(Quat, Quat, Quat, Quat), String> {
+        let (mut rig, hook, head_root, head_nodes) = RigState::new_with_head(assets, head_ir)?;
+        let me = Some(rig.id);
+        let mut captured = None;
+        for frame in 0..40 {
+            let ms = f64::from(frame) * FRAME_MS;
+            let worlds = rig.step(assets, ms, me, |e, assets| {
+                e.velocity = [0.0; 3];
+                if let Some(p) = &mut e.player {
+                    p.view = [0.0, target_yaw_deg, 0.0];
+                    p.velocity = [0.0; 3];
+                }
+                if let Some(s) = &mut e.sheet {
+                    s.weapons = [None, None];
+                }
+                set_pose(e, assets, bg_anim, bg_anim, ms as u64, true);
+                if let Some(f) = &mut e.fighter
+                    && ms >= 160.0
+                {
+                    f.punched_at = 160;
+                    f.fists.style = 0;
+                    f.fists.finisher = 1;
+                }
+            });
+            if (ms - 320.0).abs() < 1.0 {
+                let root = rig
+                    .world
+                    .get::<Transform>(rig.root)
+                    .copied()
+                    .ok_or("missing root transform")?
+                    .rotation;
+                let pelvis = worlds[0].ok_or("missing pelvis_g transform")?.rotation;
+                let chest = worlds[1].ok_or("missing torsoupr_g transform")?.rotation;
+                let mut body_chain = Vec::new();
+                let mut cur = Some(hook);
+                while let Some(idx) = cur {
+                    body_chain.push(idx);
+                    cur = assets.rest[idx].0;
+                }
+                let mut head_chain = Vec::new();
+                let mut cur = Some(head_idx);
+                while let Some(idx) = cur {
+                    head_chain.push(idx);
+                    cur = head_rest[idx].0;
+                }
+                let mut head_world = rig
+                    .world
+                    .get::<Transform>(rig.root)
+                    .copied()
+                    .unwrap_or(Transform::IDENTITY);
+                for &idx in body_chain.iter().rev() {
+                    let local = rig
+                        .world
+                        .get::<Transform>(rig.nodes[idx])
+                        .copied()
+                        .unwrap_or(Transform::IDENTITY);
+                    head_world = head_world.mul_transform(local);
+                }
+                head_world = head_world.mul_transform(
+                    rig.world
+                        .get::<Transform>(head_root)
+                        .copied()
+                        .unwrap_or(Transform::IDENTITY),
+                );
+                for &idx in head_chain.iter().rev() {
+                    let local = rig
+                        .world
+                        .get::<Transform>(head_nodes[idx])
+                        .copied()
+                        .unwrap_or(Transform::IDENTITY);
+                    head_world = head_world.mul_transform(local);
+                }
+                captured = Some((root, pelvis, chest, head_world.rotation));
+            }
+        }
+        captured.ok_or_else(|| "never reached finisher peak".to_string())
+    };
+    let delta_deg: f32 = 135.0;
+    let delta = Quat::from_rotation_z(delta_deg.to_radians());
+    let (root_0, pelvis_0, chest_0, head_0) = run(0.0, Anim::BOTH_MELEE1)?;
+    let (root_135, pelvis_135, chest_135, head_135) = run(delta_deg, Anim::BOTH_MELEE1)?;
+    let (_, _, _, head_stand_0) = run(0.0, Anim::BOTH_STAND1)?;
+    let root_err = (delta * root_0).angle_between(root_135).to_degrees();
+    let pelvis_err = (delta * pelvis_0).angle_between(pelvis_135).to_degrees();
+    let chest_err = (delta * chest_0).angle_between(chest_135).to_degrees();
+    let head_rot_err = (delta * head_0).angle_between(head_135).to_degrees();
+    let head_bg_err = head_0.angle_between(head_stand_0).to_degrees();
+    check(
+        root_err < 1.0
+            && pelvis_err < 1.0
+            && chest_err < 1.0
+            && head_rot_err < 1.0
+            && head_bg_err < 1.0,
+        format!(
+            "root_err={root_err:.2}°, pelvis_err={pelvis_err:.2}°, chest_err={chest_err:.2}°, head_rot_err={head_rot_err:.2}°, head_bg_err={head_bg_err:.2}°"
+        ),
+    )
+}
+
 /// A synthetic clip: its id, its name, its length and its transition time
 /// (seconds), and its events (seconds in, event name).
 pub(crate) type ClipSpec<'a> = (u16, &'a str, f32, f32, &'a [(f32, &'a str)]);
@@ -768,7 +945,7 @@ pub(crate) fn synthetic_bound(specs: &[ClipSpec<'_>]) -> crate::acting::Bound {
     ir.nodes[0].animated = true;
     let entity = world.spawn(Transform::IDENTITY).id();
     let node = ir.nodes[0].name.clone();
-    specs
+    let clips: Vec<_> = specs
         .iter()
         .map(|&(id, name, length, transition, events)| {
             let clip = Arc::new(asset_odyssey::anim::AnimationIr {
@@ -787,13 +964,10 @@ pub(crate) fn synthetic_bound(specs: &[ClipSpec<'_>]) -> crate::acting::Bound {
                     .map(|&(at, event)| (at, event.to_string()))
                     .collect(),
             });
-            let animator = crate::scene::unbound(&ir, &clip)
-                .expect("synthetic unbound")
-                .bind(&[entity])
-                .expect("synthetic bound");
-            (id, animator)
+            (id, clip)
         })
-        .collect()
+        .collect();
+    crate::acting::unbound(&ir, &clips).bind(&Arc::from([entity]))
 }
 
 fn gait_catch_up() -> Result<String, String> {
@@ -961,6 +1135,39 @@ fn stale_fading_unit() -> Result<String, String> {
         }
     }
     check(!resurrected, format!("resurrected={resurrected}"))
+}
+
+/// A clip of length 0 is one still pose. A character shows it while a script's
+/// looping animation or the engine's hold plays it. Darth Malak's own model
+/// has such a `dead`, and he stood up at his death. Beasts such as the rancor
+/// have such a `paralyzed`.
+fn still_poses_drawn() -> Result<String, String> {
+    const KNEEL: u16 = 32;
+    let stills = [(26, "dead"), (crate::acting::PARALYZED, "paralyzed")];
+    let mut seen = Vec::new();
+    for (still, name) in stills {
+        let bound = synthetic_bound(&[
+            (KNEEL, "kdtlksad", 4.0, 0.25, &[]),
+            (still, name, 0.0, 0.25, &[]),
+        ]);
+        let mut shows = crate::acting::Shows::default();
+        let play = |animation, since| Acting {
+            animation,
+            since,
+            ms: u32::MAX,
+            origin: Default::default(),
+        };
+        shows.follow(Some(play(KNEEL, 0)), (true, false, true, true), 0.0);
+        for ms in [1000.0, 1016.0, 6000.0] {
+            shows.follow(Some(play(still, 1000)), (true, false, true, true), ms);
+        }
+        let shown: Vec<_> = shows
+            .shown(&bound, 6000.0, (0, None))
+            .map(|(clip, at, weight)| (clip.clip().name.clone(), at, weight))
+            .collect();
+        seen.push((shown == [(name.to_string(), 0.0, 1.0)], shown));
+    }
+    check(seen.iter().all(|(whole, _)| *whole), format!("{seen:?}"))
 }
 
 fn frame_zero_event() -> Result<String, String> {

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use crate::draw::{Sizing, TextureId, Textures};
 use crate::raster::Pixels;
@@ -19,7 +20,7 @@ use fmt_odyssey::texture::{Texture, texture_txi};
 use fmt_odyssey::tlk::Tlk;
 use fmt_odyssey::twoda::TwoDa;
 use fmt_odyssey::txi::Txi;
-use vfs::resolver::{Location, Resolver, TextureQuality};
+use vfs::resolver::{Location, ResolveError, Resolver, TextureQuality};
 use vfs::{DirIndex, Discovery, Game};
 
 type ParsedModLayer = (String, String, layout_files::File);
@@ -153,6 +154,11 @@ pub struct ItemLook {
     /// What a character needs to use it, under a heading each
     /// (`requirements`), which its description lists before its stats.
     pub requirements: Vec<Requirements>,
+    /// The requirements of an item whose own description lists none
+    /// (`NO_REQUIREMENTS`), such as a lightsaber crystal's. The lightsaber
+    /// it is fitted to lists them (`ItemLook::requirements_when_fitted`).
+    /// Empty for every other item.
+    pub unlisted_requirements: Vec<Requirements>,
     /// What it does, a line each (`stats`): its base damage or defence,
     /// then its properties, each in force or not by its upgrade
     /// (`ItemLook::in_force`).
@@ -222,6 +228,47 @@ impl Requirements {
         }
         out
     }
+}
+
+/// An item's requirements `own` with those of the upgrades fitted to it
+/// (`fitted`, KOTOR 2's upgrade items) added under the same headings. A
+/// line already listed is not repeated, and the headings keep the games'
+/// order (`order`, the headings as written). An upgrade's line that comes
+/// with an `upgrade.2da` row of its own is left out, because a fitted
+/// upgrade item has no upgrades fitted to it.
+pub fn with_fitted_requirements<'a>(
+    own: &[Requirements],
+    fitted: impl IntoIterator<Item = &'a Requirements>,
+    order: &[Vec<u8>],
+) -> Vec<Requirements> {
+    let mut out = own.to_vec();
+    for section in fitted {
+        let lines = section.lines.iter().filter(|line| line.upgrade.is_none());
+        let at = match out.iter().position(|mine| mine.heading == section.heading) {
+            Some(at) => at,
+            None => {
+                out.push(Requirements {
+                    heading: section.heading.clone(),
+                    lines: Vec::new(),
+                });
+                out.len() - 1
+            }
+        };
+        for line in lines {
+            if !out[at].lines.iter().any(|mine| mine.line == line.line) {
+                out[at].lines.push(line.clone());
+            }
+        }
+    }
+    out.retain(|section| !section.lines.is_empty());
+    let rank = |heading: &[u8]| {
+        order
+            .iter()
+            .position(|known| known == heading)
+            .unwrap_or(order.len())
+    };
+    out.sort_by_key(|section| rank(&section.heading));
+    out
 }
 
 /// The `upgrade.2da` row an item property comes with (its `UpgradeType`),
@@ -306,6 +353,15 @@ pub fn fitted_row(fitted: u32, row: u8) -> bool {
 }
 
 impl ItemLook {
+    /// What a character needs to use the item this upgrade is fitted to,
+    /// listed or not in the upgrade's own description.
+    pub fn requirements_when_fitted(&self) -> &[Requirements] {
+        match self.requirements.is_empty() {
+            true => &self.unlisted_requirements,
+            false => &self.requirements,
+        }
+    }
+
     /// Its stats in force with the upgrades `fitted` (bits, as
     /// `sim::inventory::Item::upgrades`) besides its template's own, as
     /// `session::items` has them (`sim::inventory::has_upgrade`).
@@ -320,8 +376,8 @@ impl ItemLook {
 }
 
 /// The hands' `INVENTORY_SLOT_*` bits; a creature's own.
-const HANDS: u32 = 0x30;
-const CREATURE: u32 = 0x3_C000;
+const HANDS: u32 = asset_odyssey::item::HAND_SLOTS;
+const CREATURE: u32 = asset_odyssey::item::CREATURE_SLOTS;
 
 /// The install the screens' layouts and art come from (`skin`).
 struct Skin {
@@ -355,11 +411,17 @@ pub struct GuiAssets {
     index: Arc<DirIndex>,
     base: Resolver,
     module: Option<String>,
+    /// The files of the modules that the player may enter next
+    /// (`expect_modules`).
+    next: BTreeMap<String, JoinHandle<Result<Resolver, ResolveError>>>,
     /// Items looked up so far, by template.
     items: BTreeMap<String, Option<ItemLook>>,
     /// What fills an item's name and description in (`fill_items`), and
     /// the key it was set with.
     item_words: Option<(String, ItemWords)>,
+    /// A number no other assets of this process have had, given anew when
+    /// what an item reads as may have changed (`item_stamp`).
+    item_stamp: u64,
     /// The module whose own archives hold each item template the shared
     /// data lacks (`Resolver::module_owners`), listed at the first ask.
     item_owners: Option<BTreeMap<String, String>>,
@@ -420,12 +482,37 @@ pub struct GuiAssets {
     token_errors: Vec<String>,
     /// Warnings reported while validating mod tokens (for example missing fonts).
     token_warnings: Vec<String>,
+    /// The saves' folder, which each save's screenshot is read from
+    /// (`SHOT_PREFIX`). The game sets it.
+    shots: Option<std::path::PathBuf>,
+    /// Pictures the game gives by name, drawn as they are: the screenshot
+    /// taken as the screens opened in play (`put_picture`).
+    pictures: BTreeMap<String, crate::icons::Drawn>,
     /// Deduplication set so every mod UI error or conflict is logged once per load.
     logged_warnings: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Built-in UI surfaces replaced by enabled mods (for example `ui.hud`,
     /// `ui.dialog`), mapping each replaced [`Surface`] to the mod IDs in load
     /// order.
     replaced_surfaces: BTreeMap<Surface, Vec<String>>,
+    /// Built-in UI layers (tokens and per-game layout patches) supplied by
+    /// compiled-in combat modes rather than a profile's file overlay.
+    builtin_ui_layers: Vec<BuiltinUiLayer>,
+    /// Whether runtime tokens were modified by a VFS mod overlay or explicit
+    /// `set_tokens` call (distinct from `builtin_ui_layers`).
+    has_mod_tokens: bool,
+}
+
+/// Built-in UI data (tokens and per-game layout patches) provided by a
+/// compiled-in combat mode without a profile overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltinUiLayer {
+    /// Mode identifier owning this UI layer.
+    pub mod_id: String,
+    /// Optional partial `tokens.json` override applied before VFS mod overlays.
+    pub tokens_json: Option<&'static str>,
+    /// Layout patches `(layout_name_lowercase, k1_toml, tsl_toml)` applied
+    /// before VFS mod `ui/<name>.toml` overlays.
+    pub layout_patches: Vec<(&'static str, &'static str, &'static str)>,
 }
 
 type LoadedFont = (TextureId, Arc<Font>);
@@ -463,9 +550,9 @@ fn overlay_stamp(resolver: &Resolver) -> OverlayStamp {
         })
         .collect()
 }
-/// A font as `font_fault` checks it: where from, its name and the sheets'
-/// letter.
-type FontFaultKey = (Source, String, Option<char>);
+/// A font as `font_fault` checks it: where from, the game owning that side,
+/// its name and the sheets' letter.
+type FontFaultKey = (Source, &'static str, String, Option<char>);
 
 /// A font as asked for: where it is read, the game that side's art comes
 /// from, whether it is recoloured, its name as written (lower case,
@@ -509,6 +596,13 @@ fn font_alias(name: &str) -> &str {
     }
 }
 
+/// The next `GuiAssets::item_stamp`. Each is given once in a process, so
+/// new assets put in the place of others never have a number of theirs.
+fn next_item_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl GuiAssets {
     pub fn open(discovery: &Discovery, game: Game) -> Result<GuiAssets, String> {
         let install = discovery.get(game).ok_or(format!(
@@ -533,8 +627,10 @@ impl GuiAssets {
             skin: None,
             index,
             module: None,
+            next: BTreeMap::new(),
             items: BTreeMap::new(),
             item_words: None,
+            item_stamp: next_item_stamp(),
             item_owners: None,
             creature_owners: None,
             template_names: BTreeMap::new(),
@@ -565,8 +661,12 @@ impl GuiAssets {
             layout_errors: Default::default(),
             token_errors: Vec::new(),
             token_warnings: Vec::new(),
+            shots: None,
+            pictures: BTreeMap::new(),
             logged_warnings: Default::default(),
             replaced_surfaces: BTreeMap::new(),
+            builtin_ui_layers: Vec::new(),
+            has_mod_tokens: false,
         };
         assets.load_mod_tokens();
         assets
@@ -595,8 +695,21 @@ impl GuiAssets {
         } else {
             &self.base
         };
-        let (tokens, owners, diagnostics, errors) =
-            crate::tokens::UiTokens::layer_from_vfs_with_owners(overlay_resolver);
+        let builtin_tokens: Vec<(&str, &str)> = self
+            .builtin_ui_layers
+            .iter()
+            .filter_map(|layer| Some((layer.mod_id.as_str(), layer.tokens_json?)))
+            .collect();
+        let crate::tokens::LayeredTokens {
+            tokens,
+            owners,
+            diagnostics,
+            errors,
+            from_vfs,
+        } = crate::tokens::UiTokens::layer_from_vfs_with_builtins(
+            overlay_resolver,
+            &builtin_tokens,
+        );
         for err in &errors {
             self.warn_once(&format!("mod UI tokens error: {err}"));
         }
@@ -650,9 +763,23 @@ impl GuiAssets {
             Some(fixed) => Arc::new(fixed),
             None => tokens,
         };
+        self.has_mod_tokens = from_vfs;
         self.token_diagnostics = diagnostics;
         self.token_errors = errors;
         self.token_warnings = token_warnings;
+    }
+
+    /// Installs built-in UI layers (tokens and per-game layout patches) from
+    /// compiled-in combat modes. Rebuilds tokens and bumps `layout_generation`
+    /// when the layer list changes.
+    pub fn set_builtin_ui_layers(&mut self, layers: Vec<BuiltinUiLayer>) -> bool {
+        if self.builtin_ui_layers == layers {
+            return false;
+        }
+        self.builtin_ui_layers = layers;
+        self.load_mod_tokens();
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        true
     }
 
     /// Active runtime UI design tokens for this asset store.
@@ -662,6 +789,7 @@ impl GuiAssets {
 
     /// Replaces the active runtime UI tokens and bumps `layout_generation`.
     pub fn set_tokens(&mut self, tokens: Arc<crate::tokens::UiTokens>) {
+        self.has_mod_tokens = !Arc::ptr_eq(&tokens, crate::tokens::UiTokens::embedded());
         self.tokens = tokens;
         self.layout_generation = self.layout_generation.wrapping_add(1);
     }
@@ -763,7 +891,7 @@ impl GuiAssets {
                 .as_ref()
                 .is_some_and(|skin| !skin.resolver.overlay_dirs.is_empty())
             || !self.replaced_surfaces.is_empty()
-            || !Arc::ptr_eq(&self.tokens, crate::tokens::UiTokens::embedded())
+            || self.has_mod_tokens
     }
 
     /// Snapshot of field-level mod layout conflicts encountered so far.
@@ -834,6 +962,7 @@ impl GuiAssets {
         self.code_page = code_page(self.tlk.as_deref());
         self.resolver = base.clone();
         self.base = base;
+        self.next.clear();
         if let Some(skin_resolver) = skin_base {
             self.skin_overlay_stamp = new_skin_stamp;
             let skin_game = self
@@ -849,6 +978,7 @@ impl GuiAssets {
         }
         self.module = None;
         self.items.clear();
+        self.item_stamp = next_item_stamp();
         self.item_owners = None;
         self.creature_owners = None;
         self.template_names.clear();
@@ -893,14 +1023,19 @@ impl GuiAssets {
         self.code_page = code_page(self.tlk.as_deref());
         self.resolver = base.clone();
         self.base = base;
+        self.next.clear();
         self.module = None;
         self.items.clear();
+        self.item_stamp = next_item_stamp();
         self.item_owners = None;
         self.creature_owners = None;
         self.template_names.clear();
         self.searched.clear();
         self.portraits.clear();
         self.tables = asset_odyssey::tables::Tables::default();
+        if !self.builtin_ui_layers.is_empty() {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+        }
         // Art and fonts stay cached by the game they come from and whether
         // they are recoloured, so switching between KOTOR 1 and KOTOR 2 on
         // the main menu reads nothing from disk and uploads nothing again.
@@ -997,7 +1132,13 @@ impl GuiAssets {
     /// from `source` at the sheets the sizing reads (`font_file`), or `None`
     /// when it draws.
     pub fn font_fault(&self, source: Source, name: &str) -> Option<String> {
-        let key = (source, name.to_ascii_lowercase(), self.sizing.suffix);
+        let side = self.font_side(source);
+        let key = (
+            side,
+            self.owner_key(side),
+            name.to_ascii_lowercase(),
+            self.sizing.suffix,
+        );
         let mut known =
             (self.font_faults.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fault) = known.get(&key) {
@@ -1195,7 +1336,47 @@ impl GuiAssets {
         let mut standalone = Vec::new();
         let mut overrides = Vec::new();
         let mut last_error = None;
+        for builtin in &self.builtin_ui_layers {
+            for &(patch_layout, k1_toml, tsl_toml) in &builtin.layout_patches {
+                if !patch_layout.eq_ignore_ascii_case(&layout_key) {
+                    continue;
+                }
+                let text = if self.game == Game::Kotor1 {
+                    k1_toml
+                } else {
+                    tsl_toml
+                };
+                let label = format!("{}/ui/{layout_key}.toml", builtin.mod_id);
+                match layout_files::parse(&label, text, tokens) {
+                    Ok(file @ layout_files::File::Standalone { .. }) => {
+                        standalone.push((builtin.mod_id.clone(), label, file));
+                        last_error = None;
+                    }
+                    Ok(file @ layout_files::File::Override { .. }) => {
+                        overrides.push((builtin.mod_id.clone(), label, file));
+                    }
+                    Err(message) => {
+                        self.record_layout_error(layout_files::LayoutError {
+                            mod_id: builtin.mod_id.clone(),
+                            file: label,
+                            control: None,
+                            message: message.clone(),
+                        });
+                        last_error = Some(message);
+                    }
+                }
+            }
+        }
         for (mod_id, path) in layers {
+            if self.builtin_ui_layers.iter().any(|builtin| {
+                builtin.mod_id.eq_ignore_ascii_case(&mod_id)
+                    && builtin
+                        .layout_patches
+                        .iter()
+                        .any(|(patch_layout, _, _)| patch_layout.eq_ignore_ascii_case(&layout_key))
+            }) {
+                continue;
+            }
             let label = format!("{mod_id}/ui/{layout_key}.toml");
             match std::fs::read_to_string(&path)
                 .map_err(|err| format!("{label}: {err}"))
@@ -1479,10 +1660,12 @@ impl GuiAssets {
         if self.module.as_deref() == Some(module) {
             return;
         }
-        match self.base.with_module(&self.index, module) {
+        let expected = self.next.remove(module).and_then(|read| read.join().ok());
+        match expected.unwrap_or_else(|| self.base.with_module(&self.index, module)) {
             Ok(resolver) => {
                 self.resolver = resolver;
                 self.module = Some(module.to_string());
+                self.item_stamp = next_item_stamp();
                 self.template_names.clear();
                 self.searched.clear();
                 self.portraits.clear();
@@ -1490,6 +1673,39 @@ impl GuiAssets {
             }
             Err(error) => self.module = Some(format!("{module}: {error}")),
         }
+    }
+
+    /// `modules` are all that the player may enter next without a loading
+    /// screen. Another thread reads their files, so that `enter_module` does
+    /// not take several milliseconds then.
+    pub fn expect_modules(&mut self, modules: &[&str]) {
+        self.next
+            .retain(|module, _| modules.contains(&module.as_str()));
+        for &module in modules {
+            if self.next.contains_key(module) || self.module.as_deref() == Some(module) {
+                continue;
+            }
+            let (base, index) = (self.base.clone(), self.index.clone());
+            let name = module.to_string();
+            let read = std::thread::spawn(move || base.with_module(&index, &name));
+            self.next.insert(module.to_string(), read);
+        }
+    }
+
+    /// Leaves the currently entered module, returning the resolver to the
+    /// campaign's base archives and releasing module-only caches and art.
+    pub fn leave_module(&mut self) {
+        self.resolver = self.base.clone();
+        self.module = None;
+        self.items.clear();
+        self.item_stamp = next_item_stamp();
+        self.item_owners = None;
+        self.creature_owners = None;
+        self.template_names.clear();
+        self.searched.clear();
+        self.portraits.clear();
+        self.release_module_art();
+        self.release_datapad();
     }
 
     /// A 2DA of the campaign, read once.
@@ -1537,6 +1753,52 @@ impl GuiAssets {
     /// ahead of its first frame (`components::datapad::prepare`).
     pub fn prepare_datapad(&self, high: u32) {
         self.datapad.prepare(self.recoloured(Source::Skin), high);
+    }
+
+    /// The saves' folder, which each save's screenshot is read from
+    /// (`SHOT_PREFIX`).
+    pub fn set_shots_folder(&mut self, folder: Option<std::path::PathBuf>) {
+        self.shots = folder;
+    }
+
+    /// Whether the saves' folder is set (`set_shots_folder`).
+    pub fn has_shots_folder(&self) -> bool {
+        self.shots.is_some()
+    }
+
+    /// The picture `name` (under `SHOT_PREFIX`), `width` by `height` RGBA
+    /// pixels, drawn as it is. The pictures given before it are let go, so
+    /// a new picture needs a new name.
+    pub fn put_picture(&mut self, name: String, width: u32, height: u32, rgba: Vec<u8>) {
+        self.release_made(is_picture);
+        self.pictures.clear();
+        self.pictures.insert(name, (width, height, rgba));
+    }
+
+    /// The saves' screenshots read so far let go. Each is a few hundred
+    /// kilobytes. The game lets them go once no save screen is open. The
+    /// picture the game gave stays (`put_picture`).
+    pub fn release_shots(&mut self) {
+        self.release_made(is_save_shot);
+    }
+
+    /// The screenshot or picture `name` (`SHOT_PREFIX`): one the game gave
+    /// (`put_picture`), or a save's, read from `screen.png` in the save's
+    /// folder. A save's screenshot is named for the save's id and the time
+    /// it was saved, `kjkshot/<id>/<saved>`, so that a save written over
+    /// gets its new screenshot.
+    fn shot(&self, name: &str) -> Option<crate::icons::Drawn> {
+        if let Some(picture) = self.pictures.get(name) {
+            return Some(picture.clone());
+        }
+        let (id, _) = name.strip_prefix(SHOT_PREFIX)?.split_once('/')?;
+        if id.is_empty() || id.starts_with('.') || id.contains(['/', '\\', ':']) {
+            return None;
+        }
+        let bytes = std::fs::read(self.shots.as_ref()?.join(id).join(SHOT_FILE)).ok()?;
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let rgba = image.into_rgba8();
+        Some((rgba.width(), rgba.height(), rgba.into_raw()))
     }
 
     /// The datapad's bodies let go. Each is a few megabytes, made for one
@@ -1651,7 +1913,18 @@ impl GuiAssets {
         }
         self.item_words = Some((key, words));
         self.items.clear();
+        self.item_stamp = next_item_stamp();
         true
+    }
+
+    /// A number that changes when an item's name, description, icon or
+    /// requirements may read differently: the player's name, gender or the
+    /// custom tokens changed (`fill_items`), a module was entered or left,
+    /// or the campaign or the profile changed. Two reads of the same number
+    /// are of the same items, so a list made from them still holds. Other
+    /// assets have other numbers.
+    pub fn item_stamp(&self) -> u64 {
+        self.item_stamp
     }
 
     /// The same, borrowed.
@@ -1700,6 +1973,18 @@ impl GuiAssets {
         self.tlk.as_deref()
     }
 
+    /// The game's Windows executable in its install, which holds the game's
+    /// mouse cursors (`fmt_odyssey::exe_cursor`). None for an install that
+    /// has none, such as a port to macOS or Linux, and for Jedi Academy.
+    pub fn executable(&self) -> Option<&std::path::Path> {
+        let name = match self.game {
+            Game::Kotor1 => "swkotor.exe",
+            Game::Kotor2 => "swkotor2.exe",
+            Game::JediAcademy => return None,
+        };
+        self.index.get(name)
+    }
+
     /// The campaign's files (its module's own first, once one is set).
     pub fn resolver(&self) -> &Resolver {
         &self.resolver
@@ -1725,6 +2010,24 @@ impl GuiAssets {
             }
         };
         self.portrait(row?, step)
+    }
+
+    /// A creature's portrait at dark step `step`. `row` is the
+    /// `portraits.2da` row the creature's facts name (the sim's
+    /// `ObjectData::portrait`), read from the template it was made from,
+    /// which may be another module's. When the facts name none, the
+    /// portrait is that of `template` (`portrait_of`), read from the files
+    /// of the module entered.
+    pub fn creature_portrait(
+        &mut self,
+        template: &str,
+        row: Option<u16>,
+        step: u8,
+    ) -> Option<String> {
+        match row {
+            Some(row) => self.portrait(usize::from(row), step),
+            None => self.portrait_of(template, step),
+        }
     }
 
     /// `portraits.2da` row `row`'s portrait at dark step `step`
@@ -1944,11 +2247,12 @@ impl GuiAssets {
         } else {
             ItemKind::Misc
         };
-        let requirements = if item_type.is_some_and(|kind| NO_REQUIREMENTS.contains(&kind)) {
-            Vec::new()
-        } else {
-            self.requirements(base, properties)
-        };
+        let (requirements, unlisted_requirements) =
+            if item_type.is_some_and(|kind| NO_REQUIREMENTS.contains(&kind)) {
+                (Vec::new(), self.requirements(base, properties))
+            } else {
+                (self.requirements(base, properties), Vec::new())
+            };
         let stats = self.stats(base, properties);
         let critical = base.and_then(|row| self.critical(row));
         let edges = self.edges(properties);
@@ -1959,6 +2263,7 @@ impl GuiAssets {
             cost: root.uint("Cost").unwrap_or(0),
             description,
             requirements,
+            unlisted_requirements,
             stats,
             critical,
             edges,
@@ -1970,6 +2275,21 @@ impl GuiAssets {
             base_item: base.and_then(|row| u16::try_from(row).ok()).unwrap_or(0),
             plot: root.int("Plot").is_some_and(|plot| plot != 0),
         })
+    }
+
+    /// The headings of an item's requirements as this game writes them, in
+    /// the order its descriptions list them (`with_fitted_requirements`).
+    pub fn requirement_headings(&mut self) -> Vec<Vec<u8>> {
+        [
+            ATTRIBUTES_REQUIRED,
+            FEATS_REQUIRED,
+            GENDER_REQUIRED,
+            RACE_REQUIRED,
+            USEABLE_BY,
+        ]
+        .into_iter()
+        .filter_map(|heading| self.text(Source::Campaign, heading))
+        .collect()
     }
 
     /// The `itempropdef.2da` rows this game's item descriptions list among
@@ -2353,7 +2673,8 @@ impl GuiAssets {
         // kjk's.
         let recoloured = self.recoloured(Source::Skin);
         let drawn = self
-            .datapad_mod(source, name)
+            .shot(name)
+            .or_else(|| self.datapad_mod(source, name))
             .or_else(|| self.datapad.made(name, recoloured))
             .or_else(|| crate::icons::made(name, recoloured));
         if let Some((width, height, rgba)) = drawn {
@@ -2401,6 +2722,24 @@ impl GuiAssets {
         self.loaded.push(Some(loaded));
         Some((TextureId(self.loaded.len() as u32), txi))
     }
+}
+
+/// The start of the names of the saves' screenshots and of the pictures
+/// the game gives (`GuiAssets::put_picture`).
+pub const SHOT_PREFIX: &str = "kjkshot/";
+/// The start of the names of the pictures the game gives.
+pub const PICTURE_PREFIX: &str = "kjkshot/now/";
+/// A save's screenshot, in its folder.
+pub const SHOT_FILE: &str = "screen.png";
+
+/// Whether the texture `name` is a save's screenshot, read from its folder.
+fn is_save_shot(name: &str) -> bool {
+    name.starts_with(SHOT_PREFIX) && !name.starts_with(PICTURE_PREFIX)
+}
+
+/// Whether the texture `name` is a picture the game gave.
+fn is_picture(name: &str) -> bool {
+    name.starts_with(PICTURE_PREFIX)
 }
 
 /// Whether the texture `name` is a body of the datapad, made for one
@@ -2648,7 +2987,7 @@ fn parse_layout(name: &str, location: &Location) -> Result<Gui, String> {
 /// the localized `"Damage"` heading, `baseitems.2da`'s `damageflags` bits,
 /// `dice` and `sides`, and lookups for campaign strrefs and custom
 /// `iprp_damagetype.2da` rows (`bit >= 13`).
-pub(crate) fn format_weapon_damage(
+pub fn format_weapon_damage(
     flags: u32,
     dice: i64,
     sides: i64,

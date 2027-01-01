@@ -34,7 +34,161 @@ pub(super) fn checks() -> sim::probe::Checks {
         ("old files get slots 7 to 10", added_slots_file()),
         ("lb layer", lb_layer()),
         ("pad modifier", pad_modifier()),
+        ("automatic low ready times", low_ready_times()),
     ]
+}
+
+/// The camera's defaults are the camera overhaul's (#942) with Always Face
+/// Forward on (`camera_tune::retire_old_defaults`): Camera Follow Tight,
+/// Camera Sway off, Always Face Forward on, Camera Glide Steady and
+/// Interaction Stepping on. Each older format drops only the values that
+/// matched its own defaults, keeps player overrides, and is saved with
+/// `camera.revision = 2`:
+/// - v0.26.0 release candidates (no revision, names Camera Sway)
+/// - v0.25.0 (no revision, no Camera Sway)
+/// - revision 1 (v0.25.0's camera restored in #1282)
+///
+/// A file already at revision 2 keeps every value.
+fn camera_defaults() -> Result<String, String> {
+    use crate::camera_tune::{Glide, REVISION, Tracking};
+    use ui::draw::INTERACTION_STEPPING;
+    type File<'a> = &'a [(&'a str, &'a str)];
+    type State = (Tracking, bool, bool, Glide, bool);
+    let shown = |settings: &Settings| -> State {
+        let camera = settings.camera();
+        let stepping = settings.value(INTERACTION_STEPPING) == Some("true");
+        (
+            camera.tracking,
+            camera.sway,
+            camera.face_forward,
+            camera.glide,
+            stepping,
+        )
+    };
+    let files: [(File<'_>, State); 7] = [
+        // 1. v0.26 release candidate defaults
+        (
+            &[
+                ("keys.layout", "15"),
+                ("camera.glide", "true"),
+                ("camera.tracking", "tight"),
+                ("camera.sway", "false"),
+                ("camera.face_forward", "false"),
+                (INTERACTION_STEPPING, "true"),
+            ],
+            (Tracking::Tight, false, true, Glide::Steady, true),
+        ),
+        // 2. v0.26 release candidate with player overrides
+        (
+            &[
+                ("keys.layout", "15"),
+                ("camera.glide", "false"),
+                ("camera.tracking", "off"),
+                ("camera.sway", "true"),
+                ("camera.face_forward", "false"),
+                (INTERACTION_STEPPING, "false"),
+            ],
+            (Tracking::Off, true, true, Glide::Off, false),
+        ),
+        // 3. v0.25.0 file
+        (
+            &[("keys.layout", "8"), ("camera.tracking", "ja")],
+            (Tracking::Tight, false, true, Glide::Steady, true),
+        ),
+        // 4. v0.25.0 file with player override
+        (
+            &[("keys.layout", "8"), ("camera.tracking", "off")],
+            (Tracking::Off, false, true, Glide::Steady, true),
+        ),
+        // 5. Revision 1 file with revision 1 defaults
+        (
+            &[
+                ("keys.layout", "15"),
+                (REVISION.0, "1"),
+                ("camera.glide", "true"),
+                ("camera.tracking", "ja"),
+                ("camera.sway", "true"),
+                ("camera.face_forward", "true"),
+                (INTERACTION_STEPPING, "false"),
+            ],
+            (Tracking::Tight, false, true, Glide::Steady, true),
+        ),
+        // 6. Revision 1 file with player overrides
+        (
+            &[
+                ("keys.layout", "15"),
+                (REVISION.0, "1"),
+                ("camera.glide", "false"),
+                ("camera.tracking", "off"),
+                ("camera.sway", "false"),
+                ("camera.face_forward", "false"),
+                (INTERACTION_STEPPING, "true"),
+            ],
+            (Tracking::Off, false, false, Glide::Off, true),
+        ),
+        // 7. Revision 2 file with explicit v0.25/candidate choices
+        (
+            &[
+                ("keys.layout", "15"),
+                (REVISION.0, REVISION.1),
+                ("camera.glide", "true"),
+                ("camera.tracking", "ja"),
+                ("camera.sway", "true"),
+                ("camera.face_forward", "false"),
+                (INTERACTION_STEPPING, "false"),
+            ],
+            (Tracking::Ja, true, false, Glide::On, false),
+        ),
+    ];
+    let wrong: Vec<String> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (file, wanted_state))| {
+            let (settings, saved) = loaded(&format!("camera-defaults-{at}"), file);
+            let got = (shown(&settings), saved.get(REVISION.0).cloned());
+            let wanted = (*wanted_state, Some(REVISION.1.to_string()));
+            (got != wanted).then(|| format!("file {at}: {got:?}, not {wanted:?}"))
+        })
+        .collect();
+    let defaults = shown(&Settings::defaults());
+    check(
+        wrong.is_empty() && defaults == (Tracking::Tight, false, true, Glide::Steady, true),
+        format!("defaults {defaults:?}; {wrong:?}"),
+    )
+}
+
+/// The "Automatic low ready" option's waits (`Settings::low_ready_after_ms`):
+/// 4 seconds by default, each value of the row as its seconds, `off` as no
+/// wait, and a value that the row does not have as 4 seconds.
+fn low_ready_times() -> Result<String, String> {
+    let key = ui::screens::options::LOW_READY_AUTO;
+    let read = |value: &str| loaded("low-ready", &[(key, value)]).0.low_ready_after_ms();
+    let got = [
+        Settings::defaults().low_ready_after_ms(),
+        read("4"),
+        read("6"),
+        read("8"),
+        read("10"),
+        read("off"),
+        read("12"),
+    ];
+    let wanted = [
+        Some(4000),
+        Some(4000),
+        Some(6000),
+        Some(8000),
+        Some(10_000),
+        None,
+        Some(4000),
+    ];
+    let rows: Vec<&str> = ui::screens::options::LOW_READY_TIMES
+        .iter()
+        .map(|(value, _)| *value)
+        .collect();
+    check(
+        got == wanted && rows == ["4", "6", "8", "10", "off"],
+        format!("unset, 4, 6, 8, 10, off and 12 give {got:?}; the row steps through {rows:?}"),
+    )
 }
 
 /// The settings `file` holds, loaded as a start loads them, and the file as
@@ -232,7 +386,7 @@ fn aim_command() -> Result<String, String> {
             single_blade: false,
         };
         let sent = player_command(&actions, look, uses, || in_hand);
-        let has = |bits: u8, bit: u8| bits & bit != 0;
+        let has = |bits: u16, bit: u16| bits & bit != 0;
         [
             sent.buttons & sim::buttons::ALT_ATTACK != 0,
             has(sent.holds, sim::holds::AIM),
@@ -593,7 +747,7 @@ fn bar_defaults() -> Result<String, String> {
 /// chord, X, and Security, rebound to LB with RB, gets back its default, LB
 /// with the D-pad's down. Layout 5 put the next feat attack on the D-pad's
 /// up and the third bar slot on LB with X. So Jump, rebound to the D-pad's
-/// up, and Draw or holster weapon, rebound to LB with X, get back their
+/// up, and Low ready or holster weapon, rebound to LB with X, get back their
 /// defaults, A and the D-pad's down. The wheel takes its default, RB.
 /// Nothing ends on two actions, and the file is saved with the layout now
 /// (`KEY_LAYOUT`) and without the removed actions.
@@ -709,10 +863,10 @@ fn added_slots_file() -> Result<String, String> {
 /// The bindings layout 5 leaves to a file of layout 4, each with its saved
 /// chord (empty for none saved) and the chord it has after the load (empty
 /// for none). The first bar slot's old default (RB with A) names no chord
-/// now, and Draw or holster weapon's old default (LB with A) is the first
+/// now, and Low ready or holster weapon's old default (LB with A) is the first
 /// bar slot's now, so both take their new defaults. Stealth, rebound to RB
 /// with the left stick, gets back its default. Next Form, rebound to the
-/// D-pad's down, which is now Draw or holster weapon's default, gets back
+/// D-pad's down, which is now Low ready or holster weapon's default, gets back
 /// its own. Jump, rebound to LB with Y, which is now the fourth bar slot's,
 /// would get back A. Switch party leader was rebound to A, so Jump is left
 /// unbound instead.
@@ -848,6 +1002,7 @@ pub(super) fn file_checks() -> sim::probe::Checks {
         ("old_mda_setting_retired", old_mda_retired()),
         ("stance_sets_setting", stance_sets_setting()),
         ("targeted_blocks_setting_ignored", targeted_blocks_ignored()),
+        ("camera_defaults", camera_defaults()),
     ]);
     checks
 }

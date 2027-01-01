@@ -365,6 +365,8 @@ pub fn all() -> Vec<Probe> {
     probes.push(cut());
     probes.push(planar_slice_probe());
     probes.push(dual_half_ragdoll_probe(&template, &places));
+    probes.push(low_cut());
+    probes.push(still_asleep());
     probes
 }
 
@@ -687,38 +689,48 @@ fn planar_slice_probe() -> Probe {
             fallback_slot: (0, 1),
             open_sheet: false,
             open_verts: None,
+            allow_pos_slots: None,
             cut_seed: 0.37,
             collar_width: 0.025,
         },
     );
     let has_interior_rim = out.neg_cap.colors.iter().any(|c| c[0] >= 0.9)
         && out.neg_cap.colors.iter().any(|c| c[0] <= 0.05);
-    // Round-trip: skinning every Neg cap vertex with its blended skin matrix must land on `plane` within 1e-4 m.
-    let max_err = out
+    // Round-trip: skinning every Neg cap vertex with its blended skin matrix
+    // must land at the height above `plane` that the cap gave it (its colour's
+    // blue), within 1e-4 m. Seam vertices lie on the plane, so the cap closes
+    // the cut without cracks. The rest rise by at most the lip and the relief.
+    let (mut max_err, mut seam_err, mut highest) = (0.0f32, 0.0f32, 0.0f32);
+    for ((&p, (&j, &w)), c) in out
         .neg_cap
         .positions
         .iter()
         .zip(out.neg_cap.joints.iter().zip(&out.neg_cap.weights))
-        .map(|(&p, (&j, &w))| {
-            let mut m = glam::Mat4::ZERO;
-            for k in 0..4 {
-                if w[k] > 0.0 {
-                    m += mats[usize::from(j[k])] * w[k];
-                }
+        .zip(&out.neg_cap.colors)
+    {
+        let mut m = glam::Mat4::ZERO;
+        for k in 0..4 {
+            if w[k] > 0.0 {
+                m += mats[usize::from(j[k])] * w[k];
             }
-            let pw = m.transform_point3(Vec3::from_array(p));
-            plane.signed_distance(pw).abs()
-        })
-        .fold(0.0f32, f32::max);
+        }
+        let height = plane.signed_distance(m.transform_point3(Vec3::from_array(p)));
+        max_err = max_err.max((height - c[2]).abs());
+        highest = highest.max(height.abs());
+        if c[0] < crate::slice::CAP_SEAM_RIM_DIST {
+            seam_err = seam_err.max(height.abs());
+        }
+    }
+    let max_height = crate::slice::CAP_DOME_M + crate::slice::CAP_RELIEF_M + 1.0e-4;
     let neg_tris = out.neg.indices.len() / 3;
     let pos_tris = out.pos.indices.len() / 3;
     let cap_tris = out.neg_cap.indices.len() / 3;
     let collar_tris = out.neg_collar.indices.len() / 3 + out.pos_collar.indices.len() / 3;
     Probe {
         name: "planar_slice",
-        expect: "a 45° planar slice of a bent skinned tube splits both halves cleanly, builds inset-ring caps with rim-to-core gradient (0 and 1), un-skins onto the plane within 1e-4 m, and emits exterior scorch collars",
+        expect: "a 45° planar slice of a bent skinned tube splits both halves cleanly, builds inset-ring caps with rim-to-core gradient (0 and 1), un-skins each cap vertex to its height above the plane within 1e-4 m, keeps the seam on the plane within 1e-4 m and the rest within the lip and relief, and emits exterior scorch collars",
         measured: format!(
-            "straddled={}, neg={neg_tris}, pos={pos_tris}, cap={cap_tris}, collar={collar_tris}, rim_grad={has_interior_rim}, max_err={max_err:.6}",
+            "straddled={}, neg={neg_tris}, pos={pos_tris}, cap={cap_tris}, collar={collar_tris}, rim_grad={has_interior_rim}, max_err={max_err:.6}, seam_err={seam_err:.6}, highest={highest:.4}",
             out.straddled
         ),
         pass: out.straddled
@@ -727,7 +739,9 @@ fn planar_slice_probe() -> Probe {
             && cap_tris >= 8
             && collar_tris > 0
             && has_interior_rim
-            && max_err < 1.0e-4,
+            && max_err < 1.0e-4
+            && seam_err < 1.0e-4
+            && highest <= max_height,
     }
 }
 
@@ -772,5 +786,116 @@ fn dual_half_ragdoll_probe(template: &Arc<Template>, places: &[Frame]) -> Probe 
             && islands >= 2
             && ray_ok
             && slept.is_some_and(|s| s < 8.0),
+    }
+}
+
+/// How deep (metres) `low_cut` stands its droid in the floor, and the
+/// heights above the floor it cuts the droid's shin at.
+const LOW_CUTS: [(f32, f32); 6] = [
+    (0.0, 0.1),
+    (0.0, 0.2),
+    (0.05, 0.05),
+    (0.1, 0.03),
+    (0.1, 0.1),
+    (0.15, 0.05),
+];
+
+/// The droid sunk `depth` metres into the floor, with its left leg cut
+/// `height` metres above the floor and the cut-off end pushed off by
+/// `swing`, run on by `then`. Returns the height of the lowest middle of a
+/// cut-off body. A settled body is not lifted out of the floor.
+fn leg_cut(
+    (depth, height): (f32, f32),
+    swing: Vec3,
+    then: impl Fn(&mut World, crate::Id),
+) -> Option<f32> {
+    let (nodes, skin) = droid();
+    let skeleton = Skeleton {
+        nodes: &nodes,
+        skin: &skin,
+    };
+    let template = Arc::new(Template::auto(&skeleton, Material::Metal).ok()?);
+    let mask: Vec<bool> = template
+        .parts
+        .iter()
+        .map(|part| ["lthigh", "lshin"].contains(&nodes[part.node].name.as_str()))
+        .collect();
+    let leg = mask.iter().position(|&cut| cut)?;
+    let middles: Vec<Vec3> = template.parts.iter().map(|p| p.solid.centre()).collect();
+    let places: Vec<Frame> = rest_places(&template)
+        .iter()
+        .map(|p| Frame::new(p.translation - Vec3::Z * depth, p.rotation))
+        .collect();
+    let mut world = floored();
+    let id = world.spawn(template, &places, Vec3::ZERO, true);
+    let plane = crate::slice::SlicePlane::new(places[leg].translation.with_z(height), Vec3::NEG_Z);
+    world.slice_parts(id, plane, Vec3::X, swing, 0.0, Some(&mask))?;
+    then(&mut world, id);
+    world
+        .body_frames(id)?
+        .iter()
+        .filter(|(_, side, _)| *side == crate::slice::Side::Pos)
+        .map(|&(part, _, place)| place.point(middles[part]).z)
+        .reduce(f32::min)
+}
+
+/// A standing droid's left shin cut close to the floor, on feet that reach
+/// into the floor as those of some creature models do. The cut-off end
+/// stays on the floor. The solid of a thin end used to start with its
+/// middle under the floor, and the end fell out of the level.
+fn low_cut() -> Probe {
+    let middles =
+        LOW_CUTS.map(|cut| leg_cut(cut, Vec3::Y * 5.0, |world, id| run(world, (id, 3.0), None)));
+    Probe {
+        name: "low_cut",
+        expect: "a droid's shin cut 3 to 20 cm above a floor that its feet reach up to 15 cm into leaves its cut-off end within 1 m of the floor after 3 s",
+        measured: format!("{middles:.2?} m"),
+        pass: middles.iter().all(|z| z.is_some_and(|z| z.abs() < 1.0)),
+    }
+}
+
+/// Eight times, two dead droids fall over each other, and the second is
+/// pushed twice a second for 8 s. No body marked as asleep moves. When one
+/// of two touching ragdolls slept, its bodies used to fall without touching
+/// the floor, and some fell out of the level.
+fn still_asleep() -> Probe {
+    let (nodes, skin) = droid();
+    let skeleton = Skeleton {
+        nodes: &nodes,
+        skin: &skin,
+    };
+    let template = Arc::new(Template::auto(&skeleton, Material::Metal).expect("the droid fits"));
+    let places = rest_places(&template);
+    let (mut fastest, mut lowest) = (0.0f32, f32::MAX);
+    for pair in 0..8 {
+        let mut world = floored();
+        let beside: Vec<Frame> = places
+            .iter()
+            .map(|p| Frame::new(p.translation + Vec3::X * 0.8, p.rotation))
+            .collect();
+        let under = world.spawn(template.clone(), &beside, Vec3::ZERO, false);
+        let fall = Vec3::X * (2.0 + 0.25 * pair as f32);
+        let over = world.spawn(template.clone(), &places, fall, false);
+        for step in 0..(8.0 / STEP) as u32 {
+            if step % 60 == 59 {
+                let at = world.places(over).expect("the ragdoll is there")[0].translation;
+                let side = if step % 120 == 59 { 1.0 } else { -1.0 };
+                world.strike(over, 0, Vec3::new(0.0, 150.0 * side, 0.0), at);
+            }
+            world.step(STEP);
+            fastest = fastest.max(world.asleep_speed());
+        }
+        lowest = [under, over]
+            .into_iter()
+            .filter_map(|id| world.places(id))
+            .flatten()
+            .map(|place| place.translation.z)
+            .fold(lowest, f32::min);
+    }
+    Probe {
+        name: "still_asleep",
+        expect: "while one of two droids that lie on each other is pushed about for 8 s, no body marked as asleep moves faster than 1 cm/s, and no part is more than 0.5 m under the floor",
+        measured: format!("fastest sleeping body {fastest:.3} m/s, lowest part {lowest:.2} m"),
+        pass: fastest < 0.01 && lowest > -0.5,
     }
 }

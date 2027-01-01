@@ -2,6 +2,7 @@
 //! answers, and talking to what they use.
 
 use super::*;
+use crate::action::Fitting;
 
 /// The players' trading, equipping and item actions (`script::stores`,
 /// `script::items`; whose a member's equipment and items are,
@@ -228,6 +229,25 @@ pub(super) fn seat_actions(
                 }
                 Ok(())
             }
+            // The mine kit the mine key lays (`Picks::mine`): the seat's
+            // acting body's, at once. A row the party carries no kit of
+            // changes nothing.
+            Action::PickMine { row } => {
+                let body = acting(view, seat.0, player);
+                let carried =
+                    (crate::world::traps::kits(state, catalog).iter()).any(|(_, kit)| kit == row);
+                let character = view.thing(body).and_then(|thing| thing.character);
+                let Some(worn) = character.filter(|_| carried) else {
+                    continue;
+                };
+                let mut sheet = out.sheet(body, worn.worn);
+                if sheet.picks.mine == Some(*row) {
+                    continue;
+                }
+                sheet.picks.mine = Some(*row);
+                out.changes.push(Change::Sheet { who: body, sheet });
+                Ok(())
+            }
             // A power cast from KOTOR's power list: queued on the seat's
             // acting body as `ActionCastSpellAtObject` queues it, the cast's
             // step refusing one it does not know or cannot pay for.
@@ -261,7 +281,9 @@ pub(super) fn seat_actions(
             Action::ScreenOpened => {
                 if *seat == crate::world::LEADER_SEAT {
                     let script = script::presentation::SCREEN_OPENED;
-                    state.pending.push(Pending::new(script, script::MODULE));
+                    state
+                        .pending
+                        .push_back(Pending::new(script, script::MODULE));
                 }
                 continue;
             }
@@ -275,7 +297,9 @@ pub(super) fn seat_actions(
                     state.subscreen = *page;
                     if *page != 0 {
                         let script = script::presentation::SCREEN_CHANGED;
-                        state.pending.push(Pending::new(script, ObjectId::INVALID));
+                        state
+                            .pending
+                            .push_back(Pending::new(script, ObjectId::INVALID));
                     }
                 }
                 continue;
@@ -307,22 +331,36 @@ pub(super) fn seat_actions(
                     && !state.transit_barred(Some(view.module))
                 {
                     let script = script::presentation::RETURN_TO_SHIP;
-                    state.pending.push(Pending::new(script, ObjectId::INVALID));
+                    state
+                        .pending
+                        .push_back(Pending::new(script, ObjectId::INVALID));
                 }
                 continue;
             }
-            Action::Fit {
-                item,
-                upgrade,
-                replace,
-            } => script::items::may_upgrade(view, state, *seat, player, *item)
-                .and_then(|()| state.fit(catalog, out, *item, *upgrade, *replace)),
-            Action::Unfit { item, row } => {
-                script::items::may_upgrade(view, state, *seat, player, *item)
-                    .and_then(|()| state.unfit(catalog, out, *item, *row))
-            }
             // An upgrade bench's visit, made whole; its wearer's as it was.
-            Action::Assemble { item, changes } => {
+            // One change alone is a visit of one, so that it too changes one
+            // of a stack and not every item in it.
+            Action::Fit { .. } | Action::Unfit { .. } | Action::Assemble { .. } => {
+                let alone;
+                let (item, changes): (&u32, &[Fitting]) = match action {
+                    Action::Fit {
+                        item,
+                        upgrade,
+                        replace,
+                    } => {
+                        alone = [Fitting::In {
+                            upgrade: *upgrade,
+                            replace: *replace,
+                        }];
+                        (item, &alone)
+                    }
+                    Action::Unfit { item, row } => {
+                        alone = [Fitting::Out(*row)];
+                        (item, &alone)
+                    }
+                    Action::Assemble { item, changes } => (item, changes),
+                    _ => unreachable!("matched above"),
+                };
                 script::items::may_upgrade(view, state, *seat, player, *item).and_then(|()| {
                     let wearer = state
                         .items
@@ -331,7 +369,7 @@ pub(super) fn seat_actions(
                         .map(|held| {
                             script::items::wearer(library, view, state, out, ObjectId(held.holder))
                         });
-                    state.assemble(catalog, out, (*item, changes), wearer.as_ref())
+                    state.assemble(catalog, out, (*item, changes), (wearer.as_ref(), book))
                 })
             }
             // TSL's workbench: done, the bench told again as it stands, with
@@ -345,19 +383,13 @@ pub(super) fn seat_actions(
                 .map(|()| notices.extend(told(state, bench, player, script::workbench::MADE))),
             Action::UseItem { who, item, target } => {
                 // While `items.combat` is replaced, non-plot combat consumables
-                // were routed to the Classic combat mod in `Stage::ModCombat`.
+                // were routed to the active `items.combat` mode in `Stage::ModCombat`.
                 if items_combat_replaced
                     && state
                         .items
                         .get(item)
                         .and_then(|held| state.item_facts(catalog, &held.template))
-                        .is_some_and(|facts| {
-                            !facts.plot
-                                && facts.trap.is_none()
-                                && facts.spell.is_some_and(|spell| {
-                                    crate::combat::items::use_of(spell.row).is_some()
-                                })
-                        })
+                        .is_some_and(crate::inventory::ItemFacts::used_by_combat_mode)
                 {
                     continue;
                 }
@@ -566,27 +598,27 @@ pub(super) fn told(
 /// since the last one heard from that seat (the first heard is where
 /// counting starts), with the body the seat drives (`INVALID` for a
 /// watching seat, I30 P3). `dialogue::advance` lets a conversation's
-/// player answer it and any other seat mark.
+/// player answer it and any other seat mark. `universe` tells which seats
+/// play in other cells.
 pub(super) fn answers(
     state: &mut State,
     inputs: &crate::input::TickInput,
     bodies: &[(crate::input::Seat, ObjectId)],
+    universe: Option<&sim_world::UniversePartyView>,
 ) -> BTreeMap<u8, Answer> {
-    // A seat with no command has dropped: its marks go, and its next byte
-    // starts the count again.
-    let dropped: Vec<u32> = state
-        .talk
-        .heard
-        .keys()
-        .filter(|seat| {
-            u8::try_from(**seat).is_ok_and(|seat| inputs.get(crate::input::Seat(seat)).is_none())
-        })
-        .copied()
+    // A seat with no command has dropped, or it plays in another cell. Its
+    // marks go. The next byte of a seat that dropped starts the count again,
+    // and the other cell goes on counting for a seat that plays there.
+    let gone: Vec<crate::input::Seat> = (state.talk.heard.keys())
+        .filter_map(|seat| u8::try_from(*seat).ok().map(crate::input::Seat))
+        .filter(|seat| inputs.get(*seat).is_none())
         .collect();
-    for seat in dropped {
-        state.talk.heard.remove(&seat);
+    for seat in gone {
+        if !universe.is_some_and(|universe| universe.commands.contains(&seat)) {
+            state.talk.heard.remove(&u32::from(seat.0));
+        }
         for c in &mut state.talk.conversations {
-            c.marks.retain(|marker, _| u32::from(*marker) != seat);
+            c.marks.retain(|marker, _| *marker != seat.0);
         }
     }
     let mut answers = BTreeMap::new();
@@ -652,6 +684,7 @@ pub(super) fn talk_to(view: &View, state: &mut State, object: ObjectId, user: Ob
             owner: object,
             pc: player,
             asker: user,
+            partner: ObjectId::INVALID,
             dialog,
             bark: false,
             cue: None,
@@ -673,7 +706,7 @@ pub(super) fn talk_to(view: &View, state: &mut State, object: ObjectId, user: Ob
         state
             .last
             .insert((object.0, script::last::SPEAKER), player.0);
-        state.pending.push(pending);
+        state.pending.push_back(pending);
     } else if let Some(script) = on_used {
         state.last.insert((object.0, script::last::USED), user.0);
         // Its run carries who asked too: a conversation it begins or
@@ -684,7 +717,7 @@ pub(super) fn talk_to(view: &View, state: &mut State, object: ObjectId, user: Ob
         pending.entering = Some(user);
         pending.leads = guest_body(view, user);
         pending.asker = Some(user);
-        state.pending.push(pending);
+        state.pending.push_back(pending);
     } else if let Some(dialog) = view.conversation(object) {
         if kind == Some(ObjectKind::Creature) {
             state.clear_queue(object, host);
@@ -693,6 +726,7 @@ pub(super) fn talk_to(view: &View, state: &mut State, object: ObjectId, user: Ob
             owner: object,
             pc: player,
             asker: user,
+            partner: ObjectId::INVALID,
             dialog: dialog.to_string(),
             bark: false,
             cue: None,

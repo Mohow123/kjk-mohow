@@ -151,10 +151,10 @@ pub fn classic(vm: &ViewModel) -> bool {
 }
 
 /// Whether the HUD shows `control` although `HIDDEN` names it: the layout
-/// says `unhide = true`, or a switchable combat mode is active and the tag
-/// is one of `CLASSIC_SHOWN`.
-fn unhidden(control: &Control, classic: bool) -> bool {
-    control.own.unhide
+/// says `unhide = true` (while its `when_mode_active` condition holds), or a
+/// switchable combat mode is active and the tag is one of `CLASSIC_SHOWN`.
+fn unhidden(control: &Control, vm: &ViewModel, classic: bool) -> bool {
+    (control.own.unhide && vm.bus.mode_condition(control))
         || classic && (CLASSIC_SHOWN.iter()).any(|prefix| control.tag.starts_with(prefix))
 }
 
@@ -1264,7 +1264,7 @@ const PULSE_FADE: f32 = 0.35;
 ///
 /// - Vanilla is the games' combat reticle alone (`interaction_reticle`).
 /// - Glow has no reticle: the game paints a red glow round the enemy's
-///   outline in its place (`game::target_glow`) and gives no reticle.
+///   outline in its place (`game_effects::target_glow`) and gives no reticle.
 ///   One given anyway is drawn as Vanilla.
 /// - Dot, from `smooth` (the disc and ring textures, `icons::DISC` and
 ///   `icons::RING`), is a smooth dot of `DOT_RADIUS` in the interface colour
@@ -1322,7 +1322,7 @@ fn styled_quads(
     let scale = height / 1080.0;
     match reticle.style {
         // The game draws the Glow style as a glow round the enemy instead
-        // (`game::target_glow`), so this only meets it by mistake.
+        // (`game_effects::target_glow`), so this only meets it by mistake.
         ReticleStyle::Vanilla | ReticleStyle::Glow => {
             vec![interaction_reticle(frame, reticle, texture, additive)]
         }
@@ -1487,7 +1487,7 @@ pub fn gap_px(cone_deg: f32, vfov_deg: f32, layout_height: f32) -> f32 {
 }
 
 /// The aim arc of targeted blocks: white, a touch see-through.
-pub(crate) const RETICLE_LIGHT: [f32; 4] = [1.0, 1.0, 1.0, 0.9];
+pub const RETICLE_LIGHT: [f32; 4] = [1.0, 1.0, 1.0, 0.9];
 /// The colour of a crosshair's strokes and dot: the interface colour `tint`
 /// (`skin::interface_colour`, blue in KOTOR 1 and green in KOTOR 2), solid.
 fn tinted([red, green, blue]: [f32; 3]) -> [f32; 4] {
@@ -1628,12 +1628,12 @@ pub fn reticle(
 
 /// The aim arc of targeted blocks while the last camera turn points at no
 /// side: the crosshair's white, dimmed.
-pub(crate) const BLOCK_MARK_UNLIT: [f32; 4] = [1.0, 1.0, 1.0, 0.35];
+pub const BLOCK_MARK_UNLIT: [f32; 4] = [1.0, 1.0, 1.0, 0.35];
 /// The swing arc of targeted blocks: the HUD's red for a foe while the last
 /// camera turn points toward another side, and its green once it points
 /// toward the swing's side.
-pub(crate) const BLOCK_MARK_WARNING: [f32; 4] = [HOSTILE[0], HOSTILE[1], HOSTILE[2], 1.0];
-pub(crate) const BLOCK_MARK_CONFIRM: [f32; 4] = [POISONED[0], POISONED[1], POISONED[2], 1.0];
+pub const BLOCK_MARK_WARNING: [f32; 4] = [HOSTILE[0], HOSTILE[1], HOSTILE[2], 1.0];
+pub const BLOCK_MARK_CONFIRM: [f32; 4] = [POISONED[0], POISONED[1], POISONED[2], 1.0];
 
 /// The radius of the circle of the arcs of targeted blocks, in pixels at a
 /// 1080-high layout.
@@ -2121,15 +2121,39 @@ pub fn solo_at(gui: &Gui, vm: &ViewModel, point: [f32; 2]) -> bool {
             .is_some_and(|control| within(rect_of(control), point))
 }
 
+/// The screen that a click on the HUD control `tag` opens: a menu button's
+/// screen, the character sheet for the leader's portrait, or the map for
+/// the minimap. `None` for any other control.
+fn opens(tag: &str) -> Option<&'static str> {
+    match tag {
+        "BTN_CHAR1" | "LBL_CHAR1" | "LBL_LEVELUP1" => Some("character"),
+        "LBL_MAPBORDER" => Some("map"),
+        _ => (crate::screens::tabs::TABS.iter())
+            .find(|(button, _, _)| *button == tag)
+            .map(|(_, _, screen)| *screen),
+    }
+}
+
+/// Whether the HUD control `tag` opens a screen that a game built on kjk
+/// leaves out (`ViewModel::shut`). The options button does not count. With
+/// kjk's menu left out, a click on it asks for the game's own menu, so it
+/// stays shown and lights up.
+pub fn opens_shut(tag: &str, vm: &ViewModel) -> bool {
+    opens(tag).is_some_and(|screen| screen != "options_in_game" && vm.shut(screen))
+}
+
 /// Which top-right quick-menu button (`MENU_BUTTONS`) `point` lies on,
 /// returning the screen name from [`crate::screens::tabs::TABS`]. Returns
-/// `None` when "Hide Quick Menu Buttons" is enabled.
+/// `None` when "Hide Quick Menu Buttons" is enabled. A button for a screen
+/// that a game built on kjk leaves out is hidden (`state`), so it is not
+/// found here either (`opens_shut`).
 pub fn menu_button_at(gui: &Gui, vm: &ViewModel, point: [f32; 2]) -> Option<&'static str> {
     if crate::feedback::on(&vm.settings, crate::feedback::HIDE_MENU_BUTTONS) {
         return None;
     }
     crate::screens::tabs::TABS
         .iter()
+        .filter(|&&(tag, _, _)| !opens_shut(tag, vm))
         .find_map(|&(tag, _, screen)| {
             gui.find(tag)
                 .is_some_and(|control| within(rect_of(control), point))
@@ -2249,6 +2273,11 @@ pub fn hover_tag_at(gui: &Gui, vm: &ViewModel, point: [f32; 2]) -> Option<String
                 return Some(hit);
             }
             if target_block_only != in_block(&control.tag) {
+                continue;
+            }
+            // The minimap and the leader's portrait stay shown when the
+            // screen they open is left out, but they no longer light up.
+            if opens_shut(&control.tag, vm) {
                 continue;
             }
             if st.disabled || st.look.greyed || !is_interactive_hud_control(control) {
@@ -3219,7 +3248,7 @@ pub fn state(control: &Control, vm: &ViewModel) -> ControlState {
     let tag = control.tag.as_str();
     let hidden = hidden();
     let classic = classic(vm);
-    let unhidden = unhidden(control, classic);
+    let unhidden = unhidden(control, vm, classic);
     let shown = |on: bool| {
         if on {
             ControlState::default()
@@ -3248,7 +3277,9 @@ pub fn state(control: &Control, vm: &ViewModel) -> ControlState {
     {
         return hidden;
     }
-    if classic && !control.own.unhide && CLASSIC_BANNER.iter().any(|prefix| tag.starts_with(prefix))
+    if classic
+        && !(control.own.unhide && vm.bus.mode_condition(control))
+        && CLASSIC_BANNER.iter().any(|prefix| tag.starts_with(prefix))
     {
         let bound = control.own.bind_visible.is_some()
             || control.own.bind_text.is_some()
@@ -3286,6 +3317,10 @@ pub fn state(control: &Control, vm: &ViewModel) -> ControlState {
     if MENU_BUTTONS.contains(&tag)
         && crate::feedback::on(&vm.settings, crate::feedback::HIDE_MENU_BUTTONS)
     {
+        return hidden;
+    }
+    // A menu button for a screen that a game built on kjk leaves out.
+    if MENU_BUTTONS.contains(&tag) && opens_shut(tag, vm) {
         return hidden;
     }
     let paused = (vm.bus.get("core.paused")).is_some_and(crate::bus::BusValue::as_bool);

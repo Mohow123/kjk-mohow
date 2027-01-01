@@ -10,6 +10,7 @@
 //! challenge rating is worth at the party's level (`xptable.2da`): the
 //! engine's, no script gives it.
 
+use crate::math::DetFloat as _;
 use script_ncs::vm::{ObjectId, Value};
 
 use super::engine::{Bound, Engine, int, object, text};
@@ -59,7 +60,7 @@ impl Experience {
         let Some(row) = self.kills.get(row) else {
             return 0;
         };
-        let column = (challenge.max(0.0) as usize).min(row.len().saturating_sub(1));
+        let column = (challenge.fmax(0.0) as usize).min(row.len().saturating_sub(1));
         row.get(column).copied().unwrap_or(0)
     }
 
@@ -122,6 +123,10 @@ impl Experience {
     /// for set 0 (no scaling) or a row the table lacks.
     pub fn balance(&self, set: u8) -> Option<&Balance> {
         self.balance.get(usize::from(set)).filter(|_| set != 0)
+    }
+
+    pub fn balance_rows(&self) -> &[Balance] {
+        &self.balance
     }
 
     pub(crate) fn digest_into(&self, out: &mut Writer) {
@@ -406,7 +411,7 @@ impl State {
 
     /// `holder` gains `amount` (loses, if negative; never below 0); what
     /// it gained.
-    pub(crate) fn give_xp(&mut self, holder: u32, amount: i32) -> i32 {
+    pub fn give_xp(&mut self, holder: u32, amount: i32) -> i32 {
         let was = self.xp(holder);
         let now = was.saturating_add(amount).max(0);
         self.xp.insert(holder, now);

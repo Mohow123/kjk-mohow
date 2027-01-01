@@ -42,6 +42,9 @@ use net::handshake::{ClientModsSummary, Credentials, GameFingerprint, JoinKey};
 use net::io::{Loopback, Socket};
 use net::link::Config;
 use net::netem::Netem;
+#[cfg(feature = "probes")]
+use net::session::server::MAX_WAITING_ACTIONS;
+use net::session::server::limit_waiting;
 use net::session::{
     Cause, Client, ClientConfig, ClientEvent, EncodeJob, EncodedJob, InstallRequest, LevelRequest,
     Server, ServerConfig, ServerEvent,
@@ -82,56 +85,68 @@ pub struct Hosted {
     after_break: Vec<(Seat, Action)>,
     /// `(mod_index, tag)` pairs of mod actions allowed to pass a tactical break.
     pause_actions: Vec<(u16, u16)>,
-    /// Bitmask of switchable `mod_index`es that replace `items.combat`.
-    items_combat_switchable_mask: u64,
+    /// Sorted switchable `mod_index` values that replace `items.combat`.
+    items_combat_switchable: Vec<u16>,
     /// True if a non-switchable mod replaces `items.combat`.
     items_combat_always: bool,
-    /// Cached value from the latest `Break` so `resume_waiting` can wake the
-    /// paused sim when an inventory `Action::UseItem` arrives while `items.combat`
-    /// is replaced.
-    items_combat_active: bool,
+    /// The latest `Break`, so `resume_waiting` can tell which waiting action
+    /// wakes the paused sim.
+    latest_break: Break,
+    /// The items of the level in play, which say whose use a mode that
+    /// replaces `items.combat` takes during a break.
+    library: Option<Arc<sim::script::Library>>,
 }
 
 /// The break as the last snapshot has it, for the host's commands
-/// (`Hosted::commands_for`): who called it, if one holds.
-#[derive(Clone, Copy, Debug, Default)]
+/// (`Hosted::commands_for`): who called it, if one is active.
+#[derive(Clone, Debug, Default)]
 pub struct Break {
     pub paused_by: Option<Seat>,
-    pub active_modes_mask: u64,
+    pub active_modes: Vec<u16>,
+    /// The party's items, while a break is active.
+    pub goods: Option<Arc<sim::inventory::Goods>>,
 }
 
 impl Break {
     pub fn of(snapshot: &sim::Snapshot) -> Self {
-        let mut active_modes_mask = 0u64;
-        for &idx in &snapshot.active_sim_modes {
-            if idx < 64 {
-                active_modes_mask |= 1u64 << idx;
-            }
-        }
         Self {
             paused_by: snapshot.paused_by,
-            active_modes_mask,
+            active_modes: snapshot.active_sim_modes.clone(),
+            goods: snapshot.paused_by.map(|_| snapshot.goods.clone()),
         }
+    }
+
+    /// Returns whether `mod_index` is active in this break snapshot.
+    pub fn is_mode_active(&self, mod_index: u16) -> bool {
+        self.active_modes.contains(&mod_index)
     }
 }
 
 impl Hosted {
-    fn items_combat_active(&self, break_: Break) -> bool {
-        self.items_combat_always
-            || (break_.active_modes_mask & self.items_combat_switchable_mask) != 0
+    /// Whether a combat mode queues the use of `item` during the latest break.
+    /// The engine takes any other item's use only in a running step, so that
+    /// use waits for the break to end.
+    fn queues_in_break(&self, item: u32) -> bool {
+        let replaced = self.items_combat_always
+            || (self.items_combat_switchable.iter())
+                .any(|&idx| self.latest_break.is_mode_active(idx));
+        let used_by_mode = || {
+            let goods = self.latest_break.goods.as_ref()?;
+            let (_, held) = goods.items.iter().find(|(id, _)| *id == item)?;
+            let facts = goods.facts(self.library.as_ref()?.items(), &held.template)?;
+            Some(facts.used_by_combat_mode())
+        };
+        replaced && used_by_mode().unwrap_or(false)
     }
 
     fn passes_break(&self, seat: Seat, action: &Action) -> bool {
-        self.passes_break_with(seat, action, self.items_combat_active)
-    }
-
-    fn passes_break_with(&self, seat: Seat, action: &Action, items_combat: bool) -> bool {
         match action {
             Action::Mod { mod_index, tag, .. } => self.pause_actions.contains(&(*mod_index, *tag)),
-            Action::UseItem { .. } => items_combat,
+            Action::UseItem { item, .. } => self.queues_in_break(*item),
             _ => sim::party::passes_break(seat, action),
         }
     }
+
     /// Moves what the server has to send; whether it had any.
     fn route(&mut self, now: NetTime) -> bool {
         let mut moved = false;
@@ -166,9 +181,8 @@ impl Hosted {
         &mut self.server
     }
 
-    pub(crate) fn commands_for(&mut self, tick: u64, break_: Break) -> TickInput {
-        let items_combat = self.items_combat_active(break_);
-        self.items_combat_active = items_combat;
+    pub(crate) fn commands_for(&mut self, tick: u64, break_: &Break) -> TickInput {
+        self.latest_break = break_.clone();
         let mut input = self.server.commands_for(tick);
         let mut actions = std::mem::take(&mut self.after_break);
         actions.extend(self.server.actions());
@@ -177,15 +191,13 @@ impl Hosted {
         let ends = break_.paused_by.is_none()
             || sim::party::take_calls(break_.paused_by, &actions).is_none();
         for (seat, action) in actions {
-            if ends
-                || action == Action::Resume
-                || self.passes_break_with(seat, &action, items_combat)
-            {
+            if ends || action == Action::Resume || self.passes_break(seat, &action) {
                 input.act(seat, action);
             } else {
                 self.after_break.push((seat, action));
             }
         }
+        limit_waiting(&mut self.after_break);
         input
     }
 }
@@ -289,6 +301,10 @@ pub struct OpenNet {
     recv_buffer: Option<usize>,
     /// The host's Steam ID, where Steam is beside the socket.
     steam: Option<u64>,
+    /// The host's short join code (`XXX-XXX`), where a relay is beside the socket.
+    relay_code: Option<String>,
+    /// Shared flag cleared if the hosted signaling room expires or is revoked.
+    relay_room_alive: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Each lobby slot's simulation seat when the game starts
     /// (`seat_slots`); empty keeps each slot in the seat of its number.
     seats: Vec<(usize, Seat)>,
@@ -326,15 +342,18 @@ impl OpenNet {
         let address = socket.inner().udp_end().and_then(|udp| udp.address());
         let recv_buffer = socket.inner().recv_buffer();
         let steam = socket.inner().steam_id();
+        let relay_code = socket.inner().relay_code().map(str::to_string);
+        let relay_room_alive = socket.inner().relay_room_alive();
         let hosted = Arc::new(Mutex::new(Hosted {
             server,
             host_end,
             waiting: VecDeque::new(),
             after_break: Vec::new(),
             pause_actions: Vec::new(),
-            items_combat_switchable_mask: 0,
+            items_combat_switchable: Vec::new(),
             items_combat_always: false,
-            items_combat_active: false,
+            latest_break: Break::default(),
+            library: None,
         }));
         let net = NetThread::spawn(socket, hosted.clone(), clock())
             .map_err(|error| format!("the net thread: {error}"))?;
@@ -345,6 +364,8 @@ impl OpenNet {
             address,
             recv_buffer,
             steam,
+            relay_code,
+            relay_room_alive,
             seats: Vec::new(),
         })
     }
@@ -367,6 +388,19 @@ impl OpenNet {
     /// Whether Steam is beside the socket, so friends can be invited.
     pub fn steam(&self) -> bool {
         self.steam.is_some()
+    }
+
+    /// The room's join code (`XXX-XXX`), where a relay is beside the socket
+    /// and the signaling room is still active.
+    pub fn relay_code(&self) -> Option<&str> {
+        if self
+            .relay_room_alive
+            .as_ref()
+            .is_some_and(|alive| !alive.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return None;
+        }
+        self.relay_code.as_deref()
     }
 
     /// Opens Steam's invite dialog for this game, where Steam is beside the
@@ -452,20 +486,22 @@ pub fn credentials_with_rules_and_client_mods(
     client_mods: &[String],
 ) -> Credentials {
     Credentials {
-        build: env!("KJK_GIT_SHA").to_string(),
+        build: crate::build_stamp().git_sha.to_string(),
         rules_edition: book.handshake_edition(),
+        combat_modes: Vec::new(),
         sync_capable: false,
         games,
         name: name.to_string(),
         reconnect: None,
         client_mods: ClientModsSummary::from_ids(client_mods),
+        target: net::wire::PeerTarget::current(),
     }
 }
 
 /// Whether this build had changes outside a commit: only the same dirty
 /// build may play with it, and both sides say so.
 pub fn dirty() -> bool {
-    env!("KJK_GIT_SHA").ends_with("-dirty")
+    crate::build_stamp().git_sha.ends_with("-dirty")
 }
 
 /// The process's network clock: microseconds since it was first read.
@@ -567,26 +603,23 @@ impl Solo {
             stances: stances.map_or_else(Vec::new, |sets| sets.base_ids()),
             ..server_config(start.seats(), rate, hosting, join_key, credentials.clone())
         };
-        let pause_actions: Vec<(u16, u16)> = level
-            .mods()
-            .map_or_else(Vec::new, |mods| mods.pause_actions().to_vec());
-        let (mut items_combat_switchable_mask, mut items_combat_always) = (0u64, false);
-        if let Some(mods) = level.mods() {
-            for spec in mods.sim_modes() {
-                if spec.caps.contains(sim::hooks::ModeCaps::ITEMS_COMBAT) {
-                    if spec.switchable {
-                        if spec.mod_index < 64 {
-                            items_combat_switchable_mask |= 1u64 << spec.mod_index;
-                        }
-                    } else {
-                        items_combat_always = true;
-                    }
+        let pause_actions = level.pause_actions();
+        let mut items_combat_switchable = Vec::new();
+        let mut items_combat_always = false;
+        for spec in level.sim_mode_specs() {
+            if spec.caps.contains(sim::hooks::ModeCaps::ITEMS_COMBAT) {
+                if spec.switchable {
+                    items_combat_switchable.push(spec.mod_index);
+                } else {
+                    items_combat_always = true;
                 }
             }
         }
+        items_combat_switchable.sort_unstable();
+        items_combat_switchable.dedup();
         let initial_break = Break::of(start);
-        let initial_items_combat = items_combat_always
-            || (initial_break.active_modes_mask & items_combat_switchable_mask) != 0;
+        let library = level.scripts().cloned();
+        let ja_assets = !level.odyssey_only();
         let (hosted, client_end, net, address, recv_buffer) = match socket {
             // The lobby's players are kept: each is welcomed into its seat
             // now that the world exists.
@@ -595,10 +628,12 @@ impl Solo {
                 {
                     let mut locked = lock(&open.hosted);
                     locked.pause_actions = pause_actions;
-                    locked.items_combat_switchable_mask = items_combat_switchable_mask;
+                    locked.items_combat_switchable = items_combat_switchable;
                     locked.items_combat_always = items_combat_always;
-                    locked.items_combat_active = initial_items_combat;
+                    locked.latest_break = initial_break;
+                    locked.library = library;
                     locked.server.set_allow_client_mods(allow_client_mods);
+                    locked.server.set_ja_assets(ja_assets);
                     locked.server.begin(now(), config, request, &open.seats);
                 }
                 let OpenNet {
@@ -617,8 +652,9 @@ impl Solo {
                     _ => None,
                 };
                 let (host_end, client_end) = Loopback::pair(clock());
-                let mut server =
-                    Server::new(config, request).with_allow_client_mods(allow_client_mods);
+                let mut server = Server::new(config, request)
+                    .with_allow_client_mods(allow_client_mods)
+                    .with_ja_assets(ja_assets);
                 // The host's own player is in this process: a long frame (a
                 // pipeline warm-up) stalls both sides, so neither times the
                 // other out.
@@ -632,9 +668,10 @@ impl Solo {
                     waiting: VecDeque::new(),
                     after_break: Vec::new(),
                     pause_actions,
-                    items_combat_switchable_mask,
+                    items_combat_switchable,
                     items_combat_always,
-                    items_combat_active: initial_items_combat,
+                    latest_break: initial_break,
+                    library,
                 }));
                 let net = socket
                     .map(|socket| NetThread::spawn(socket, hosted.clone(), clock()))
@@ -806,6 +843,11 @@ impl Solo {
                                 seat.0
                             );
                         }
+                        ServerEvent::CellRefused { cell, why } => bevy::log::warn!(
+                            target: "net",
+                            "no player is sent cell {}: {why}",
+                            cell.0
+                        ),
                         event => bevy::log::info!(target: "net", "{event:?}"),
                     }
                 }
@@ -932,7 +974,7 @@ impl Solo {
     /// (`sim::party::passes_break`), and the mod actions whose input
     /// declared `pause_policy = "run_zero_dt"`. The rest wait for the tick
     /// that ends the break.
-    pub fn commands_for(&mut self, tick: u64, break_: Break) -> TickInput {
+    pub fn commands_for(&mut self, tick: u64, break_: &Break) -> TickInput {
         lock(&self.hosted).commands_for(tick, break_)
     }
 
@@ -1227,13 +1269,28 @@ impl Solo {
     /// The host committed `level`'s install (`after`): the client commits
     /// the same level itself, and once it has loaded the world resumes.
     /// The client is given the level once it has heard of the install,
-    /// in this pump or a later one (`level_owed`).
-    pub fn installed(&mut self, announcement: Announcement, after: &Snapshot, level: &Level) {
+    /// in this pump or a later one (`level_owed`). With `reload`, `after`
+    /// is the state of a save loaded in place, which no guest can compute:
+    /// each of them is sent it.
+    pub fn installed(
+        &mut self,
+        announcement: Announcement,
+        after: &Snapshot,
+        level: &Level,
+        reload: bool,
+    ) {
         let now = self.now();
         self.level = level.clone();
-        lock(&self.hosted)
-            .server
-            .installed(now, announcement, after);
+        {
+            let mut hosted = lock(&self.hosted);
+            hosted.library = level.scripts().cloned();
+            let server = &mut hosted.server;
+            if reload {
+                server.reloaded(now, announcement, after);
+            } else {
+                server.installed(now, announcement, after);
+            }
+        }
         self.log_hash(after);
         self.level_owed = true;
         self.pump();
@@ -1440,76 +1497,263 @@ struct Player {
     stats: net::session::server::ConnectionStats,
 }
 
+/// The host's own player over installs: its first area, the next one, and a
+/// save loaded in place. And the actions that wait for the end of a break.
+#[cfg(feature = "probes")]
+pub fn reload_probes() -> sim::probe::Checks {
+    vec![
+        ("reload_message_late", reload_message_late()),
+        ("installs_resume_at_once", installs_resume_at_once()),
+        ("break_limits_actions", break_limits_actions()),
+        ("break_keeps_device_uses", break_keeps_device_uses()),
+    ]
+}
+
+/// A world in the arena and a host that plays it alone.
+#[cfg(feature = "probes")]
+struct Alone {
+    world: sim::SimWorld,
+    solo: Solo,
+    ground: Level,
+}
+
+#[cfg(feature = "probes")]
+impl Alone {
+    /// Pumps given to the client to play before the world counts as stuck.
+    const PUMPS: usize = 200;
+    /// The time between two pumps, as between two frames of a game.
+    const FRAME: std::time::Duration = std::time::Duration::from_millis(4);
+
+    /// The client plays, 10 ticks in.
+    fn new() -> Result<Alone, String> {
+        let arena = Level::arena();
+        let mut world = sim::SimWorld::new(sim::WorldConfig::one_seat(), arena.clone())
+            .map_err(|error| error.to_string())?;
+        let solo = Solo::new(
+            &arena,
+            LevelRequest::Stage(arena.id()),
+            TickRate::default(),
+            &world.snapshot(),
+            None,
+            &std::env::temp_dir(),
+        )?;
+        let mut alone = Alone {
+            world,
+            solo,
+            ground: sim::determinism::proving_ground(),
+        };
+        alone.run(0).ok_or("the client never played")?;
+        alone.run(10).ok_or("the client stopped playing")?;
+        Ok(alone)
+    }
+
+    fn request(&self) -> session::Request {
+        session::Request {
+            game: "kjk".into(),
+            module: sim::determinism::GROUND.into(),
+            arrival: None,
+            seats: 1,
+            players: 1,
+            collision: session::collision(),
+        }
+    }
+
+    /// The host steps `ticks` ticks, then pumps until its client plays: how
+    /// many pumps that took, if it did.
+    fn run(&mut self, ticks: u64) -> Option<usize> {
+        let (input, rate) = (TickInput::default(), TickRate::default());
+        for _ in 0..ticks {
+            let tick = self.world.snapshot().tick + 1;
+            let why = sim::StepReason::Authority;
+            let stepped = sim::step(&mut self.world, tick, &input, rate.msec(tick), why);
+            self.solo.stepped(&input, &Arc::new(stepped));
+        }
+        (1..=Self::PUMPS).find(|&pumps| {
+            if pumps > 1 {
+                // The rest of a frame. The client rebuilds a snapshot on
+                // another thread meanwhile.
+                std::thread::sleep(Self::FRAME);
+            }
+            self.solo.hold(false);
+            self.solo.pump();
+            self.solo.playing()
+        })
+    }
+
+    /// The world goes to the proving ground, and its client is told. With
+    /// `reload` it goes on from a save of the state there.
+    fn install(&mut self, reload: bool) -> Result<(), String> {
+        let mut after = (self.world)
+            .install(self.ground.clone(), None)
+            .map_err(|error| error.to_string())?;
+        if reload {
+            // What a save has and an install does not make.
+            after.time_ms += 60_000;
+            self.world = sim::SimWorld::from_snapshot(&after, self.ground.clone())
+                .map_err(|error| error.to_string())?;
+        }
+        let announcement = Announcement::new(&self.ground, None, &after)
+            .ok_or("the proving ground is not a module")?;
+        self.solo
+            .installed(announcement, &after, &self.ground, reload);
+        Ok(())
+    }
+}
+
+/// Of the actions that a player sends during a break, the host keeps the first
+/// 320 (`MAX_WAITING_ACTIONS`) for the tick that ends it.
+#[cfg(feature = "probes")]
+fn break_limits_actions() -> Result<String, String> {
+    const ROUND: usize = MAX_WAITING_ACTIONS / 10;
+    const SENT: usize = 2 * MAX_WAITING_ACTIONS;
+    let mut alone = Alone::new()?;
+    let held = Break {
+        paused_by: Some(Seat(0)),
+        ..Break::default()
+    };
+    let tick = alone.world.snapshot().tick + 1;
+    let mut early = 0;
+    for round in 0..SENT / ROUND {
+        for at in 0..ROUND {
+            alone.solo.act(Action::Leave((round * ROUND + at) as u32));
+        }
+        // The host confirms the messages only after a few milliseconds, and
+        // the client sends no more than 64 without that.
+        std::thread::sleep(2 * Alone::FRAME);
+        alone.solo.pump();
+        early += alone.solo.commands_for(tick, &held).actions().len();
+    }
+    let ended = alone.solo.commands_for(tick, &Break::default());
+    let first = (0..MAX_WAITING_ACTIONS as u32).map(|at| (Seat(0), Action::Leave(at)));
+    let kept = ended.actions();
+    sim::probe::check(
+        early == 0 && kept.iter().cloned().eq(first),
+        format!(
+            "{early} went during the break, {} of {SENT} after it, from {:?} to {:?}",
+            kept.len(),
+            kept.first(),
+            kept.last()
+        ),
+    )
+}
+
+/// A combat mode that replaces `items.combat` queues a medpac during a break.
+/// It has no use for a plot device such as the Sonic Emitter, so the host keeps
+/// that use for the tick that ends the break. A medpac waits too when no mode
+/// replaces `items.combat`.
+#[cfg(feature = "probes")]
+fn break_keeps_device_uses() -> Result<String, String> {
+    use sim::inventory::{Catalog, Goods, Item, ItemFacts, ItemSpell, PARTY};
+    /// The Sonic Emitter's `spells.2da` row, which no item kind takes.
+    const SONIC: u16 = 68;
+    let facts = |template: &str, row, plot| {
+        let mut facts = ItemFacts::plain(template);
+        facts.spell = Some(ItemSpell { row, cost: 1 });
+        facts.plot = plot;
+        facts
+    };
+    let medpac = sim::combat::spells::ITEM_ABILITY_MED_PACK;
+    let catalog = [facts("medpac", medpac, false), facts("sonic", SONIC, true)];
+    let items = ["medpac", "sonic"].map(|template| Item {
+        template: template.into(),
+        holder: PARTY,
+        slot: None,
+        stack: 1,
+        charges: 0,
+        droppable: true,
+        plot: false,
+        identified: true,
+        infinite: false,
+        non_equippable: false,
+        upgrades: 0,
+        fitted: Vec::new(),
+    });
+    let library = sim::script::Library::new(
+        script_ncs::catalog::Catalog::default(),
+        BTreeMap::new(),
+        sim::script::Talents::default(),
+    )
+    .with_items(Catalog::new(catalog));
+    let held = Break {
+        paused_by: Some(Seat(0)),
+        goods: Some(Arc::new(Goods {
+            items: (0u32..).zip(items).collect(),
+            ..Goods::default()
+        })),
+        ..Break::default()
+    };
+    let mut alone = Alone::new()?;
+    lock(&alone.solo.hosted).library = Some(Arc::new(library));
+    let tick = alone.world.snapshot().tick + 1;
+    let used = |input: &TickInput| -> Vec<u32> {
+        (input.actions().iter())
+            .filter_map(|(_, action)| match action {
+                Action::UseItem { item, .. } => Some(*item),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for replaced in [false, true] {
+        lock(&alone.solo.hosted).items_combat_always = replaced;
+        for item in [0, 1] {
+            let (who, target) = (1, 1);
+            alone.solo.act(Action::UseItem { who, item, target });
+        }
+        std::thread::sleep(2 * Alone::FRAME);
+        alone.solo.pump();
+        let during = used(&alone.solo.commands_for(tick, &held));
+        let after = used(&alone.solo.commands_for(tick, &Break::default()));
+        seen.push((during, after));
+    }
+    sim::probe::check(
+        seen == [(vec![], vec![0, 1]), (vec![0], vec![1])],
+        format!("items used during the break and after it, without and with the mode: {seen:?}"),
+    )
+}
+
+/// The host's own player goes on after an area change in the same pump. After
+/// a save loaded in place it takes the host's state from a keyframe, which a
+/// thread rebuilds, so that takes a few pumps (2 on an idle machine).
+#[cfg(feature = "probes")]
+fn installs_resume_at_once() -> Result<String, String> {
+    /// Whether it is a reload, and the most pumps it may take.
+    const INSTALLS: [(bool, usize); 2] = [(false, 1), (true, 5)];
+    let mut alone = Alone::new()?;
+    let mut took = Vec::new();
+    for (reload, most) in INSTALLS {
+        let request = alone.request();
+        alone.solo.installing(&request);
+        let from = Instant::now();
+        alone.install(reload)?;
+        let pumps = alone.run(0).ok_or("the client never played again")?;
+        took.push((pumps, most, from.elapsed()));
+        alone.run(10).ok_or("the client stopped playing")?;
+    }
+    sim::probe::check(
+        took.iter().all(|&(pumps, most, _)| pumps <= most),
+        format!(
+            "the area change and the save loaded in place: pumps, the most allowed and the time {took:?}"
+        ),
+    )
+}
+
 /// A reload whose install message reaches the host's own client only after
 /// the host committed it (issue 643). The party fell and the lost box held
 /// the world, so the install went out as a whole snapshot, which came in
 /// over several pumps. The client must still get the level, load, and let
 /// the world go on.
 #[cfg(feature = "probes")]
-pub fn reload_probes() -> sim::probe::Checks {
-    vec![("reload_message_late", reload_message_late())]
-}
-
-#[cfg(feature = "probes")]
 fn reload_message_late() -> Result<String, String> {
-    use sim::{SimWorld, StepReason};
-
-    /// Pumps given to the client to load before the world counts as stuck.
-    const PUMPS: usize = 200;
-    let arena = Level::arena();
-    let ground = sim::determinism::proving_ground();
-    let rate = TickRate::default();
-    let mut world = SimWorld::new(sim::WorldConfig::one_seat(), arena.clone())
-        .map_err(|error| error.to_string())?;
-    let start = world.snapshot();
-    let mut solo = Solo::new(
-        &arena,
-        LevelRequest::Stage(arena.id()),
-        rate,
-        &start,
-        None,
-        &std::env::temp_dir(),
-    )?;
-    let request = session::Request {
-        game: "kjk".into(),
-        module: sim::determinism::GROUND.into(),
-        arrival: None,
-        seats: 1,
-        players: 1,
-        collision: session::collision(),
-    };
-    let input = TickInput::default();
-    // The host steps `ticks` ticks, then pumps until its client plays: how
-    // many pumps that took, if it did.
-    let run = |world: &mut SimWorld, solo: &mut Solo, ticks: u64| {
-        for _ in 0..ticks {
-            let tick = world.snapshot().tick + 1;
-            let stepped = sim::step(world, tick, &input, rate.msec(tick), StepReason::Authority);
-            solo.stepped(&input, &Arc::new(stepped));
-        }
-        (1..=PUMPS).find(|_| {
-            solo.hold(false);
-            solo.pump();
-            solo.playing()
-        })
-    };
-    let install = |world: &mut SimWorld| {
-        let after = world
-            .install(ground.clone(), None)
-            .map_err(|error| error.to_string())?;
-        let announcement =
-            Announcement::new(&ground, None, &after).ok_or("the proving ground is not a module")?;
-        Ok::<_, String>((after, announcement))
-    };
-    run(&mut world, &mut solo, 0).ok_or("the client never played")?;
-    run(&mut world, &mut solo, 10).ok_or("the client stopped playing")?;
-    solo.installing(&request);
-    let (after, announcement) = install(&mut world)?;
-    solo.installed(announcement, &after, &ground);
-    run(&mut world, &mut solo, 0).ok_or("the client never loaded the first install")?;
-    run(&mut world, &mut solo, 10).ok_or("the client stopped playing")?;
+    let mut alone = Alone::new()?;
+    let request = alone.request();
+    alone.solo.installing(&request);
+    alone.install(false)?;
+    (alone.run(0)).ok_or("the client never loaded the first install")?;
+    alone.run(10).ok_or("the client stopped playing")?;
     // The reload: a menu holds the world, the host plans the install, and
     // its message to the client is held back until the host has committed.
+    let solo = &mut alone.solo;
     solo.hold(true);
     solo.pump();
     solo.level_owed = false;
@@ -1527,13 +1771,11 @@ fn reload_message_late() -> Result<String, String> {
         drop(hosted);
         std::iter::from_fn(|| solo.client_end.recv_at(now)).collect()
     };
-    let (after, announcement) = install(&mut world)?;
-    solo.installed(announcement, &after, &ground);
+    alone.install(false)?;
     for datagram in &late {
-        solo.client
-            .receive(datagram.at, datagram.from, &datagram.bytes);
+        (alone.solo.client).receive(datagram.at, datagram.from, &datagram.bytes);
     }
-    let pumps = run(&mut world, &mut solo, 0);
+    let pumps = alone.run(0);
     sim::probe::check(
         !late.is_empty() && pumps.is_some(),
         format!(

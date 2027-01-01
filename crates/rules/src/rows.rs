@@ -350,6 +350,13 @@ pub mod spells {
     /// How many rows KOTOR 2's own `spells.2da` has.
     pub const K2_ROWS: u16 = 282;
 
+    /// Whether the canonical number `row` stands for a row that a mod added.
+    /// Every number below KOTOR 2's own row count is a row of one of the
+    /// games (rules 3 and 4 of the module comment).
+    pub fn added_by_mod(row: u16) -> bool {
+        row >= K2_ROWS
+    }
+
     /// Declares each row as a constant named by its label, and `NAMED`:
     /// every one, by label.
     macro_rules! rows {
@@ -415,6 +422,9 @@ pub mod spells {
         FORCE_POWER_DRAIN_FORCE = 153,
         FORCE_POWER_IMPROVED_DRAIN_FORCE = 154,
         FORCE_POWER_MASTER_DRAIN_FORCE = 155,
+        FORCE_POWER_FORCE_CAMOUFLAGE = 156,
+        FORCE_POWER_IMPROVED_FORCE_CAMOUFLAGE = 157,
+        FORCE_POWER_MASTER_FORCE_CAMOUFLAGE = 158,
         FORCE_POWER_FORCE_SCREAM = 159,
         FORCE_POWER_IMPROVED_FORCE_SCREAM = 160,
         FORCE_POWER_MASTER_FORCE_SCREAM = 161,
@@ -711,6 +721,7 @@ pub mod feats {
         ("PERSONAL_CLOAKING_SHIELD", 201),
         ("MENTOR", 202),
         ("IMPLANT_SWITCHING", 203),
+        ("WAR_VETERAN", 206),
         ("ECHANI_STRIKE_I", 209),
         ("ECHANI_STRIKE_II", 210),
         ("ECHANI_STRIKE_III", 211),

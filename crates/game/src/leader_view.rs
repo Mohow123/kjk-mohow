@@ -50,20 +50,20 @@ impl Plugin for LeaderViewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Picked>()
             .init_resource::<SoloAsked>()
-            .add_systems(Update, lead.after(crate::ui_view::Stepped));
+            .add_systems(Update, lead.after(crate::ui_view::HudEventsDispatched));
     }
 }
 
 /// What may take a play key (the leader's, the holster's) from play: a
 /// screen, a conversation, a movie.
-pub(crate) type Busy<'w> = (
+pub type Busy<'w> = (
     Option<Res<'w, Ui>>,
     Option<Res<'w, crate::dialogue_view::ReplyInput>>,
     Option<Res<'w, crate::movie_view::Showing>>,
 );
 
 /// Whether one of `Busy` is up.
-pub(crate) fn busy((ui, replies, showing): Busy) -> bool {
+pub fn busy((ui, replies, showing): Busy) -> bool {
     ui.is_some_and(|ui| ui.stack.is_open())
         || replies.is_some_and(|replies| replies.active)
         || showing.is_some_and(|showing| showing.0)
@@ -152,10 +152,13 @@ fn chosen(snapshot: &sim::Snapshot, own: Seat, clicked: Option<u32>, key: bool) 
 }
 
 /// The leader view's probes: a guest flying a droid takes a free companion
-/// with its leader key, and with a click on its portrait
-/// (`sim::drivers::droid_take`).
+/// with its leader key, and with a click on its portrait. `droid_take` plays
+/// the scene, and the guest does what the function given to it picks
+/// (`sim_probes::drivers::droid_take`, which the game must not depend on).
 #[cfg(feature = "probes")]
-pub fn probes() -> sim::probe::Checks {
+pub fn probes(
+    droid_take: impl Fn(&dyn Fn(&sim::Snapshot, Seat) -> Option<Action>) -> Result<String, String>,
+) -> sim::probe::Checks {
     // A click on each of the HUD's two companion portraits in turn
     // (`ui::screens::hud::portrait_at`), until one sends an action.
     let clicked = |snapshot: &sim::Snapshot, seat: Seat| {
@@ -169,11 +172,11 @@ pub fn probes() -> sim::probe::Checks {
     vec![
         (
             "a droid's leader key takes a companion",
-            sim::drivers::droid_take(|snapshot, seat| chosen(snapshot, seat, None, true)),
+            droid_take(&|snapshot, seat| chosen(snapshot, seat, None, true)),
         ),
         (
             "a droid's portrait click takes a companion",
-            sim::drivers::droid_take(clicked),
+            droid_take(&clicked),
         ),
     ]
 }

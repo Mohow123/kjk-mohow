@@ -20,6 +20,10 @@
 //!   alike everywhere; barks alike at once are voiced once. It plays out
 //!   even past the bubble: a talk-table line's bark lasts 4 s, its voice
 //!   as long as it is.
+//! - Barks' voices share one slot (`Channel::Bark`), as in both games: a
+//!   new bark's voice cuts off the one playing, whoever said it, and a
+//!   conversation's line cuts off a bark's voice when it begins
+//!   (`dialogue_view`).
 
 use audio::{Channel, Falloff};
 use bevy::prelude::*;
@@ -31,7 +35,7 @@ use sim::{SimId, Snapshot};
 use crate::cast::Hitboxes;
 use crate::dialogue_view::{Fill, Screen, node_text, said, speaker_at};
 use crate::lifecycle_view::SceneCamera;
-use crate::scene::game_to_bevy;
+use crate::scene::{RenderOrigin, to_bevy_world};
 use crate::sim_host::{PresentedSnapshot, SceneSwap};
 use crate::sound::{Added, Cue, Cues, Forget};
 use crate::ui_view::Ui;
@@ -114,6 +118,7 @@ pub(crate) fn over(
     hitboxes: Option<&Hitboxes>,
     places: &Query<&GlobalTransform>,
     camera: (&GlobalTransform, &Camera),
+    origin: Option<&RenderOrigin>,
 ) -> Option<[f32; 2]> {
     let entity = snapshot.entities.iter().find(|e| e.id == id)?;
     let head = hitboxes
@@ -122,7 +127,7 @@ pub(crate) fn over(
         .and_then(|node| places.get(node).ok())
         .map(|place| place.translation() + Vec3::Y * lift);
     let at = head.unwrap_or_else(|| {
-        game_to_bevy() * Vec3::from_array(entity.position) + Vec3::Y * OVER_FEET
+        to_bevy_world(Vec3::from_array(entity.position), origin) + Vec3::Y * OVER_FEET
     });
     let (place, camera) = camera;
     let share = camera.world_to_viewport(place, at).ok()? / camera.logical_viewport_size()?;
@@ -144,7 +149,16 @@ fn show(
     mut followed: Local<Option<(Bark, [f32; 2])>>,
     mut facts: ResMut<console::DumpFacts>,
     own: Option<Res<crate::sim_host::OwnSeat>>,
+    session_gen: Option<Res<crate::session_flow::SessionGen>>,
+    origin: Option<Res<RenderOrigin>>,
+    mut seen_gen: Local<u64>,
 ) {
+    let generation = session_gen.map_or(0, |session| session.0);
+    if *seen_gen != generation {
+        *seen_gen = generation;
+        heard.clear();
+        *followed = None;
+    }
     let snapshot = presented.0.current();
     let seat = own.map_or(sim::Seat(0), |own| own.0);
     let (Some(swap), Some(mut screen)) = (swap, screen) else {
@@ -176,11 +190,12 @@ fn show(
         cues.0.push(match drawn(snapshot, bark.who) {
             Some(speaker) => Cue {
                 entity: Some(speaker),
-                channel: Channel::Voice,
+                channel: Channel::Bark,
                 follows: true,
                 ..Cue::at(cue, speaker_at(snapshot, speaker), ms)
             },
             None => Cue {
+                channel: Channel::Bark,
                 falloff: Falloff::Everywhere,
                 ..Cue::at(cue, Vec3::ZERO, ms)
             },
@@ -196,7 +211,9 @@ fn show(
             let (text, voice) = words(bark, &swap, &screen, fill);
             let target = drawn(snapshot, bark.who)
                 .zip(camera)
-                .and_then(|(id, camera)| over(snapshot, id, 0.0, None, &places, camera));
+                .and_then(|(id, camera)| {
+                    over(snapshot, id, 0.0, None, &places, camera, origin.as_deref())
+                });
             // The same bubble eases toward where its speaker is; a new one, or
             // one come back on the screen, starts there.
             let over = target.map(|target| {

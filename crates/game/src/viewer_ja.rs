@@ -235,7 +235,10 @@ pub fn load(
         let model = models.len() - 1;
         blades.extend(hilt_blades.into_iter().map(|b| BladeSpec { model, ..b }));
     }
-    let (textures, missing) = textures(&files, &scene_textures(&models, &blades));
+    let (mut textures, missing) = textures(&files, &scene_textures(&models));
+    if !blades.is_empty() {
+        textures.extend(crate::weapons::procedural_blade_textures());
+    }
     Ok(LoadedScene {
         name: path.clone(),
         models,
@@ -259,6 +262,7 @@ pub fn load(
         cameras: Vec::new(),
         map: None,
         cutscene_models: BTreeMap::new(),
+        stunt_placeables: Default::default(),
         lit: false,
         blades,
         shown: Vec::new(),
@@ -451,11 +455,8 @@ pub fn level_parts(discovery: &Discovery, name: &str) -> Result<LevelParts, Stri
     })
 }
 
-/// Every texture the models' meshes and the blades name.
-pub(crate) fn scene_textures<'m>(
-    models: impl IntoIterator<Item = &'m Placed>,
-    blades: &[BladeSpec],
-) -> Vec<String> {
+/// Every texture the models' meshes name.
+pub(crate) fn scene_textures<'m>(models: impl IntoIterator<Item = &'m Placed>) -> Vec<String> {
     models
         .into_iter()
         .flat_map(|placed| {
@@ -465,14 +466,6 @@ pub(crate) fn scene_textures<'m>(
                 .iter()
                 .filter_map(|mesh| mesh.texture.clone())
         })
-        .chain(blades.iter().flat_map(|b| {
-            [
-                b.glow.clone(),
-                b.core.clone(),
-                b.trail_texture.clone(),
-                second_stage(&b.trail_texture),
-            ]
-        }))
         .collect()
 }
 

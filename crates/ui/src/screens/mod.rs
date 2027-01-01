@@ -41,6 +41,7 @@ pub mod party;
 pub mod pazaak;
 pub mod photo;
 pub mod report;
+pub mod save_groups;
 pub mod save_load;
 pub mod status_summary;
 pub mod store;
@@ -170,6 +171,12 @@ pub const SCREENS: &[Registered] = &[
     worded("save_name", |then, _| {
         boxed(save_load::SaveName::new(then?))
     }),
+    worded("save_delete", |then, _| {
+        boxed(save_groups::DeleteSaves::new(then?))
+    }),
+    worded("save_rename", |then, _| {
+        boxed(save_groups::RenameBox::new(then?)?)
+    }),
     worded("inventory", |then, _| match then {
         Some(item) => boxed(tab::Tab::new(pages::Inventory::at_datapad(
             item.parse().ok()?,
@@ -260,6 +267,7 @@ pub const SCREENS: &[Registered] = &[
     page("options_interface"),
     page("options_sabers"),
     page("options_sound"),
+    page("options_sound_advanced"),
     page("options_camera"),
     page("options_camera_default"),
     page("options_camera_melee"),
@@ -570,5 +578,44 @@ pub(crate) fn look_like(gui: &mut fmt_odyssey::gui::Gui, (tag, like): (&str, &st
             moveto: control.moveto.take(),
             ..like
         };
+    }
+}
+
+/// How tall the rows of the item lists are drawn, as a share of the height
+/// their layout gives them: seven ninths. Five ninths (the share measured
+/// on KOTOR 2's save list) made them too short, and the full height too
+/// tall, so the share is halfway between. kjk's save list keeps the row
+/// height its layout gives it.
+pub(crate) const ITEM_ROW_SHARE: f32 = 7.0 / 9.0;
+
+/// Makes the rows of the item lists named `tags` in `gui`
+/// `ITEM_ROW_SHARE` of the height their layout gives them.
+/// The icon beside each row's words is as tall as its row, so it shrinks
+/// with it. A KOTOR 1 item row (`ProtoItem`) keeps its height.
+pub fn fit_item_rows(gui: &mut fmt_odyssey::gui::Gui, tags: &[&str]) {
+    use fmt_odyssey::gui::{Control, Kind};
+    fn find<'a>(controls: &'a mut [Control], tag: &str) -> Option<&'a mut Control> {
+        for control in controls {
+            if control.tag == tag {
+                return Some(control);
+            }
+            if let Some(found) = find(&mut control.children, tag) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    for tag in tags {
+        let Some(proto) = find(&mut gui.controls, tag).and_then(|list| list.proto.as_deref_mut())
+        else {
+            continue;
+        };
+        if proto.kind == Kind::ProtoItem {
+            continue;
+        }
+        let tall = (proto.extent.height as f32 * ITEM_ROW_SHARE).round() as i32;
+        if tall > 0 {
+            proto.extent.height = tall;
+        }
     }
 }

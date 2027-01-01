@@ -14,6 +14,7 @@
 //! for the conversation's owner. The end runs `EndConversation`, an end
 //! cut short `EndConverAbort`.
 
+use crate::math::DetFloat as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use crate::wire::{DecodeError, Reader, Writer};
 mod told;
 pub use told::*;
 mod answers;
-pub(crate) mod fixes;
+pub mod fixes;
 mod interrupts;
 mod lines;
 mod pass;
@@ -81,6 +82,26 @@ fn skippable(dlg: &Dlg, entry: u32) -> bool {
             .is_none_or(|node| !node.unskippable)
 }
 
+/// Whether a skip that arrives at `now` (ms) ends the line `c` shows, as
+/// the conversations' pass takes one. The line must be up and not yet
+/// played out, it must have shown for `skip_after_ms`, and its node must
+/// be skippable (`skippable`). A reply shown before it runs (`chosen`) is
+/// another matter: a skip runs it. A view that sends a skip which ends the
+/// line stops the line's voice at once, before the world has ended it.
+pub fn skip_ends_line(
+    library: &super::Library,
+    c: &Conversation,
+    now: u64,
+    skip_after_ms: u64,
+) -> bool {
+    c.chosen.is_none()
+        && c.until_ms != u64::MAX
+        && now >= c.shown_ms + skip_after_ms
+        && library
+            .dialogue(&c.dialog)
+            .is_some_and(|dlg| skippable(dlg, c.entry))
+}
+
 /// How long a line a seat's body says waits on that seat's locked
 /// conversation (ms) before it plays without it (R4): a tenth of K1's
 /// lines have a party member speaking, so the wait must never stall.
@@ -122,6 +143,9 @@ pub struct Start {
     /// guest clicked, the PC itself when its own player did; `INVALID`
     /// when a script asked.
     pub asker: ObjectId,
+    /// The other party when no player takes part (`Conversation::partner`),
+    /// else `INVALID`.
+    pub partner: ObjectId,
     pub dialog: String,
     /// Only bark its first line (`SpeakOneLinerConversation`).
     pub bark: bool,
@@ -146,6 +170,15 @@ pub struct Conversation {
     /// store or a pazaak match it opens for its player opens for this body
     /// instead (I30 P8).
     pub asker: ObjectId,
+    /// The other party when two non-players converse. TSL's
+    /// `BeginConversation` passes it to `CSWSObject::StartDialog`, and
+    /// `HandleDialogEntry` falls back to it. It is the one who asked when
+    /// the one asked is the `owner`, and the companion asked when the asker
+    /// is the `owner`. A line with no `Listener` is said to it, not to
+    /// `pc`, at the first line or when its speaker talks twice running
+    /// (`Step::listener_for`). It is `INVALID` when a player takes part,
+    /// because the player is then the other party.
+    pub partner: ObjectId,
     /// The entry shown, and who says it.
     pub entry: u32,
     pub speaker: ObjectId,
@@ -175,6 +208,9 @@ pub struct Conversation {
     /// It holds every seat (R1): the game started it, or the host accepted a
     /// request.
     pub party: bool,
+    /// It began in a cell that never stops (`TimeRule::Shared`), such as open
+    /// space. It then stops nobody but the bodies that stand in it.
+    pub runs_on: bool,
     /// A story step happened in it, or it is a cutscene (R6): no Leave.
     pub locked: bool,
     /// The body asking the host in (R5), `INVALID` for none.
@@ -312,13 +348,15 @@ pub(super) fn bark(
 
 /// Whether one of `conversations` holds the world (S1): one holds every
 /// seat (`party`), or each of the seats' bodies (`seat_bodies`, at least
-/// one) stands in one.
+/// one) stands in one. One in a cell that never stops (`runs_on`) does not
+/// count.
 fn holds_world(conversations: &[Conversation], seat_bodies: &[ObjectId]) -> bool {
-    conversations.iter().any(|c| c.party)
+    let stopping = conversations.iter().filter(|c| !c.runs_on);
+    stopping.clone().any(|c| c.party)
         || !seat_bodies.is_empty()
             && seat_bodies
                 .iter()
-                .all(|body| conversations.iter().any(|c| c.holds(*body)))
+                .all(|body| stopping.clone().any(|c| c.holds(*body)))
 }
 
 /// How long the line `node` lasts (ms): with a `Delay`, that delay; with
@@ -396,7 +434,7 @@ fn fade_ms_with_rules(fade: &NodeFade, book: &rules::RuleBook) -> u64 {
         NodeFade::COVER | NodeFade::UNCOVER => 0.0,
         _ => fade.length,
     };
-    let ms = ((fade.delay + length).max(0.0) * 1000.0) as u64;
+    let ms = ((fade.delay + length).fmax(0.0) * 1000.0) as u64;
     ms.saturating_sub(book.dialogue.lines.fade_starts_ms)
 }
 
@@ -431,7 +469,7 @@ fn read_chars(library: &super::Library, node: &Node) -> u64 {
 /// Whether a node says nothing: no text (`Node::is_silent`), or only
 /// developer notes (`tlk::unbraced`), as TSL's lone replies of `101awake`
 /// and `003disci` (`{camera 33}`) are. Such a reply is taken, not offered.
-pub(super) fn says_nothing(library: &super::Library, node: &Node) -> bool {
+pub fn says_nothing(library: &super::Library, node: &Node) -> bool {
     node.is_silent() || said_text(library, node).is_empty()
 }
 
@@ -460,36 +498,160 @@ pub struct Talk {
     pub hide_replies: bool,
     /// The player of the conversation whose script runs now
     /// (`GetPCSpeaker`; not saved: within a step).
-    pub(super) running: Option<ObjectId>,
+    pub running: Option<ObjectId>,
     /// The conversation whose script runs now (not saved: within a step).
-    pub(super) current: Option<u32>,
+    pub current: Option<u32>,
     /// The body using the conversation whose script runs now: its
     /// listener, the one standing in it (not saved: within a step). A
     /// guest's companion that uses a terminal is its user, while the
     /// scripts' PC is the host's character (`View::pc_for`).
-    pub(super) user: Option<ObjectId>,
+    pub user: Option<ObjectId>,
     /// The asker of the conversation whose end script runs now (not saved:
     /// within a step).
-    pub(super) ending: Option<ObjectId>,
+    pub ending: Option<ObjectId>,
     /// The entry a reply queued behind `ActionPauseConversation`: opened
     /// once the conversation is no longer on hold (`pass::advance`).
-    pub(super) pending_entry: BTreeMap<u32, u32>,
+    pub pending_entry: BTreeMap<u32, u32>,
     /// Conversations that tried to run a missing action script
     /// (`Step::call_action`), with its resref: on normal end, an unlocked
     /// covering fade left up is lifted.
-    pub(super) missed_script: BTreeMap<u32, String>,
+    pub missed_script: BTreeMap<u32, String>,
     /// Bodies standing in a conversation or playing a match that took
     /// damage this step (`world::scripts`, R7), and those whose seat let
     /// them go, and why (`world::drivers`, R12): the step's pazaak pass
     /// pauses or ends their matches, then its dialogue pass interrupts their
     /// conversations (not saved: within a step).
-    pub(crate) hurt: Vec<ObjectId>,
-    pub(crate) released: Vec<(ObjectId, Release)>,
+    pub hurt: Vec<ObjectId>,
+    pub released: Vec<(ObjectId, Release)>,
     /// The non-silent reply last chosen via `Step::pick`, mirrored into
     /// `Told::picked` for live dialog logging. The script state's bytes do
     /// not carry it. The snapshot does, and `SimWorld::set_script_state`
     /// takes it from there.
     pub picked: Option<PickedReply>,
+}
+
+/// Universe-global campaign fields of [`Talk`] (`PR 4.0a`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TalkCampaign {
+    pub tokens: BTreeMap<i32, String>,
+    pub next: u32,
+    pub heard: BTreeMap<u32, u8>,
+    pub quiet: BTreeSet<u8>,
+    pub screens: BTreeSet<u8>,
+    pub hide_replies: bool,
+}
+
+/// Per-cell fields of [`Talk`] (`PR 4.0a`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TalkCell {
+    pub conversations: Vec<Conversation>,
+    pub asked: Vec<Start>,
+    pub barks: Vec<Bark>,
+    pub(super) running: Option<ObjectId>,
+    pub(super) current: Option<u32>,
+    pub(super) user: Option<ObjectId>,
+    pub(super) ending: Option<ObjectId>,
+    pub(super) pending_entry: BTreeMap<u32, u32>,
+    pub(super) missed_script: BTreeMap<u32, String>,
+    pub(crate) hurt: Vec<ObjectId>,
+    pub(crate) released: Vec<(ObjectId, Release)>,
+    pub picked: Option<PickedReply>,
+}
+
+impl Talk {
+    /// Exhaustively splits [`Talk`] into its campaign-global and per-cell halves.
+    pub fn split_campaign_cell(self) -> (TalkCampaign, TalkCell) {
+        let Talk {
+            conversations,
+            asked,
+            barks,
+            tokens,
+            next,
+            heard,
+            quiet,
+            screens,
+            hide_replies,
+            running,
+            current,
+            user,
+            ending,
+            pending_entry,
+            missed_script,
+            hurt,
+            released,
+            picked,
+        } = self;
+        (
+            TalkCampaign {
+                tokens,
+                next,
+                heard,
+                quiet,
+                screens,
+                hide_replies,
+            },
+            TalkCell {
+                conversations,
+                asked,
+                barks,
+                running,
+                current,
+                user,
+                ending,
+                pending_entry,
+                missed_script,
+                hurt,
+                released,
+                picked,
+            },
+        )
+    }
+
+    /// Rejoins [`TalkCampaign`] and [`TalkCell`] losslessly into [`Talk`].
+    pub fn join_campaign_cell(campaign: TalkCampaign, cell: TalkCell) -> Self {
+        let TalkCampaign {
+            tokens,
+            next,
+            heard,
+            quiet,
+            screens,
+            hide_replies,
+        } = campaign;
+        let TalkCell {
+            conversations,
+            asked,
+            barks,
+            running,
+            current,
+            user,
+            ending,
+            pending_entry,
+            missed_script,
+            hurt,
+            released,
+            picked,
+        } = cell;
+        Self {
+            conversations,
+            asked,
+            barks,
+            tokens,
+            next,
+            heard,
+            quiet,
+            screens,
+            hide_replies,
+            running,
+            current,
+            user,
+            ending,
+            pending_entry,
+            missed_script,
+            hurt,
+            released,
+            picked,
+        }
+    }
 }
 
 /// Why a seat let go of the body it drove (`world::drivers`), for the
@@ -600,6 +762,7 @@ impl Default for Conversation {
             owner: ObjectId::INVALID,
             pc: ObjectId::INVALID,
             asker: ObjectId::INVALID,
+            partner: ObjectId::INVALID,
             entry: 0,
             speaker: ObjectId::INVALID,
             replies: Vec::new(),
@@ -612,6 +775,7 @@ impl Default for Conversation {
             listener: ObjectId::INVALID,
             joined: Vec::new(),
             party: false,
+            runs_on: false,
             locked: false,
             asking: ObjectId::INVALID,
             waits_for: ObjectId::INVALID,
@@ -662,13 +826,8 @@ pub const REPLY_ANGLE: u16 = 0x8000;
 /// the games divide; an odd hash walks forward.
 fn angle_walk(name: &str) -> (i8, u8, bool) {
     let name = name.to_ascii_lowercase();
-    let hash = name.bytes().zip(0..).fold(0i32, |hash, (c, i)| {
-        let power = 10f64.powi(i);
-        let power = if power < 2_147_483_648.0 {
-            power as i32
-        } else {
-            i32::MIN
-        };
+    let hash = name.bytes().zip(0u32..).fold(0i32, |hash, (c, i)| {
+        let power = 10i32.checked_pow(i).unwrap_or(i32::MIN);
         let c = i32::from(c as i8);
         hash.wrapping_add(c.wrapping_mul(power.wrapping_add(1)))
     });
@@ -990,6 +1149,7 @@ impl Talk {
             out.u8(u8::from(start.bark));
             super::state::encode_cue(out, start.cue);
             out.u32(start.after_talk.unwrap_or(u32::MAX));
+            out.u32(start.partner.0);
         }
         out.u32(self.next);
         out.u32(self.heard.len() as u32);
@@ -1021,6 +1181,7 @@ impl Talk {
             input,
             crate::since::save::REEL_NOTES,
             crate::since::save::FEAT_COOP_SHARED_TALK,
+            crate::since::save::FIX_NPC_CONVERSATION_CAMERA,
         )?;
         let mut talk = Talk {
             conversations: told.conversations,
@@ -1040,6 +1201,12 @@ impl Talk {
                     Some(input.u32()?).filter(|id| *id != u32::MAX)
                 } else {
                     None
+                },
+                // Older saves: a player takes part, as every start was read.
+                partner: if input.since(crate::since::save::FIX_NPC_CONVERSATION_CAMERA) {
+                    ObjectId(input.u32()?)
+                } else {
+                    ObjectId::INVALID
                 },
             });
         }
@@ -1177,23 +1344,56 @@ pub const STORY_ROUTINES: &[&str] = &[
     "ModifyWillSavingThrowBase",
 ];
 
+/// Item and credit routines exempt from host approval on computer screens, so
+/// a guest's companion can spend computer spikes or repair parts and take
+/// strongbox loot directly while globals, quests, alignment, faction changes,
+/// party changes and area travel still ask the host.
+const COMPUTER_EXEMPT_ROUTINES: &[&str] = &[
+    "ActionGiveItem",
+    "ActionTakeItem",
+    "CreateItemOnFloor",
+    "CreateItemOnObject",
+    "GiveGoldToCreature",
+    "GiveItem",
+    "SetItemStackSize",
+    "TakeGoldFromCreature",
+];
+
+/// The routines that move the story on a computer screen: [`STORY_ROUTINES`]
+/// minus [`COMPUTER_EXEMPT_ROUTINES`], derived once so additions to
+/// [`STORY_ROUTINES`] are never missed.
+static COMPUTER_STORY_ROUTINES: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        STORY_ROUTINES
+            .iter()
+            .copied()
+            .filter(|name| !COMPUTER_EXEMPT_ROUTINES.contains(name))
+            .collect()
+    });
+
 /// The routines of a minigame anyone may sit down to: a script that may
 /// call one is not the story's, whatever else it calls (K1's pazaak
 /// launchers set their wager's global, `k_ptar_pazup`).
 const OWN_GAME: &[&str] = &["PlayPazaak"];
 
-/// Whether `script` may move the story: it may call one of
-/// `STORY_ROUTINES`, and none of `OWN_GAME`.
-fn moves(library: &super::Library, script: &str) -> bool {
-    library.may_call(script, STORY_ROUTINES) && !library.may_call(script, OWN_GAME)
+/// Whether `script` may move the story in `dlg`: it may call one of the
+/// story routines for `dlg` (`COMPUTER_STORY_ROUTINES` for a computer
+/// screen, `STORY_ROUTINES` otherwise), and none of `OWN_GAME`.
+fn moves(library: &super::Library, dlg: &Dlg, script: &str) -> bool {
+    let routines: &[&str] = if is_computer(dlg) {
+        &COMPUTER_STORY_ROUTINES
+    } else {
+        STORY_ROUTINES
+    };
+    library.may_call(script, routines) && !library.may_call(script, OWN_GAME)
 }
 
-/// Whether `node` moves the story as it plays: a script of its own that
-/// may (`moves`), its quest, or its plot's XP.
-fn node_moves(library: &super::Library, node: &Node) -> bool {
+/// Whether `node` moves the story as it plays in `dlg`: a script of its own
+/// that may (`moves`), its quest, or its plot's XP.
+fn node_moves(library: &super::Library, dlg: &Dlg, node: &Node) -> bool {
     [&node.script, &node.script2]
         .iter()
-        .any(|call| moves(library, &call.script))
+        .any(|call| moves(library, dlg, &call.script))
         || !node.quest.is_empty()
         || node.plot_index >= 0 && node.plot_xp > 0.0
 }
@@ -1219,7 +1419,7 @@ pub fn story_with_rules(
 ) -> bool {
     // A node that moves it, or the last before an end script that does.
     let acts = |node: &&Node| {
-        node_moves(library, node) || node.links.is_empty() && moves(library, &dlg.on_end)
+        node_moves(library, dlg, node) || node.links.is_empty() && moves(library, dlg, &dlg.on_end)
     };
     let Some(node) = dlg.replies.get(reply as usize) else {
         return false;
@@ -1263,13 +1463,13 @@ pub fn story_with_rules(
 pub fn story_line(library: &super::Library, dlg: &Dlg, entry: u32) -> bool {
     dlg.entries
         .get(entry as usize)
-        .is_some_and(|node| node_moves(library, node))
+        .is_some_and(|node| node_moves(library, dlg, node))
 }
 
 /// Its `EndConverAbort` may call one of `STORY_ROUTINES` (R6): leaving
 /// would move the story itself.
 pub fn story_abort(library: &super::Library, dlg: &Dlg) -> bool {
-    moves(library, &dlg.on_abort)
+    moves(library, dlg, &dlg.on_abort)
 }
 
 /// Whether a conversation with the character `id` is the party's. It is when
@@ -1293,6 +1493,18 @@ pub fn participant<T>(
         "player" => Some(player),
         _ => tagged(tag),
     }
+}
+
+/// The cutscene clip that `line` plays on the stunt of the participant
+/// `tag`: the line's own `AnimList` entry for it, else the camera's clip.
+/// `None` when the line names neither, so the participant stands in the
+/// level as in any other conversation.
+pub fn stunt_clip(line: &Node, tag: &str) -> Option<String> {
+    let own = line.anims.iter().find_map(|(who, animation)| {
+        let clip = fmt_odyssey::dlg::cut_clip(*animation)?;
+        fmt_odyssey::dlg::same_participant(who, tag).then_some(clip.0)
+    });
+    own.or_else(|| crate::script::camera_clip_name(line.camera_animation))
 }
 
 impl View<'_> {
@@ -1610,6 +1822,19 @@ impl Step<'_> {
         // (whose own fades then win).
         if let Some(fade) = self.out.fade(self.view).filter(|fade| fade.conversation) {
             self.out.fade = Some(fade.lifted(now));
+        }
+        // Reset non-lying dialog animations and transient combat locks for
+        // participating actors when a dialogue finishes so skipped movies or
+        // cutscenes cannot leave attacks locked.
+        for who in [owner, pc] {
+            if who != ObjectId::INVALID {
+                self.out
+                    .changes
+                    .push(crate::script::Change::ResetDialogPose {
+                        who,
+                        keep_posture: true,
+                    });
+            }
         }
         let library = self.library;
         let Some(dlg) = library.dialogue(dialog) else {

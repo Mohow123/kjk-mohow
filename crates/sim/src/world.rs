@@ -16,6 +16,7 @@
 //!   same everywhere; no `sin`, `cos` or `powf` from the platform library
 //!   (`crate::math` has the sim's own).
 
+use crate::math::DetFloat as _;
 use std::sync::{Arc, OnceLock};
 
 use bevy_ecs::prelude::*;
@@ -27,14 +28,13 @@ use collision::{Bodies, Body, BoxWorld, CollisionWorld, Contents, Extents, Solid
 use crate::action::{Action, Verb};
 use crate::combat::damage::{self, Blow, FriendlyFire, Relation, Source};
 use crate::combat::fighter::Location;
-use crate::combat::saber::defence::BoltFate;
-use crate::combat::saber::{Change, Kit, Move as SaberMove, Style, grace};
+use crate::combat::saber::{Kit, Move as SaberMove, Style};
 use crate::combat::sheet::{Delivery, flags};
 use crate::combat::{
-    Fighter, Missile, Sheath, Sheet, death, effects, force, grenades, items, location, mind, pair,
-    specials, weapons,
+    Fighter, Sheath, Sheet, death, effects, force, grenades, items, location, mind, specials,
+    weapons,
 };
-use crate::combat::{gear, idle, missiles};
+use crate::combat::{gear, idle};
 use crate::input::{Command, Seat, TickInput, buttons};
 use crate::install::InstallError;
 use crate::math::{self, scale};
@@ -43,36 +43,16 @@ use crate::motion::{self, AnimTable, MotionState};
 use crate::rng::SimRng;
 use crate::walk;
 pub mod arena;
-#[cfg(feature = "probes")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "checks and traces set up their own cases on one machine"
-)]
-pub mod arena_probes;
 mod bars;
 pub mod charting;
 pub mod cheats;
-#[cfg(feature = "probes")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "checks and traces set up their own cases on one machine"
-)]
-pub mod cheats_probes;
 pub mod containers;
-#[cfg(feature = "probes")]
-pub mod coop_items;
 pub mod coop_talk;
+mod cutscene_combat;
 pub mod drivers;
 use crate::script::dialogue::Told;
 use crate::script::effects::Hold;
-#[cfg(feature = "probes")]
-pub mod destroy_probes;
 pub mod falls;
-mod feat_styles;
-#[cfg(feature = "probes")]
-pub mod feats;
-#[cfg(feature = "probes")]
-pub mod galaxy;
 mod history;
 pub mod item_uses;
 pub mod locks;
@@ -80,177 +60,138 @@ pub mod objects;
 pub mod remote;
 pub mod uses;
 pub use history::REWIND_MS;
-pub(crate) mod covert;
-mod minds;
-#[cfg(feature = "probes")]
-pub use minds::{battle_ring_probes, probes as minds_probes, tactic_probes};
-#[cfg(feature = "probes")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "checks and traces set up their own cases on one machine"
-)]
-pub mod aim_probes;
-#[cfg(feature = "probes")]
-pub mod armour_force_probes;
-#[cfg(feature = "probes")]
-pub mod arrival_probes;
-#[cfg(feature = "probes")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "checks and traces set up their own cases on one machine"
-)]
-pub mod bloom_shot_probes;
-#[cfg(feature = "probes")]
-pub mod bulk_probes;
-#[cfg(feature = "probes")]
-pub mod choice_probes;
-#[cfg(feature = "probes")]
-pub mod companion_talent_probes;
-#[cfg(feature = "probes")]
-pub mod effects_probes;
-#[cfg(feature = "probes")]
-pub mod enemy_choice_probes;
-#[cfg(feature = "probes")]
-pub mod feat_choice_probes;
-#[cfg(feature = "probes")]
-pub mod floor_probes;
-#[cfg(feature = "probes")]
-pub mod force_points_probes;
-#[cfg(feature = "probes")]
-pub mod force_probes;
-#[cfg(feature = "probes")]
-pub mod held_probes;
-#[cfg(feature = "probes")]
-pub mod hold_probes;
-#[cfg(feature = "probes")]
-pub mod medpac_hit_probes;
+pub mod covert;
+pub mod minds;
 mod minigame;
-#[cfg(feature = "probes")]
-pub mod own_item_probes;
-#[cfg(feature = "probes")]
-pub mod pace_probes;
-#[cfg(feature = "probes")]
-pub mod pair_probes;
 pub mod party;
-#[cfg(feature = "probes")]
-pub mod party_fights_probes;
-#[cfg(feature = "probes")]
-pub mod persuade_roll_probes;
-#[cfg(feature = "probes")]
-pub mod picks_probes;
-#[cfg(feature = "probes")]
-pub mod player_probes;
-#[cfg(feature = "probes")]
-pub mod power_cycle_probes;
-#[cfg(feature = "probes")]
-pub mod power_rows_probes;
 mod powers;
-#[cfg(feature = "probes")]
-pub mod presentation_probes;
-#[cfg(feature = "probes")]
-pub mod regen_probes;
 pub mod remains;
-#[cfg(feature = "probes")]
-pub mod reputation_probes;
-#[cfg(feature = "probes")]
-pub mod routine_probes;
-#[cfg(feature = "probes")]
-pub mod rows_by_label_probes;
-pub(crate) mod sabers;
-mod scene;
-#[cfg(feature = "probes")]
-pub mod scream_probes;
-#[cfg(feature = "probes")]
-pub mod speaker_probes;
-#[cfg(feature = "probes")]
-pub mod special_choice_probes;
-pub(crate) mod stances;
-#[cfg(feature = "probes")]
-pub mod talk_end_probes;
-#[cfg(feature = "probes")]
-pub mod tsl_probes;
-#[cfg(feature = "probes")]
-pub mod weapon_set_probes;
-#[cfg(feature = "probes")]
-pub mod workshop_probes;
-#[cfg(feature = "probes")]
-pub use scene::probes as scene_probes;
+pub mod scene;
+pub mod stances;
+use scene::HeldExt as _;
 pub(crate) use scene::seat_bodies;
-mod scripts;
+pub mod scripts;
 pub use scripts::HEARTBEAT_MS;
-#[cfg(feature = "probes")]
-pub mod spawner_probes;
 mod spawners;
 pub mod strikes;
 pub mod switch;
-pub(crate) mod traps;
+pub mod traps;
 
 // The world's own parts, each a file of its own so parallel changes meet
 // less, their names taken here as they were before the split.
-mod bolts;
-#[cfg(feature = "probes")]
-pub mod cantina_probes;
-#[cfg(feature = "probes")]
-pub mod doorway_probes;
-#[cfg(feature = "probes")]
-pub mod facing_probes;
-mod firing;
 pub mod grapples;
 pub mod ground_nav;
-mod harm;
+pub mod harm;
 mod interaction;
-#[cfg(feature = "probes")]
-pub mod jam_probes;
-mod jams;
-#[cfg(feature = "probes")]
-pub mod made_waypoint_probes;
+pub mod jams;
 use jams::Jams;
-mod level;
-mod modes;
-mod movement;
-#[cfg(feature = "probes")]
-pub mod push_probes;
+pub mod level;
+pub(crate) mod modes;
+pub mod movement;
+mod rewind;
+pub use rewind::RewindPoint;
+
 mod shut_in;
 pub(crate) mod sim_v7;
+pub mod slide;
 mod stages;
-pub(crate) mod state;
-#[cfg(feature = "probes")]
-pub mod step_down_probes;
-#[cfg(feature = "probes")]
-pub mod tucked_probes;
+pub mod state;
 pub use ground_nav::{CombatExchange, CombatExchangeKind, WeaponGripStyle};
 pub use modes::{ActiveSimModes, LocomotionMode, PendingModeSwitch};
-pub(crate) use movement::*;
-#[cfg(feature = "probes")]
-pub(crate) use sabers::parries_held;
-pub use sabers::seen_cuts;
+pub use movement::*;
+
+/// Computes predicted client-side blade sweep cuts against `bodies` for contact sparks.
+pub fn seen_cuts(
+    level: &crate::Level,
+    states: Option<&[u8]>,
+    (ps, sheet): (&MotionState, &Sheet),
+    before: &Fighter,
+    now: &Fighter,
+    now_ms: u64,
+    bodies: &[collision::Body],
+) -> Vec<(SimId, math::Vec3, math::Vec3)> {
+    seen_cuts_with_rules(
+        level,
+        states,
+        (ps, sheet),
+        before,
+        now,
+        now_ms,
+        bodies,
+        &rules::DEFAULTS,
+    )
+}
+
+/// [`seen_cuts`] reading a live [`rules::RuleBook`].
+#[allow(clippy::too_many_arguments)]
+pub fn seen_cuts_with_rules(
+    level: &crate::Level,
+    states: Option<&[u8]>,
+    (ps, sheet): (&MotionState, &Sheet),
+    before: &Fighter,
+    now: &Fighter,
+    now_ms: u64,
+    bodies: &[collision::Body],
+    book: &rules::RuleBook,
+) -> Vec<(SimId, math::Vec3, math::Vec3)> {
+    let stage_plugins = level.stage_plugins();
+    let walled = |half: f32, from: math::Vec3, to: math::Vec3| {
+        let h = half * collision::UNIT;
+        let extents = collision::Extents {
+            mins: [-h; 3],
+            maxs: [h; 3],
+        };
+        let wall = level.with(states, |world| {
+            world.trace(
+                math::scale(from, collision::UNIT),
+                math::scale(to, collision::UNIT),
+                &extents,
+                collision::Contents::SOLID,
+            )
+        });
+        wall.fraction < 1.0 || wall.start_solid
+    };
+    for plugin in stage_plugins.iter() {
+        let cuts = plugin.seen_cuts(
+            &level.anims,
+            ps,
+            sheet,
+            before,
+            now,
+            now_ms,
+            bodies,
+            &walled,
+            book,
+        );
+        if !cuts.is_empty() {
+            return cuts;
+        }
+    }
+    Vec::new()
+}
 pub use sim_v7::ModSettings;
-pub use stages::{Phase, Stage};
+pub use sim_world::SHOT;
+pub use sim_world::muzzle::{hand_muzzle, muzzle, shot_muzzle};
+pub use stages::{Phase, Stage, StagePlugin, default_stage_plugins, set_default_stage_plugins};
 #[cfg(feature = "probes")]
-pub use stages::{ScheduledSystem, scheduled_systems, stage_order};
-use {bolts::*, harm::*, state::*};
-pub use {firing::*, interaction::*, level::*};
+pub use stages::{
+    ScheduledSystem, scheduled_systems, scheduled_systems_with, stage_order, stage_order_with,
+};
+use {harm::*, state::*};
+pub use {interaction::*, level::*};
 
 use crate::instance::Instances;
 use crate::snapshot::{
     Departing, EntityState, Going, Kind, ObjectState, Place, SimId, Snapshot, Stash, Transition,
 };
 
-/// Why a step runs. All three run the same systems on the same state; only
-/// what the authority alone may do differs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepReason {
-    /// The host's step: its result is the truth clients receive.
-    Authority,
-    /// A client running ahead of the host with its own inputs. Skips what
-    /// only the authority runs (scripts from I16, the placeholder spawner,
-    /// module transitions), and is corrected by the next authority
-    /// snapshot.
-    Predict,
-    /// Re-running recorded authority steps: the same systems as `Authority`,
-    /// so a replay reproduces the recording.
-    Replay,
-}
+use crate::combat::sheet::SheetSimExt as _;
+pub use sim_world::BODY;
+pub use sim_world::StepReason;
+use sim_world::{
+    Avatar, Bolt, Clock, DespawnedIds, Hit, Hits, Id, Placed, Player, PlayerSheet, Streams,
+};
+pub(crate) use sim_world::{RuleBookRes, Rules};
 
 /// The seats a world can hold, 0 to 63: a trigger or a doorway keeps who
 /// stands in it as one bit per seat (`ObjectState::tenants`).
@@ -321,77 +262,36 @@ const USE_SLACK_M: f32 = rules::interaction::using::SLACK_M;
 /// one that acted is spent (`motion_flags::USE_SPENT`).
 const USE_EVERY_MS: u64 = rules::interaction::using::EVERY_MS;
 
-#[derive(Resource)]
-struct Clock {
-    tick: u64,
-    time_ms: u64,
-    /// The current step's length.
-    msec: u32,
-    reason: StepReason,
-}
+use sim_world::NextId;
 
 #[derive(Resource)]
-struct Streams {
-    shared: SimRng,
-    authority: SimRng,
-}
+pub(crate) struct NextCell(pub(crate) u32);
 
-#[derive(Resource)]
-struct NextId(u32);
-
-#[derive(Resource)]
-struct NextCell(u32);
-
-/// The seats the session holds (`Snapshot::seats_held`): its players and
-/// its guests, a body or not.
-#[derive(Resource)]
-struct SeatsHeld(u8);
-
-/// The rules the blades play by (`Snapshot::saber_rules`), the session's,
-/// and whether the session chose targeted blocks
-/// (`Snapshot::targeted_blocks`).
-#[derive(Resource, Default, Clone, Copy)]
-pub(crate) struct Rules(pub(crate) crate::combat::saber::SaberRules, pub(crate) bool);
-
-/// Runtime rulebook resource (`rules::RuleBook`) borrowed once per system.
-#[derive(Resource, Clone)]
-pub(crate) struct RuleBookRes(pub(crate) Arc<rules::RuleBook>);
-
-impl Rules {
-    /// Whether targeted blocks apply (`SaberRules::targeted`).
-    pub(crate) fn targeted(self) -> bool {
-        self.0.targeted(self.1)
-    }
-}
-
-/// The share of the normal damage each side takes, the session's
-/// (`Snapshot::damage_taken`).
-#[derive(Resource, Default, Clone, Copy)]
-pub(crate) struct DamageTaken(pub(crate) crate::combat::damage::Taken);
+use sim_world::mod_state::{DamageTaken, InCombat, SeatsHeld};
 
 /// The session's cheat rule and whether a cheat was carried out
 /// (`Snapshot::cheats`, `cheats`).
 #[derive(Resource, Default, Clone, Copy)]
 pub(crate) struct CheatState(pub(crate) cheats::Cheats);
 
-#[derive(Resource, Default)]
-struct Inputs(TickInput);
+#[derive(Resource, Default, Clone)]
+pub struct Inputs(pub TickInput);
 
 /// The conversations as everyone sees them (`Snapshot::talk`): the
 /// authority's scripts write it, a snapshot restores it, and a player held
 /// in one stands still (`hold_talkers`) wherever the step runs.
 #[derive(Resource, Default)]
-struct Talking(Told);
+pub struct Talking(pub Told);
 
 /// What players see of the items in play (`Snapshot::goods`): the
 /// authority's scripts gather it, a snapshot restores it.
 #[derive(Resource, Default)]
-struct Holding(pub std::sync::Arc<crate::inventory::Goods>);
+pub(crate) struct Holding(pub std::sync::Arc<crate::inventory::Goods>);
 
 /// The story's progress as everyone sees it (`Snapshot::progress`): the
 /// authority's scripts write it, a snapshot restores it.
 #[derive(Resource, Default)]
-struct Progressed(pub std::sync::Arc<crate::snapshot::Progress>);
+pub(crate) struct Progressed(pub std::sync::Arc<crate::snapshot::Progress>);
 
 /// The pazaak matches as everyone sees them (`Snapshot::pazaak`): the
 /// authority's scripts write them, a snapshot restores them.
@@ -403,66 +303,78 @@ struct Tabled(Vec<crate::pazaak::Match>);
 #[derive(Resource, Default)]
 pub(crate) struct Personas(pub std::sync::Arc<Vec<crate::persona::Persona>>);
 
-/// The party is in combat (`Snapshot::in_combat`): `party::combat` writes it
-/// every step after the hurts, a snapshot restores it. The test KOTOR
-/// refuses an area exit and a break by; the downed get up when it ends
-/// (`falls`).
-#[derive(Resource, Default)]
-pub(crate) struct InCombat(pub bool);
-
 #[derive(Resource)]
-struct Static(Level);
+pub struct Static(pub Level);
 
 /// The module the world is in, the transition asked for, the modules left.
 #[derive(Resource)]
-struct Module {
-    place: Option<Place>,
-    pending: Option<Transition>,
-    stash: Stash,
+pub struct Module {
+    pub(crate) place: Option<Place>,
+    pub(crate) pending: Option<Transition>,
+    pub(crate) stash: Stash,
     /// The area's sound as scripts set it (`snapshot::AreaSound`).
-    sound: crate::snapshot::AreaSound,
+    pub(crate) sound: crate::snapshot::AreaSound,
     /// The screen's fade as scripts set it (`snapshot::Fade`).
-    fade: Option<crate::snapshot::Fade>,
+    pub fade: Option<crate::snapshot::Fade>,
     /// The engine's fade in at the module's beginning.
-    world_fade_in: crate::snapshot::WorldFadeIn,
+    pub world_fade_in: crate::snapshot::WorldFadeIn,
     /// The video effect scripts enabled (`Snapshot::video_effect`).
-    video_effect: Option<u16>,
+    pub(crate) video_effect: Option<u16>,
     /// Every object of the area, by number: its placements and what play
     /// made (`crate::instance`).
     pub(super) instances: Instances,
     /// Its placements as first installed (`Snapshot::roster`).
     roster: Option<Arc<Vec<crate::reconcile::Origin>>>,
-    /// What reconciling the saved objects did as the world loaded or
-    /// entered the module (`SimWorld::reconciled`): not state.
-    reconciled: Option<crate::reconcile::Report>,
-    /// The saved continuations dropped as the world loaded or entered the
-    /// module, one line each (`reconcile::drop_stale_code`): not state.
-    dropped_code: Vec<String>,
-    /// The names of the stance sets the save named and the level lacks, as
-    /// the world loaded from a save (`SimWorld::stances_gone`). This is not
-    /// state.
-    stances_gone: Vec<String>,
-    /// The lowercase labels of the Force powers and feats the save named
-    /// that this level lacks (`SimWorld::powers_gone`, `SimWorld::feats_gone`).
-    /// This is not state.
-    powers_gone: Vec<String>,
-    feats_gone: Vec<String>,
-    /// Warnings for mod component sections cleared on save load because the
-    /// current profile lacks or resized them (`SimWorld::components_gone`).
-    components_gone: Vec<String>,
-    /// Where the party stood instead of an arrival over no floor, as it
-    /// entered the module (`SimWorld::arrival_fallback`): not state.
-    arrival_fallback: Option<String>,
+    /// What happened as the world loaded or entered the module.
+    arrival: Arrival,
     /// What the party explored of each area's map (`crate::fog`).
-    explored: Arc<Vec<crate::fog::Explored>>,
+    pub(crate) explored: Arc<Vec<crate::fog::Explored>>,
     /// The scripts' visual effects on its doors and placeables
     /// (`crate::visuals`).
     visuals: Vec<crate::visuals::OnObject>,
 }
 
+impl Module {
+    /// Changes the entities of the modules left (`stash`). The stash is made
+    /// anew only when one of them changed.
+    fn change_left(&mut self, change: impl FnMut(&mut EntityState)) {
+        let mut left = self.stash.to_vec();
+        left.iter_mut()
+            .flat_map(|stashed| stashed.entities.iter_mut())
+            .for_each(change);
+        if left[..] != self.stash[..] {
+            self.stash = Stash::new(left);
+        }
+    }
+}
+
+/// What happened as a world loaded or entered its module, for the host to tell
+/// the players. This is not state.
+#[derive(Default)]
+struct Arrival {
+    /// What reconciling the saved objects did (`SimWorld::reconciled`).
+    reconciled: Option<crate::reconcile::Report>,
+    /// The saved continuations dropped, one line each
+    /// (`reconcile::drop_stale_code`).
+    dropped_code: Vec<String>,
+    /// The names of the stance sets the save named and the level lacks
+    /// (`SimWorld::stances_gone`).
+    stances_gone: Vec<String>,
+    /// The lowercase labels of the Force powers and feats the save named
+    /// that this level lacks (`SimWorld::powers_gone`, `SimWorld::feats_gone`).
+    powers_gone: Vec<String>,
+    feats_gone: Vec<String>,
+    /// Warnings for mod component sections cleared because the current
+    /// profile lacks or resized them (`SimWorld::components_gone`).
+    components_gone: Vec<String>,
+    /// Where the party stood instead of an arrival over no floor
+    /// (`SimWorld::arrival_fallback`).
+    fallback: Option<String>,
+}
+
 /// Who ran into which entity this step, in move order: a closed door
 /// that opens opens for that creature, its opener (`interact`). Not state.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 struct Bumped(Vec<(SimId, u32)>);
 
 /// The faces of the navigation mesh under the placeables play made
@@ -482,124 +394,37 @@ pub struct WorkedOut {
 /// The players a script walks this step (a move it queued while they are
 /// held in a conversation, a cinematic's), their minds' commands in place
 /// of their seats' (`minds::think`). Not state.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(super) struct Driven(pub Vec<SimId>);
 
-/// Each character's torso animation as its move began this step: a shot
-/// that starts the one it showed then starts it over, though the move
-/// changed it meanwhile (JA's game entity's `torsoAnim`, the one last
-/// sent). Not state.
-#[derive(Resource, Default)]
-struct TorsoSent(std::collections::BTreeMap<SimId, motion::Anim>);
+use sim_world::TorsoSent;
 
-/// Entities whose `Id` was removed during the current step while mod
-/// components are active, drained at the end of `SimWorld::advance` so
-/// steady-state modded ticks never allocate/scan all live entities.
-#[derive(Resource, Default)]
-struct DespawnedIds(Vec<SimId>);
+use sim_world::{Away, Benched};
 
-fn record_despawned_id(
-    mut world: bevy_ecs::world::DeferredWorld,
-    context: bevy_ecs::lifecycle::HookContext,
-) {
-    if world
-        .get_resource::<crate::components::ModComponentTables>()
-        .is_some_and(|tables| !tables.is_empty())
-        && let Some(id) = world.get::<Id>(context.entity).map(|id| id.0)
-        && let Some(mut despawned) = world.get_resource_mut::<DespawnedIds>()
-    {
-        despawned.0.push(id);
-    }
+#[derive(Component, Clone, Copy)]
+pub(crate) struct Wanderer {
+    pub(crate) retarget_ms: u32,
 }
 
-#[derive(Component)]
-#[component(on_remove = record_despawned_id)]
-struct Id(SimId);
-
-#[derive(Component)]
-struct Avatar(Seat);
-
-/// A seat's own character while the seat plays another (`switch`: the
-/// creature `SwitchPlayerCharacter` named): no `Avatar`, out of the party,
-/// still the snapshot's avatar (`Kind::Avatar`). A world restored from a
-/// snapshot benches an avatar whose seat drives a creature.
-#[derive(Component)]
-struct Benched(Seat);
-
-/// A benched character out of the area too, where its game takes it out
-/// (`switch::leaves_area`: TSL's executable deletes the player's creature
-/// then). A disabling component (`SimWorld::from_snapshot`): no query finds
-/// it but one that names it, so nothing moves, meets, sees or hits it, and
-/// the view does not draw it (`Snapshot::away`).
-#[derive(Component)]
-struct Away;
-
-#[derive(Component)]
-struct Player(MotionState);
-
-#[derive(Component)]
-struct Wanderer {
-    retarget_ms: u32,
-}
-
-#[derive(Component)]
-struct Motion {
-    position: [f32; 3],
-    velocity: [f32; 3],
+#[derive(Component, Clone, Copy)]
+pub(crate) struct Motion {
+    pub(crate) position: [f32; 3],
+    pub(crate) velocity: [f32; 3],
 }
 
 /// Milliseconds until the entity is removed, and how it is drawn going
 /// (`Going`; none: it is not).
-#[derive(Component)]
-struct Lifetime {
-    left_ms: u32,
-    going: Option<Going>,
+#[derive(Component, Clone, Copy)]
+pub(crate) struct Lifetime {
+    pub(crate) left_ms: u32,
+    pub(crate) going: Option<Going>,
 }
 
 /// The things out of the world still drawn going, by id (`Departing`).
 #[derive(Resource, Default)]
 struct Leaving(Vec<Departing>);
 
-/// An object of the area: its number among its instances, what changes
-/// about it, and its facts at hand (none for one made from a template the
-/// level lacks).
-#[derive(Component)]
-struct Object {
-    kind: ObjectKind,
-    index: u32,
-    state: ObjectState,
-    facts: Option<Arc<ObjectData>>,
-}
-
-/// Where a module object stands (metres).
-#[derive(Component)]
-struct Placed([f32; 3]);
-
-/// A character's fight: players and creatures.
-#[derive(Component)]
-struct Fighting(Fighter);
-
-/// A player's sheet (a creature's is its module's data).
-#[derive(Component)]
-struct PlayerSheet(Sheet);
-
-/// A bolt in flight.
-#[derive(Component)]
-struct Bolt(Missile);
-
-/// One hit made this step, waiting for `hurt`: in the order made (the
-/// shooters' order, then the bolts' ids), which is the order they land in.
-#[derive(Debug, Clone, Copy)]
-struct Hit {
-    attacker: SimId,
-    target: SimId,
-    /// What struck: a weapon's attack or a power (`damage::Source`).
-    source: Source,
-    /// Where it struck (units; none for a grip's squeeze, which has no
-    /// location) and which way it pushes, if it does.
-    point: Option<[f32; 3]>,
-    direction: Option<[f32; 3]>,
-}
+pub(crate) use sim_world::{Fighting, Object};
 
 /// What an on-hit property (`gear::Struck`) does to `fighter`, struck by
 /// `by` at `now`: holds as C11 holds the Force's (fear's ends on damage),
@@ -708,78 +533,95 @@ fn thrown(
     if distance == 0.0 {
         return;
     }
-    let speed = (strength - push.falloff * distance).max(push.least_shove);
+    let speed = (strength - push.falloff * distance).fmax(push.least_shove);
     ps.velocity = [
         direction[0] * speed,
         direction[1] * speed,
-        ps.velocity[2].max(push.least_lift),
+        ps.velocity[2].fmax(push.least_lift),
     ];
 }
 
-/// The step's hits; empty between steps.
-#[derive(Resource, Default)]
-struct Hits(Vec<Hit>);
+use sim_world::Heals;
+#[cfg(feature = "probes")]
+use sim_world::Sides;
+use sim_world::Targets;
+use sim_world::combat::damage::held_with_rules;
 
-/// The step's heals from others (a squad stim's): who, and hundredths of
-/// an HP; empty between steps.
-#[derive(Resource, Default)]
-struct Heals(Vec<(SimId, i32)>);
-
-/// A body's entity number in traces: its `SimId` with the top bit set,
-/// apart from the level's own entities (the module's object indices).
-pub const BODY: u32 = 1 << 31;
-
-/// The body of character `id` standing as `player` is (metres): what
-/// shots, blades and uses meet. A body whose model JA's animations pose
-/// is JA's player box; any other is met where its model is drawn (`bulk`,
-/// `module::Bulk`), turned to where it faces, its soles at the box's.
-pub fn body(id: SimId, player: &MotionState, bulk: Option<&Bulk>) -> Body {
-    body_with(id, player, bulk, &rules::DEFAULTS)
+fn held(sheet: &Sheet, fighter: &Fighter) -> crate::combat::Weapon {
+    held_with_rules(sheet, fighter, &rules::DEFAULTS)
 }
 
-pub(crate) fn body_with(
-    id: SimId,
-    player: &MotionState,
-    bulk: Option<&Bulk>,
-    rules: &rules::RuleBook,
-) -> Body {
-    let [x, y, z] = player.origin;
-    let sole_z = rules.movement.body.sole_z;
-    let (min, max) = match bulk {
-        Some(bulk) => bulk.placed(scale([x, y, z + sole_z], UNIT), player.view[1]),
-        None => {
-            let half = rules.movement.body.half_width;
+#[cfg(feature = "probes")]
+fn sides_of<'a>(
+    level: &Level,
+    scripts: &scripts::Scripts,
+    actors: impl Iterator<
+        Item = (
+            SimId,
+            Option<&'a Avatar>,
+            Option<&'a Object>,
+            Option<&'a PlayerSheet>,
+            &'a Fighting,
+        ),
+    >,
+) -> Sides {
+    Sides::of_actors(
+        level.module.as_deref().map(|module| &module.repute),
+        &scripts.state.reputation,
+        actors,
+    )
+}
+
+#[cfg(feature = "probes")]
+pub fn stopped_by(world: &mut World, shooter: SimId) -> Vec<u32> {
+    let level = world.resource::<Static>().0.clone();
+    let mut actors = world.query::<(
+        &Id,
+        Option<&Avatar>,
+        Option<&Object>,
+        Option<&PlayerSheet>,
+        &Player,
+        &Fighting,
+    )>();
+    let scripts = world.resource::<scripts::Scripts>();
+    let sides = sides_of(
+        &level,
+        scripts,
+        (actors.iter(world)).map(|(id, avatar, object, sheet, _, fighting)| {
+            (id.0, avatar, object, sheet, fighting)
+        }),
+    );
+    let targets = Targets::of(
+        level.friendly_fire,
+        (actors.iter(world)).map(|(id, avatar, object, _, player, fighting)| {
             (
-                scale([x - half, y - half, z + sole_z], UNIT),
-                scale([x + half, y + half, z + player.maxs_z], UNIT),
+                id.0,
+                &player.0,
+                object_bulk(object),
+                fighting.0.alive(),
+                in_party(avatar, &fighting.0),
             )
-        }
-    };
-    Body {
-        entity: id.0 | BODY,
-        min,
-        max,
-        contents: Contents::BODY,
-    }
+        }),
+    );
+    let mut stopped: Vec<u32> = (sides.met(shooter, targets.met_by(shooter)).iter())
+        .map(|body| body.entity & !BODY)
+        .filter(|&entity| entity != shooter.0)
+        .collect();
+    stopped.sort();
+    stopped
 }
 
-/// Where `facts`' model is drawn, if it is not posed as JA's player
-/// (`body`).
-pub fn bulk_of(facts: Option<&ObjectData>) -> Option<&Bulk> {
-    facts?.body.as_ref()?.bulk.as_ref()
+pub use sim_world::{body, bulk_of, personal_space_of};
+
+/// Whether `object` is a creature that its appearance does not let move
+/// (`moverate` NOMOVE): a turret.
+fn immobile(object: Option<&Object>) -> bool {
+    object
+        .and_then(|object| object.facts.as_ref()?.body)
+        .is_some_and(|body| body.immobile())
 }
 
-/// A character's personal space (metres), read from its facts. It is the
-/// appearance's `perspace` (`ObjectData::personal_space`). A character with
-/// no such value, or with no facts, has a humanoid's personal space.
-pub fn personal_space_of(facts: Option<&ObjectData>) -> f32 {
-    strikes::humanoid_space(facts.map_or(0.0, |facts| facts.personal_space))
-}
-
-/// `bulk_of` an object's facts.
-fn object_bulk(object: Option<&Object>) -> Option<&Bulk> {
-    bulk_of(object?.facts.as_deref())
-}
+pub(crate) use sim_world::{body_with, object_bulk};
 
 /// `creaturespeed.2da`'s `PLAYER` and `DEFAULT` rows, as the level's
 /// library has them (none without one).
@@ -888,8 +730,8 @@ fn made_bodies(
             ] {
                 let turned = [at[0] + x * cos - y * sin, at[1] + x * sin + y * cos];
                 for axis in 0..2 {
-                    min[axis] = min[axis].min(turned[axis]);
-                    max[axis] = max[axis].max(turned[axis]);
+                    min[axis] = min[axis].fmin(turned[axis]);
+                    max[axis] = max[axis].fmax(turned[axis]);
                 }
             }
             // A wall from a body's soles below where it was made (a
@@ -946,8 +788,8 @@ fn made_footprint(id: SimId, object: &Object, at: [f32; 3], placed: usize) -> Op
             .iter()
             .fold(([f32::MAX; 2], [f32::MIN; 2]), |(least, most), p| {
                 (
-                    [least[0].min(p[0]), least[1].min(p[1])],
-                    [most[0].max(p[0]), most[1].max(p[1])],
+                    [least[0].fmin(p[0]), least[1].fmin(p[1])],
+                    [most[0].fmax(p[0]), most[1].fmax(p[1])],
                 )
             });
     (least[0] <= most[0]).then_some(Footprint {
@@ -969,7 +811,8 @@ type RestoreRow = (
 );
 
 pub struct SimWorld {
-    world: World,
+    pub(crate) cell_id: crate::CellId,
+    pub world: World,
     schedule: Schedule,
     rows: QueryState<EntityRow, bevy_ecs::query::Allow<Away>>,
     restore_rows: QueryState<RestoreRow, bevy_ecs::query::Allow<Away>>,
@@ -978,6 +821,31 @@ pub struct SimWorld {
 }
 
 impl SimWorld {
+    /// This world's cell identity (`CellId::ROOT` in single-cell mode).
+    pub fn cell_id(&self) -> crate::CellId {
+        self.cell_id
+    }
+
+    /// The time after the last tick, in milliseconds.
+    pub fn time_ms(&self) -> u64 {
+        self.world.resource::<Clock>().time_ms
+    }
+
+    /// Assigns this world's cell identity.
+    pub fn set_cell_id(&mut self, cell_id: crate::CellId) {
+        self.cell_id = cell_id;
+    }
+
+    /// Extracts the universe-global [`crate::CampaignState`] from this world.
+    pub fn extract_campaign(&self) -> crate::CampaignState {
+        crate::CampaignState::extract_from_world(&self.world)
+    }
+
+    /// Applies universe-global [`crate::CampaignState`] onto this world without
+    /// disturbing cell-local entities or `CellScriptState`.
+    pub fn apply_campaign(&mut self, campaign: &crate::CampaignState) {
+        campaign.apply_to_world(&mut self.world);
+    }
     /// Takes over what `old` worked out from what it showed and keeps
     /// across steps without it being state (the faces under the made
     /// placeables, `MadeFaces`), when both stand in the same level: each
@@ -1572,6 +1440,46 @@ impl SimWorld {
             clock.reason = reason;
         }
         self.world.resource_mut::<Inputs>().0 = input.clone();
+        self.world.resource_mut::<sim_world::SeatInputs>().set_from(
+            input.iter().map(|(seat, command)| (seat, *command)),
+            input.views(),
+        );
+        let mut needs_instance_names = false;
+        {
+            let mut actions = self.world.resource_mut::<sim_world::SeatActions>();
+            actions.0.clear();
+            for &(seat, ref action) in input.actions() {
+                match *action {
+                    Action::PickStance { whom, set } => {
+                        if set == 0 {
+                            needs_instance_names = true;
+                        }
+                        actions
+                            .0
+                            .push((seat, sim_world::CombatAction::PickStance { whom, set }));
+                    }
+                    Action::Feat { hand, line } => {
+                        actions
+                            .0
+                            .push((seat, sim_world::CombatAction::Feat { hand, line }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if needs_instance_names {
+            let names = self
+                .world
+                .resource::<Module>()
+                .instances
+                .to_instance_names();
+            *self.world.resource_mut::<sim_world::InstanceNames>() = names;
+        }
+        let tracked = !self
+            .world
+            .resource::<crate::components::ModComponentTables>()
+            .is_empty();
+        self.world.resource_mut::<DespawnedIds>().track = tracked;
         self.schedule.run(&mut self.world);
         // Drop component rows for despawned entities at the end of every step
         // (rather than inside `snapshot()`) so `advance_only` and `step` keep
@@ -1581,7 +1489,14 @@ impl SimWorld {
             .resource::<crate::components::ModComponentTables>()
             .is_empty();
         if has_components {
-            let mut despawned = std::mem::take(&mut self.world.resource_mut::<DespawnedIds>().0);
+            // The tables were empty when the step began, so no despawn was
+            // recorded during it. A mode may have written rows mid-step for
+            // an entity that a later stage despawned, so every row is checked
+            // against the living entities this once.
+            if !tracked {
+                self.needs_full_prune = true;
+            }
+            let mut despawned = std::mem::take(&mut self.world.resource_mut::<DespawnedIds>().ids);
             if self.needs_full_prune {
                 self.live_ids_scratch.clear();
                 self.live_ids_scratch
@@ -1601,7 +1516,7 @@ impl SimWorld {
                     .retain_entities(|id| despawned.binary_search_by_key(&id.0, |e| e.0).is_err());
                 despawned.clear();
             }
-            self.world.resource_mut::<DespawnedIds>().0 = despawned;
+            self.world.resource_mut::<DespawnedIds>().ids = despawned;
         }
         // Authority-only: drain discrete mod notices emitted during this tick's
         // hooks through `ModNoticeSink` (enforcing per-mod and per-seat byte caps)
@@ -1728,11 +1643,9 @@ fn door_states(level: &Level, objects: &Query<&Object>) -> Option<Vec<u8>> {
     level.states(objects.iter().map(|object| (object.index, &object.state)))
 }
 
-/// Whether a character is in the party: a player, or a companion of one
-/// (`combat::ai::Mind::leader`).
-fn in_party(avatar: Option<&Avatar>, fighter: &Fighter) -> bool {
-    avatar.is_some() || fighter.mind.leader.is_some()
-}
+pub(crate) use sim_world::{
+    LEADER_SEAT, acting_body, faction_of, in_party, keyed_by, played, sheet_of, side_of,
+};
 
 /// `in_party` for a snapshot's character: with friendly fire off, the
 /// party's shots and blades pass through each other (`Targets::met_by`).
@@ -1753,10 +1666,6 @@ pub fn bodies_pass(level: &Level, mine: bool, theirs: bool) -> bool {
     mine && theirs && level.friendly_fire == FriendlyFire::Off
 }
 
-/// The seat whose player the party table's leader stands for: KOTOR's
-/// party is the first player's.
-pub(crate) const LEADER_SEAT: Seat = Seat(0);
-
 /// The body of the companion leading the party (`SetPartyLeader`, a
 /// portrait click), which its player controls as KOTOR's does, if one does.
 /// It is seat 0's while it leads: no guest drives it (`drivers::assign`).
@@ -1773,48 +1682,11 @@ pub fn lent(party: &crate::script::party::Party) -> Option<SimId> {
         .map(SimId)
 }
 
-/// Whether a seat plays the body `id`, which carries `avatar`. A seat
-/// plays it when a seat's commands act through it (`keyed_by`). Those
-/// bodies are a seat's own character, a companion a seat drives or is
-/// switched to, and the companion leading the party (`lent`).
-///
-/// While a companion leads, the leader's own character is not played. Its
-/// mind plays it. A played body acts as its player does. It shoots along
-/// its crosshair line, its bolts break what a player's bolts break, and
-/// its blows on a placeable count as aimed. Every other body is a creature
-/// its mind plays. The views read the same from a snapshot
-/// (`Snapshot::played`).
-fn played(id: SimId, avatar: Option<&Avatar>, lent: Option<SimId>) -> bool {
-    keyed_by(avatar.map(|avatar| avatar.0), id, lent).is_some()
-}
-
-/// The body seat `seat`'s commands act through: its own (`own`: its
-/// avatar, or the companion it drives), or, for the leader's seat, the
-/// companion leading the party (`lent`).
-pub(crate) fn acting_body(seat: Seat, own: SimId, lent: Option<SimId>) -> SimId {
-    lent.filter(|_| seat == LEADER_SEAT).unwrap_or(own)
-}
-
-/// The seat whose commands act through the body `id`, if a seat's do. This
-/// is `acting_body` read the other way. The companion leading the party
-/// (`lent`) answers to the leader's seat. The leader's own character
-/// answers to no seat while a companion leads. Every other body answers to
-/// the seat it carries (`avatar`), if it carries one.
-pub(crate) fn keyed_by(avatar: Option<Seat>, id: SimId, lent: Option<SimId>) -> Option<Seat> {
-    if lent == Some(id) {
-        return Some(LEADER_SEAT);
-    }
-    avatar.filter(|seat| !(*seat == LEADER_SEAT && lent.is_some()))
-}
-
 /// The host's two bodies as the scripts' `View::host` has them, from the
 /// body holding the first seat's avatar (`seat_0`: its character, or the
 /// one it is switched to): that one and the body it acts through
 /// (`acting_body`).
-pub(crate) fn host_bodies(
-    seat_0: Option<SimId>,
-    lent: Option<SimId>,
-) -> [script_ncs::vm::ObjectId; 2] {
+pub fn host_bodies(seat_0: Option<SimId>, lent: Option<SimId>) -> [script_ncs::vm::ObjectId; 2] {
     use script_ncs::vm::ObjectId;
     seat_0.map_or([ObjectId::INVALID; 2], |pc| {
         let acting = acting_body(LEADER_SEAT, pc, lent);
@@ -1828,7 +1700,7 @@ pub(crate) fn host_bodies(
 /// party member a guest drives its mind's while that is steered
 /// (`Mind::steered`, carried by the snapshot: predicting, its last, as a
 /// creature's); the dead and the stunned press nothing.
-fn command_for(
+pub fn command_for(
     inputs: &TickInput,
     avatar: Option<&Avatar>,
     player: &MotionState,
@@ -1854,7 +1726,12 @@ fn command_for(
 /// ground. `sheet` is the body's sheet, as `firing::aims` reads it, or none
 /// for a creature, which never aims.
 #[cfg(feature = "probes")]
-fn slowed_to_aim(command: Command, fighter: &Fighter, sheet: Option<&Sheet>, now: u64) -> Command {
+pub fn slowed_to_aim(
+    command: Command,
+    fighter: &Fighter,
+    sheet: Option<&Sheet>,
+    now: u64,
+) -> Command {
     slowed_to_aim_with_rules(command, fighter, sheet, now, &rules::DEFAULTS)
 }
 
@@ -1867,7 +1744,7 @@ fn slowed_to_aim_with_rules(
     book: &rules::RuleBook,
 ) -> Command {
     let aims = sheet
-        .is_some_and(|sheet| firing::aims_with_rules(&command, fighter, sheet, false, now, book));
+        .is_some_and(|sheet| weapons::aims_with_rules(&command, fighter, sheet, false, now, book));
     if fighter.shooting.slowed() || aims {
         command.walk_with_rules(book);
         command.up = command.up.min(0);
@@ -1882,38 +1759,6 @@ const PREDICT_NEAR: f32 = 640.0;
 /// How far (units, from above) a body goes in a step before its walk counts
 /// as carrying it (`move_actors`): a tenth of a metre a second at 125 Hz.
 const WALKED: f32 = 0.1 / UNIT / crate::TICK_HZ as f32;
-
-/// A character's sheet: a player's own, or one a creature's equipment
-/// changed; else a creature's from its facts (a commoner's when they could
-/// not be read).
-fn sheet_of(sheet: Option<&PlayerSheet>, object: Option<&Object>) -> Sheet {
-    match (sheet, object) {
-        (Some(sheet), _) => sheet.0,
-        (None, Some(object)) => object
-            .facts
-            .as_ref()
-            .and_then(|facts| facts.sheet)
-            .unwrap_or_else(Sheet::commoner),
-        (None, None) => Sheet::commoner(),
-    }
-}
-
-/// The faction a character fights for: the one a script set
-/// (`ChangeToStandardFaction`, any creature's but the player's own; joining
-/// the party sets the player's), else its sheet's
-/// (a player's sheet is the player's faction).
-fn faction_of(fighter: &Fighter, sheet: &Sheet) -> u8 {
-    fighter.faction.unwrap_or(sheet.faction)
-}
-
-/// A character as `module::relation` reads it.
-fn side_of(id: SimId, avatar: Option<&Avatar>, fighter: &Fighter, sheet: &Sheet) -> Side {
-    Side {
-        id: id.0,
-        faction: faction_of(fighter, sheet),
-        party: in_party(avatar, fighter),
-    }
-}
 
 pub(crate) use crate::combat::COMBAT_MS;
 
@@ -1934,14 +1779,15 @@ fn wander(
             streams.shared.range(-1.0, 1.0),
             streams.shared.range(-1.0, 1.0),
         );
-        let length = (x * x + y * y).sqrt().max(1e-3);
+        let length = (x * x + y * y).sqrt().fmax(1e-3);
         motion.velocity = [x / length * WANDER_SPEED, y / length * WANDER_SPEED, 0.0];
         wanderer.retarget_ms = 500 + streams.shared.below(1500);
     }
 }
 
 /// Authority only: a new wanderer each time sim time passes a multiple of
-/// `SPAWN_EVERY_MS`, in the placeholder world (a module has none).
+/// `SPAWN_EVERY_MS`, in the placeholder world. A module has none, and open
+/// space neither, because the walls that they turn at stay at the origin.
 fn spawn_wanderers(
     clock: Res<Clock>,
     level: Res<Static>,
@@ -1949,7 +1795,7 @@ fn spawn_wanderers(
     mut next_id: ResMut<NextId>,
     mut commands: Commands,
 ) {
-    if level.0.module.is_some() {
+    if level.0.module.is_some() || level.0.is_open_space() {
         return;
     }
     let before = clock.time_ms - u64::from(clock.msec);
@@ -1957,8 +1803,11 @@ fn spawn_wanderers(
         let rng = &mut streams.authority;
         let position = [rng.range(-ARENA, ARENA), rng.range(-ARENA, ARENA), 0.0];
         let life = LIFE_MS.0 + rng.below(LIFE_MS.1 - LIFE_MS.0);
+        let Some(id) = next_id.take() else {
+            return;
+        };
         commands.spawn((
-            Id(SimId(next_id.0)),
+            Id(id),
             Motion {
                 position,
                 velocity: [0.0; 3],
@@ -1969,7 +1818,6 @@ fn spawn_wanderers(
                 going: None,
             },
         ));
-        next_id.0 += 1;
     }
 }
 

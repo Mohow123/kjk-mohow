@@ -79,7 +79,8 @@ The package holds:
 - The Modding SDK documents (`docs/modding-sdk/`) and AI agent
   instruction files (`docs/skills/` and `skills/`).
 - `README.txt`, `LICENSE.txt`, `NOTICE.txt` (including the MIT copyright
-  and permission notice for the embedded `line-md` SVG icons),
+  and permission notice for the embedded `line-md` SVG icons, and the SIL
+  Open Font License of the embedded fonts Geist, Geist Mono and Jost),
   `THIRD-PARTY-LICENSES.html` for its `kjk`, and
   `THIRD-PARTY-LICENSES-studio.html` for `kjk-studio`.
 
@@ -117,17 +118,17 @@ crates of the feature (`dlss_wgpu`, `ash`, ...). NVIDIA's library must keep
 its own signature: nothing re-signs or strips it (`dist` signs only the
 macOS app, which has no DLSS). The macOS package is as before.
 
-What a DLSS build changes for every player, card or not: enabling the `dlss`
-feature turns on Bevy's `raw_vulkan_init`, so Bevy makes the renderer through a
-Vulkan instance alone (to add NVIDIA's extensions) and ignores `WGPU_BACKEND`
-while a Vulkan driver loads. Non-DLSS builds do not enable `raw_vulkan_init`, so
-wgpu picks among Vulkan and DX12 and honours `WGPU_BACKEND` (including DX12
-fallback when Vulkan has no usable adapter). In a DLSS build, when no Vulkan
-instance can be made at all (no Vulkan driver), Bevy falls back to wgpu's own
-choice; if a Vulkan driver loads but exposes no usable adapter, a DLSS build
-stops with "GPU not found" rather than falling back to DX12. Without an RTX
-card, or a driver without DLSS, the DLSS choices are hidden and a saved one
-plays as TAA (`temporal::choose`).
+Every Windows and Linux build, with DLSS or without, makes the renderer
+through Bevy's `raw_vulkan_init`. It needs this to turn on the Vulkan
+extensions of low latency mode (`docs/LOW-LATENCY.md`) and of DLSS. kjk's
+copy of `bevy_render` makes the raw Vulkan instance only when the allowed
+backends include Vulkan, so `WGPU_BACKEND=dx12` still picks DX12. When no
+Vulkan instance can be made at all, because there is no Vulkan driver, Bevy
+falls back to wgpu's own choice. When a Vulkan driver loads but offers no
+usable adapter, kjk's copy makes the renderer again through wgpu's own
+choice among every allowed backend, which is DX12 on Windows. Without an
+RTX card, or with a driver without DLSS, the DLSS choices are hidden and a
+saved one plays as TAA (`temporal::choose`).
 
 NVIDIA's licence, as it bears on kjk (the NVIDIA RTX SDKs licence and its
 supplement, v. 14 March 2024, in the SDK's `LICENSE.txt`): the SDK's
@@ -235,15 +236,19 @@ The kjk Studio package ("The kjk Studio package" above) is built in a
 `studio` job of its own on each OS, beside the player's package, using its
 own `studio-dist-fat-v3` rust cache (`target/studio`) and clearing
 `target/packages` after uploading so packages are not archived into the rust
-cache. Until kjk Studio is ready to ship with tagged player releases, the
-`studio` job is gated behind `workflow_dispatch` with `studio: true`, so
-`v*` tags build and draft only `kjk-v*` and omit Studio from `SHA256SUMS`
-and the release notes. When the `studio` job runs, the workflow checks that
-it holds its readme, its licence texts (including the `line-md` MIT notice),
+cache. A `v*` tag builds the Studio packages and puts them on the draft,
+into `SHA256SUMS` and into the release notes. The kjk Launcher finds the one
+for its system by the name `kjk-studio-<os>-<arch>-<version>`. A run by hand
+builds them only with `studio: true`. The run on main that saves the caches
+builds Studio too, because a tag's run can only read a cache that main saved.
+When the `studio` job runs, the workflow checks that
+it holds its readme, its licence texts (including the `line-md` MIT notice and the
+licence of the fonts),
 `data/lights`, SDK docs and skills, that `kjk-studio` and its sibling `kjk`
 start with `--help`, and that this `kjk` exposes `detail-bake`, `collision
-audit`, `try-script`, and `try-conversation`. Removing the `if:` on the
-`studio` job enables Studio packages on tagged `v*` releases.
+audit`, `try-script`, and `try-conversation`. When a Studio package does not
+build, the draft has the player's packages, and its notes say which Studio
+package is missing.
 
 The sim determinism test runs on each OS in a job of its own, beside the
 package's build. The draft leaves out the packages of an OS whose test did
@@ -298,6 +303,7 @@ notes name the missing build. To add it later, re-run the failed job
 (Actions → the run → Re-run failed jobs) and upload its artifact, or build
 it on a Mac at the tag (`cargo xtask dist`), then `gh release upload <tag>
 target/packages/kjk-<tag>-macos-aarch64.tar.gz` and add its line to
+`SHA256SUMS`. The kjk Launcher refuses a Studio package that is not in
 `SHA256SUMS`. A package added after publishing reaches Nexus with
 nexus release → Run workflow and the tag.
 
@@ -368,13 +374,14 @@ A chosen folder goes in the settings as `install.k1`, `install.ja`,
 (`KJK_KOTOR1`, …) and before `.env`. A folder that is not that game is a
 refusal, shown with its reason, never replaced by another install.
 
-When all three are found, **Import and play** runs on a thread: Jedi
-Academy's and KOTOR II's files opened (a broken install is told here, not
-in the menu), then KOTOR's install fingerprinted and its templates and
-voices made into the store (`import_verbs::prepare`, what `kjk import k1`
-does before its checks). Then `setup.done` is saved and the program starts
-again on its main menu (`setup::restart`; a new process, as winit makes one
-event loop a process).
+When the required games (**KOTOR** and **KOTOR II**) are found, **Import and
+play** runs on a thread: Jedi Academy's files are checked when present
+(optional — without it, kjk plays Classic KOTOR combat), KOTOR II's files are
+opened (a broken install is told here, not in the menu), then KOTOR's install
+is fingerprinted and its templates and voices made into the store
+(`import_verbs::prepare`, what `kjk import k1` does before its checks). Then
+`setup.done` is saved and the program starts again on its main menu
+(`setup::restart`; a new process, as winit makes one event loop a process).
 
 Mouse, keys (arrows, Tab, Enter, Space, Escape) and gamepads (D-pad or the
 left stick, A, B) all drive it.

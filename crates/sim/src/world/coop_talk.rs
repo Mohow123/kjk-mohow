@@ -53,7 +53,10 @@
 //!   whether a story pick asks the host or a seat takes the story's
 //!   replies, why the request keys wait;
 //! - one seat alone playing as before: its companion gathered, talking on
-//!   and shopping on when hurt, its match never paused nor watched.
+//!   and shopping on when hurt, its match never paused nor watched;
+//! - the party's fall and the host's Load of its save in place
+//!   (`fall_and_reload`): the story's reply taken again moves the host's
+//!   character's alignment from the save's and tells it again.
 
 use bevy_ecs::prelude::*;
 use collision::UNIT;
@@ -68,7 +71,7 @@ use crate::snapshot::SimId;
 /// to be brought to it as it begins (metres). [verify] against KOTOR,
 /// which brings its party into a conversation's scene. A free player this
 /// near a match's player as it begins watches it (R9a).
-pub(crate) const GATHER_BEYOND_M: f32 = rules::dialogue::coop::GATHER_BEYOND_M;
+pub const GATHER_BEYOND_M: f32 = rules::dialogue::coop::GATHER_BEYOND_M;
 
 /// A conversation began around `around` (I30 P7, R1).
 /// - Each of `members` (those it brings, `script::Gathered`) farther than
@@ -146,8 +149,3 @@ pub(super) fn gather(
         }
     }
 }
-
-#[cfg(feature = "probes")]
-mod probes;
-#[cfg(feature = "probes")]
-pub use probes::probes;

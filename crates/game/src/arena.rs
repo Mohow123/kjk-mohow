@@ -223,12 +223,17 @@ pub fn on_floor(
         .scripts()
         .ok_or("the arena's base has no scripts")?
         .clone();
-    Ok(sim::Level::new(name, Arc::new(world), anims)
+    let mut level = sim::Level::new(name, Arc::new(world), anims)
         .with_module(data)
         .with_nav(nav)
         .with_scripts(library)
         .with_arena(rules())
-        .with_mods(base.mods().cloned()))
+        .with_mods(base.mods().cloned())
+        .with_combat_modes(base.combat_modes().clone());
+    if let Some(plugins) = base.explicit_stage_plugins() {
+        level = level.with_stage_plugins(Arc::clone(plugins));
+    }
+    Ok(level)
 }
 
 /// The foes F3 calls in, by name and K1 template, in F4's order.
@@ -369,7 +374,9 @@ const STACK: u16 = rules::world::arena::terminal::STACK;
 /// and every medical item and stimulant. It has one of each thing it
 /// wears or holds, two of a gun the left hand takes too (a pistol, for a
 /// pair), and `STACK` of each grenade, mine, medical item and stimulant.
-pub fn gear(library: &sim::script::Library) -> Vec<(String, u16)> {
+/// It leaves out the templates in `named`, because the player has as many of
+/// those as somebody asked for.
+pub fn gear(library: &sim::script::Library, named: &[&str]) -> Vec<(String, u16)> {
     use sim::combat::items::{Shelf, use_of};
     use sim::inventory::slots::{
         BELT, BODY, HANDS, HEAD, IMPLANT, LEFT_ARM, LEFT_WEAPON, RIGHT_ARM, RIGHT_WEAPON,
@@ -379,6 +386,7 @@ pub fn gear(library: &sim::script::Library) -> Vec<(String, u16)> {
         .items()
         .iter()
         .filter(|item| !item.plot)
+        .filter(|item| (named.iter()).all(|name| !name.eq_ignore_ascii_case(&item.template)))
         .filter_map(|item| {
             let fits = |slot: u8| item.slots & 1 << slot != 0;
             let shelf = item
@@ -405,6 +413,12 @@ pub fn gear(library: &sim::script::Library) -> Vec<(String, u16)> {
 
 /// The arena's keys and its panel.
 pub struct ArenaPlugin;
+
+pub(crate) fn uninstall(world: &mut World) {
+    if let Some(mut chosen) = world.get_resource_mut::<Chosen>() {
+        *chosen = Chosen::default();
+    }
+}
 
 /// The foe F3 calls in (`ROSTER`'s index).
 #[derive(Resource, Default)]
@@ -560,9 +574,12 @@ pub fn probes() -> sim::probe::Checks {
             ))
             .insert_resource(crate::sim_host::SceneSwap {
                 generation: 1,
+                session_generation: 1,
+                cell_rev: 0,
                 body: None,
                 level,
                 scene: true,
+                resolver: None,
             });
         app
     }

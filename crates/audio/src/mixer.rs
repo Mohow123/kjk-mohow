@@ -1,27 +1,27 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
 use std::time::Duration;
 
-use kira::backend::cpal::cpal::traits::{DeviceTrait, HostTrait};
-use kira::backend::cpal::cpal::{self, ErrorKind, SampleFormat};
-use kira::backend::cpal::{CpalBackend, Error as CpalError};
+#[cfg(feature = "probes")]
+use kira::backend::cpal::cpal;
 use kira::backend::{Backend, Renderer};
 use kira::effect::compressor::CompressorBuilder;
 use kira::effect::volume_control::VolumeControlBuilder;
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::StaticSoundHandle;
-use kira::track::{MainTrackBuilder, TrackBuilder, TrackHandle};
+use kira::track::{MainTrackBuilder, SendTrackBuilder, SendTrackHandle, TrackBuilder, TrackHandle};
 use kira::{
     AudioManager, AudioManagerSettings, Capacities, Decibels, Panning, PlaybackRate, Tween,
 };
 
 use crate::clip::Clip;
-use crate::device::{self, Choice};
-use crate::output::{DeviceStream, Opening};
+use crate::output::{DeviceStream, Devices, Host, Shared, Timing};
+use crate::room::{self, Echo};
 use crate::spatial::{self, Emitter, Falloff, Listener};
 use crate::stream::{BedData, BedHandle, Stream};
+use crate::through::{Feed, Sent, Told, Way};
 
 /// The capture's sample rate.
 pub const CAPTURE_RATE: u32 = 44_100;
@@ -33,6 +33,16 @@ const MASTER: f32 = 0.5;
 /// Past this (dB, after `MASTER`) the mix is held down, fast, rather than
 /// clipped: a fight's sounds over its music add up past full.
 const LIMIT: f64 = -3.0;
+/// How much of the world's sounds in a part of the mix the listener's room
+/// echoes. A conversation's voice is heard close by, wherever its speaker
+/// stands, so it echoes less.
+fn echoing(bus: Bus) -> f32 {
+    match bus {
+        Bus::Effects => 1.0,
+        Bus::Voice => 0.5,
+        Bus::Music | Bus::Movie => 0.0,
+    }
+}
 
 /// Where the mix goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +73,9 @@ impl Bus {
 /// which only add. `Mod(tag, slot)` isolates each view mod's channels from
 /// base-game channels and from other view mods. `OneShot` is shared
 /// globally across all entities (matching K1/TSL's `m_pOneShotStream` for
-/// `c_`/`p_`/`n_` 3D scripted sounds).
+/// `c_`/`p_`/`n_` 3D scripted sounds). `Bark` is shared globally too: a
+/// bark's voice (a line over someone's head, outside a conversation) cuts
+/// off the bark voice playing, whoever said it, as both games do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Auto,
@@ -73,6 +85,7 @@ pub enum Channel {
     Body,
     Mod(u32, u8),
     OneShot,
+    Bark,
 }
 
 impl Channel {
@@ -86,13 +99,23 @@ impl Channel {
     }
 
     fn is_global(self) -> bool {
-        self == Channel::OneShot
+        matches!(self, Channel::OneShot | Channel::Bark)
+    }
+
+    /// Whether it is a voice: heard on the voice bus, and kept while out of
+    /// earshot, so that it is heard again when its speaker comes back.
+    fn is_voice(self) -> bool {
+        matches!(self, Channel::Voice | Channel::Bark)
     }
 }
 
 /// One sound to play: the clip, from where, in which slot, whether it
 /// follows its character (`Mixer::place`) or stays where it began, at what
-/// gain (1 as made) and speed (1 as made; faster is higher).
+/// gain (1 as made) and speed (1 as made; faster is higher), and how much of
+/// it a wall hides as it begins (`Way::wall`; `Mixer::set_wall` later). One
+/// that comes round a corner is heard from another place than its own
+/// (`heard_at`, units; `Mixer::set_heard_at` later), as far off as its way is
+/// long.
 #[derive(Clone)]
 pub struct Sound {
     pub clip: Clip,
@@ -101,26 +124,111 @@ pub struct Sound {
     pub follows: bool,
     pub gain: f32,
     pub rate: f64,
+    pub wall: f32,
+    pub heard_at: Option<Vec3>,
+    /// Where walls are looked for: what of the sound can be behind one, such
+    /// as its character's chest (units).
+    pub core: Vec3,
 }
 
 /// How a bed (`Mixer::bed`) plays: its part of the mix, its gain, whether
-/// it loops, and how long it takes to fade in, out, or to a new gain (ms).
+/// it loops, how long it takes to fade in, out, or to a new gain (ms), and
+/// how it comes to the listener, if it is a sound of the world: the room
+/// echoes it then (`Mixer::set_echo`). Music, for one, comes from nowhere.
+/// A bed that is heard from a place has it in `at` (units); its distance is
+/// `way`'s. Any other is heard alike in both ears.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bed {
     pub bus: Bus,
     pub gain: f32,
     pub looping: bool,
     pub fade: f64,
+    pub way: Option<Way>,
+    pub at: Option<Vec3>,
 }
 
-/// A loop's holder: where it has it, how it falls off there and at what
-/// gain.
-pub type Holder = (Vec3, Falloff, f32, f64);
+/// A loop's holder: who it is (the same number from frame to frame, and no
+/// other holder's of that loop), where it has it, how it falls off there, at
+/// what gain and speed, how much of it a wall hides, and where it is heard
+/// from if not from there (`Sound::heard_at`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Holder {
+    pub id: u64,
+    pub at: Vec3,
+    pub falloff: Falloff,
+    pub gain: f32,
+    pub rate: f64,
+    pub wall: f32,
+    pub heard_at: Option<Vec3>,
+}
+
+/// A sound playing that a wall can come before (`Mixer::hideable`).
+#[derive(Debug, Clone, Copy)]
+pub struct Hideable {
+    /// Its number, for `Mixer::set_wall`.
+    pub id: u64,
+    pub emitter: Emitter,
+    pub follows: bool,
+    pub core: Vec3,
+    pub wall: f32,
+    pub heard_at: Option<Vec3>,
+}
 
 /// A bed playing (or played to its end, while still held).
 struct Playing {
     handle: BedHandle,
     bed: Bed,
+    /// How loud it was last told to be, and from which side.
+    volume: f32,
+    panning: Panning,
+    /// What it is told on its way (`Bed::way`).
+    told: Option<Arc<Told>>,
+}
+
+/// A loop playing.
+struct Loop {
+    handle: StaticSoundHandle,
+    told: Arc<Told>,
+    /// Where in its clip it began (`APART`).
+    turn: u32,
+}
+
+/// The sounds that play one loop: each holder's own, by its number, and one
+/// for all those that have none of their own (`Mixer::own_loops`).
+type Loops = BTreeMap<Option<u64>, Loop>;
+
+/// The most holders that have a sound of their own, of the loops that several
+/// hold. The others are added up in one sound for each loop. A loop with one
+/// holder always is that one's own.
+const MOST_OWN: usize = 16;
+/// How much louder than a holder with a sound of its own another has to be to
+/// take its place, so that two alike do not take turns.
+const KEEPS: f32 = 1.25;
+/// How long that takes (ms), and how long the sounds of a loop past the first
+/// take to come in.
+const CHANGE: f64 = 100.0;
+/// Each of a loop's sounds begins this share of its clip after the last. In
+/// step they are one sound with a ring to it. No two of a few come near each
+/// other at this one, the golden ratio.
+const APART: f64 = 0.618_033_988_749_895;
+
+/// How one holder's loop is heard: its own sound's number (`None` for the
+/// sound of those without one), each ear's volume, the same for speakers, its
+/// way with how loud it is, for two ears where from (`spatial::from`), and its
+/// speed.
+struct Heard {
+    id: Option<u64>,
+    ears: (f32, f32),
+    speakers: (f32, f32),
+    ways: Vec<(Way, f32)>,
+    from: Option<Vec3>,
+    rate: f64,
+}
+
+impl Heard {
+    fn loud(&self) -> f32 {
+        self.ears.0 + self.ears.1
+    }
 }
 
 struct Voice {
@@ -133,6 +241,12 @@ struct Voice {
     started: u64,
     /// An interface sound (`play_now`), which a pause never stops.
     interface: bool,
+    wall: f32,
+    heard_at: Option<Vec3>,
+    core: Vec3,
+    /// What it is told on its way; nothing for an interface sound, which
+    /// comes from nowhere.
+    told: Option<Arc<Told>>,
 }
 
 impl Voice {
@@ -142,92 +256,56 @@ impl Voice {
     }
 }
 
-/// kira's output: kira's own stream on the device (32-bit floats), kjk's
-/// stream on the device (`output`, any sample type), or the renderer the
-/// capture drives itself. The locks are there only so the mixer can be
-/// shared.
+/// kira's output: kjk's stream on the sound device and the thread that
+/// keeps it playing (`output`), or the renderer the capture drives itself.
+/// The locks are there only so the mixer can be shared.
 enum Backing {
-    Device(CpalBackend),
-    Own {
-        opening: Option<Mutex<Opening>>,
+    Device {
+        /// The sound system and the timing, until kira hands over the
+        /// renderer.
+        waiting: Option<Mutex<(Box<dyn Host>, Timing)>>,
         stream: Option<DeviceStream>,
     },
     Capture(Option<Box<Mutex<Renderer>>>),
 }
 
-/// What `Backing` opens: the device in this way, or the capture.
+/// What `Backing` opens: the default device of a sound system, or the
+/// capture.
 enum Setup {
-    Device(Choice),
+    Device(Box<dyn Host>, Timing),
     Capture,
 }
 
-/// Why the device did not open, and whether another program (or the mix
-/// before this one, still letting go) holds it.
-struct Refusal {
-    busy: bool,
-    message: String,
-}
-
-impl Refusal {
-    /// A refusal from anything but a busy device.
-    fn other(message: String) -> Refusal {
-        Refusal {
-            busy: false,
-            message,
-        }
-    }
-}
-
-impl From<CpalError> for Refusal {
-    fn from(error: CpalError) -> Refusal {
-        let busy = matches!(&error, CpalError::CpalError(error)
-            if error.kind() == ErrorKind::DeviceBusy);
-        Refusal {
-            busy,
-            message: error.to_string(),
-        }
-    }
-}
-
-/// How many times a busy device is asked again, and how long apart (ms):
-/// the mix before this one lets its device go within half a second.
-const BUSY_TRIES: u32 = 10;
-const BUSY_WAIT: u64 = 100;
+/// The rate the mix on the sound device starts at. The stream's thread
+/// moves it to the device's own rate before the first stream opens.
+const FIRST_RATE: u32 = 48_000;
 
 impl Backend for Backing {
     type Settings = Setup;
-    type Error = Refusal;
+    type Error = String;
 
-    fn setup(setup: Setup, buffer: usize) -> Result<(Backing, u32), Refusal> {
+    fn setup(setup: Setup, _buffer: usize) -> Result<(Backing, u32), String> {
         match setup {
-            Setup::Device(choice) if choice.format == SampleFormat::F32 => {
-                CpalBackend::setup(choice.settings, buffer)
-                    .map(|(backend, rate)| (Backing::Device(backend), rate))
-                    .map_err(Refusal::from)
-            }
-            Setup::Device(choice) => {
-                let opening = own_opening(choice).map_err(Refusal::other)?;
-                let rate = opening.config.sample_rate;
-                let backing = Backing::Own {
-                    opening: Some(Mutex::new(opening)),
+            Setup::Device(host, timing) => {
+                let backing = Backing::Device {
+                    waiting: Some(Mutex::new((host, timing))),
                     stream: None,
                 };
-                Ok((backing, rate))
+                Ok((backing, FIRST_RATE))
             }
             Setup::Capture => Ok((Backing::Capture(None), CAPTURE_RATE)),
         }
     }
 
-    fn start(&mut self, renderer: Renderer) -> Result<(), Refusal> {
+    fn start(&mut self, renderer: Renderer) -> Result<(), String> {
         match self {
-            Backing::Device(backend) => backend.start(renderer).map_err(Refusal::from),
-            Backing::Own { opening, stream } => {
-                let opening = opening
+            Backing::Device { waiting, stream } => {
+                let (host, timing) = waiting
                     .take()
-                    .ok_or_else(|| Refusal::other("the stream was started twice".into()))?
+                    .ok_or("the stream was started twice")?
                     .into_inner()
-                    .map_err(|error| Refusal::other(error.to_string()))?;
-                *stream = Some(DeviceStream::open(opening, renderer).map_err(Refusal::other)?);
+                    .map_err(|error| error.to_string())?;
+                *stream = Some(DeviceStream::start(host, renderer, FIRST_RATE, timing)?);
                 Ok(())
             }
             Backing::Capture(slot) => {
@@ -238,33 +316,8 @@ impl Backend for Backing {
     }
 }
 
-/// The stream kjk opens itself for `choice`: its device's own stream when
-/// `choice` names none.
-fn own_opening(choice: Choice) -> Result<Opening, String> {
-    let config = match choice.settings.config {
-        Some(config) => config,
-        None => {
-            let device = match &choice.settings.device {
-                Some(device) => device.clone(),
-                None => cpal::default_host()
-                    .default_output_device()
-                    .ok_or("no default sound device")?,
-            };
-            device
-                .default_output_config()
-                .map_err(|error| error.to_string())?
-                .config()
-        }
-    };
-    Ok(Opening {
-        device: choice.settings.device,
-        config,
-        format: choice.format,
-    })
-}
-
 /// kira's manager on `setup`, with the whole mix's volume and limiter.
-fn open(setup: Setup) -> Result<AudioManager<Backing>, Refusal> {
+fn open(setup: Setup) -> Result<AudioManager<Backing>, String> {
     let main_track_builder = MainTrackBuilder::default()
         .with_effect(VolumeControlBuilder::new(decibels(MASTER)))
         .with_effect(
@@ -282,41 +335,20 @@ fn open(setup: Setup) -> Result<AudioManager<Backing>, Refusal> {
     })
 }
 
-/// kira's manager on the sound device: each of the device's settings in
-/// turn (`device::candidates`), a busy device asked again a few times
-/// first, with the device it plays on (`device::describe`). The error names
-/// every refusal.
-fn open_device() -> Result<(AudioManager<Backing>, String), String> {
-    let mut refusals = Vec::new();
-    for choice in device::candidates() {
-        for _ in 0..BUSY_TRIES {
-            match open(Setup::Device(choice.clone())) {
-                Ok(manager) => return Ok((manager, device::describe(&choice))),
-                Err(refusal) if refusal.busy => {
-                    std::thread::sleep(Duration::from_millis(BUSY_WAIT));
-                    refusals.push(refusal.message);
-                }
-                Err(refusal) => {
-                    refusals.push(refusal.message);
-                    break;
-                }
-            }
-        }
-    }
-    refusals.dedup();
-    Err(refusals.join("; "))
-}
-
 /// The view's sounds on the game's clock (ms): each plays when the clock
 /// reaches its time, and every voice is placed again for the listener as
 /// the clock moves.
 pub struct Mixer {
     manager: AudioManager<Backing>,
     output: Output,
-    /// The sound device it plays on and the stream it writes there
-    /// (`None` for the capture).
-    device: Option<String>,
+    /// The sound device it plays on and the stream it writes there (`None`
+    /// for the capture), and how many of its changes were read
+    /// (`device_changed`).
+    device: Option<Arc<Shared>>,
+    device_read: u64,
     listener: Listener,
+    /// Sounds are placed for headphones (`ears`).
+    headphones: bool,
     voices: Vec<Voice>,
     /// Sounds waiting for their time, in the order they were asked for.
     queue: Vec<(f64, Sound)>,
@@ -330,7 +362,7 @@ pub struct Mixer {
     /// each holder's.
     held: BTreeMap<String, (Clip, Vec<Holder>)>,
     /// The loops playing, by name.
-    loops: BTreeMap<String, StaticSoundHandle>,
+    loops: BTreeMap<String, Loops>,
     /// The beds held since the last `advance`, and those playing, by name.
     held_beds: BTreeMap<String, (Stream, Bed)>,
     beds: BTreeMap<String, Playing>,
@@ -339,20 +371,53 @@ pub struct Mixer {
     hushed: Option<f64>,
     /// Each part's track and its volume (1 as mixed).
     buses: BTreeMap<Bus, (TrackHandle, f32)>,
+    /// The track of the echo of the listener's room, how loud it is (none at
+    /// 0), what tells it the room, and what the world's sounds give to it.
+    echoes: SendTrackHandle,
+    echo: f32,
+    room: Arc<room::Told>,
+    feed: Arc<Feed>,
 }
 
 impl Mixer {
+    /// A mixer on `output`. A mixer on the sound device plays on the
+    /// system's default device, and moves to a new default device when the
+    /// player picks one or the device goes away. It starts even when no
+    /// device opens, and keeps trying until one does (`device`).
     pub fn new(output: Output) -> Result<Mixer, String> {
-        let (mut manager, device) = match output {
+        match output {
             Output::Device => {
-                let (manager, device) = open_device()?;
-                (manager, Some(device))
+                Mixer::on_setup(Setup::Device(Box::new(Devices), Timing::DEVICE), output)
             }
-            Output::Capture => (
-                open(Setup::Capture).map_err(|refusal| refusal.message)?,
-                None,
-            ),
+            Output::Capture => Mixer::on_setup(Setup::Capture, output),
+        }
+    }
+
+    /// A mixer on the default device of `host`, a made-up sound system.
+    #[cfg(feature = "probes")]
+    pub(crate) fn on_host(host: Box<dyn Host>, timing: Timing) -> Result<Mixer, String> {
+        Mixer::on_setup(Setup::Device(host, timing), Output::Device)
+    }
+
+    fn on_setup(setup: Setup, output: Output) -> Result<Mixer, String> {
+        let mut manager = open(setup)?;
+        let device = match manager.backend_mut() {
+            Backing::Device {
+                stream: Some(stream),
+                ..
+            } => Some(stream.shared()),
+            _ => None,
         };
+        let device_read = device.as_ref().map_or(0, |device| device.changes());
+        let room = room::Told::new();
+        let feed = Arc::new(Feed::default());
+        let echoes = manager
+            .add_send_track(
+                SendTrackBuilder::new()
+                    .volume(Decibels::SILENCE)
+                    .with_built_effect(Box::new(Echo::new(room.clone(), feed.clone()))),
+            )
+            .map_err(|error| error.to_string())?;
         let buses = Bus::ALL
             .into_iter()
             .map(|bus| {
@@ -366,7 +431,9 @@ impl Mixer {
             manager,
             output,
             device,
+            device_read,
             listener: Listener::default(),
+            headphones: false,
             voices: Vec::new(),
             queue: Vec::new(),
             clock: None,
@@ -378,6 +445,10 @@ impl Mixer {
             beds: BTreeMap::new(),
             hushed: None,
             buses,
+            echoes,
+            echo: 0.0,
+            room,
+            feed,
         })
     }
 
@@ -390,18 +461,116 @@ impl Mixer {
         }
     }
 
+    /// How loud the echo of the listener's room is, 1 as its kind says
+    /// (`KINDS`), glided to over 50 ms. At 0 there is none, and nothing in
+    /// the mix is made differently for it.
+    pub fn set_echo(&mut self, echo: f32) {
+        if self.echo == echo {
+            return;
+        }
+        self.echo = echo;
+        self.echoes.set_volume(decibels(echo), fade(50.0));
+    }
+
+    /// The kind of room the listener is in (`KINDS`, `DRY` for none that
+    /// echoes). What was made in the last room rings out there.
+    pub fn set_room(&mut self, kind: u8) {
+        self.room.room(kind);
+    }
+
+    /// The kind of room the listener is in.
+    pub fn room(&self) -> u8 {
+        self.room.kind()
+    }
+
+    /// How loud the room's echo is (`set_echo`).
+    pub fn echo(&self) -> f32 {
+        self.echo
+    }
+
+    /// Whether the world's sounds are placed for headphones from now on
+    /// (`ears`), or for speakers.
+    pub fn set_headphones(&mut self, headphones: bool) {
+        self.headphones = headphones;
+    }
+
+    pub fn headphones(&self) -> bool {
+        self.headphones
+    }
+
+    /// Whether the sound device says that it is headphones. Many do not say
+    /// so, such as any in the socket of a sound card.
+    pub fn on_headphones(&self) -> bool {
+        (self.device.as_ref()).is_some_and(|device| device.headphones())
+    }
+
     fn track(&mut self, bus: Bus) -> &mut TrackHandle {
         &mut self.buses.get_mut(&bus).expect("every bus has a track").0
+    }
+
+    /// How much of a sound of the world in `bus` goes into the room's echo:
+    /// as loud as its part of the mix, and nothing while there is no echo.
+    fn echoed(&self, bus: Bus) -> f32 {
+        if self.echo == 0.0 {
+            return 0.0;
+        }
+        echoing(bus) * self.buses.get(&bus).map_or(1.0, |(_, volume)| *volume)
+    }
+
+    /// The sounds playing that a wall can come before: those with a place in
+    /// the world (`spatial::placed`), within earshot.
+    pub fn hideable(&self) -> impl Iterator<Item = Hideable> {
+        self.voices
+            .iter()
+            .filter(|voice| {
+                !voice.interface
+                    && spatial::placed(&self.listener, &voice.emitter)
+                    && spatial::volume(&self.listener, &voice.emitter) > 0.0
+            })
+            .map(|voice| Hideable {
+                id: voice.started,
+                emitter: voice.emitter,
+                follows: voice.follows,
+                core: voice.core,
+                wall: voice.wall,
+                heard_at: voice.heard_at,
+            })
+    }
+
+    /// How much of the sound `id` (`hideable`) a wall hides from now on.
+    pub fn set_wall(&mut self, id: u64, wall: f32) {
+        if let Some(voice) = self.voices.iter_mut().find(|voice| voice.started == id) {
+            voice.wall = wall;
+        }
+    }
+
+    /// Where the sound `id` is heard from now on (units), if not where it is.
+    pub fn set_heard_at(&mut self, id: u64, at: Option<Vec3>) {
+        if let Some(voice) = self.voices.iter_mut().find(|voice| voice.started == id) {
+            voice.heard_at = at;
+        }
     }
 
     pub fn output(&self) -> Output {
         self.output
     }
 
-    /// The sound device it plays on and the stream it writes there, for
-    /// the log (`None` for the capture).
-    pub fn device(&self) -> Option<&str> {
-        self.device.as_deref()
+    /// The sound device it plays on and the stream it writes there, or why
+    /// no device is open, for the log (`None` for the capture).
+    pub fn device(&self) -> Option<String> {
+        self.device.as_ref().map(|device| device.described())
+    }
+
+    /// The sound device it plays on now, once each time that changed since
+    /// the mixer opened or since the last call: a new default device, the
+    /// same device opened again, or no device. `None` when nothing changed.
+    pub fn device_changed(&mut self) -> Option<String> {
+        let device = self.device.as_ref()?;
+        let changes = device.changes();
+        (changes != self.device_read).then(|| {
+            self.device_read = changes;
+            device.described()
+        })
     }
 
     /// The clock (ms), once it runs.
@@ -411,7 +580,8 @@ impl Mixer {
 
     /// Sounds playing, and loops.
     pub fn voices(&self) -> (usize, usize) {
-        (self.voices.len(), self.loops.len())
+        let loops = self.loops.values().map(BTreeMap::len).sum();
+        (self.voices.len(), loops)
     }
 
     /// The beds playing (not those played to their end), by name.
@@ -459,10 +629,12 @@ impl Mixer {
 
     /// Keeps the loop `name` (`clip`) playing at `at` until the next
     /// `advance`. Loops are held afresh for every advance, as the game makes
-    /// them every frame; the holders of one name play as one sound, each
-    /// ear's gains summed (at most full), at the first holder's speed, in
-    /// step with the clock wherever it starts. A loop is never its holder's
-    /// own, so never unplaced.
+    /// them every frame. Each holder has a sound of its own, up to `MOST_OWN`
+    /// of them. Those past that play as one sound for each name, each ear's
+    /// gains summed (at most full), at the first holder's speed. All of one
+    /// name are together no louder in an ear than one at full volume. A sound
+    /// is in step with the clock wherever it starts. A loop is never its
+    /// holder's own, so never unplaced.
     pub fn hold(&mut self, name: &str, clip: &Clip, at: Holder) {
         self.held
             .entry(name.to_string())
@@ -492,7 +664,8 @@ impl Mixer {
             (true, None) => {
                 self.hushed = Some(clock);
                 let handles = self.voices.iter_mut().filter_map(Voice::world);
-                for handle in handles.chain(self.loops.values_mut()) {
+                let loops = self.loops.values_mut().flat_map(BTreeMap::values_mut);
+                for handle in handles.chain(loops.map(|held| &mut held.handle)) {
                     handle.pause(Tween::default());
                 }
             }
@@ -502,7 +675,8 @@ impl Mixer {
                     *at += clock - since;
                 }
                 let handles = self.voices.iter_mut().filter_map(Voice::world);
-                for handle in handles.chain(self.loops.values_mut()) {
+                let loops = self.loops.values_mut().flat_map(BTreeMap::values_mut);
+                for handle in handles.chain(loops.map(|held| &mut held.handle)) {
                     handle.resume(Tween::default());
                 }
             }
@@ -519,6 +693,20 @@ impl Mixer {
             .retain(|(_, sound)| !theirs(&sound.emitter, sound.channel));
         self.voices.retain_mut(|voice| {
             let stop = theirs(&voice.emitter, voice.channel);
+            if stop {
+                voice.handle.stop(Tween::default());
+            }
+            !stop
+        });
+    }
+
+    /// Stops every sound in `channel` now, whoever's it is, and any waiting
+    /// to start there: the barks' voices when a conversation's line
+    /// begins.
+    pub fn stop_channel(&mut self, channel: Channel) {
+        self.queue.retain(|(_, sound)| sound.channel != channel);
+        self.voices.retain_mut(|voice| {
+            let stop = voice.channel == channel;
             if stop {
                 voice.handle.stop(Tween::default());
             }
@@ -544,7 +732,8 @@ impl Mixer {
     }
 
     /// Stops every active voice, loop and bed and clears queued audio and the
-    /// clock so the live device stream can be reused across session switches.
+    /// clock, and puts the room's echo out, so the live device stream can be
+    /// reused across session switches.
     pub fn reset(&mut self) {
         self.queue.clear();
         self.held.clear();
@@ -552,14 +741,15 @@ impl Mixer {
         for mut voice in self.voices.drain(..) {
             voice.handle.stop(Tween::default());
         }
-        for (_, mut handle) in std::mem::take(&mut self.loops) {
-            handle.stop(Tween::default());
+        for held in std::mem::take(&mut self.loops).values_mut() {
+            silence(held, Tween::default());
         }
         for (_, playing) in std::mem::take(&mut self.beds) {
             playing.handle.stop(Tween::default());
         }
         self.clock = None;
         self.hushed = None;
+        self.room.put_out();
     }
 
     /// Moves the clock to `ms`: the sounds due start at their times, and
@@ -593,50 +783,187 @@ impl Mixer {
         mixed
     }
 
+    /// How a sound of `emitter`'s reaches each ear, and where from for two
+    /// ears. With headphones both get it alike, and `ears` does the rest.
+    fn placed(&self, emitter: &Emitter) -> ((f32, f32), Option<Vec3>) {
+        let ears = spatial::gains(&self.listener, emitter);
+        let from = (self.headphones)
+            .then(|| spatial::from(&self.listener, emitter))
+            .flatten();
+        if from.is_none() || ears == (0.0, 0.0) {
+            return (ears, from);
+        }
+        let volume = spatial::EAR_SHARE * spatial::volume(&self.listener, emitter);
+        ((volume, volume), from)
+    }
+
     /// The loops held since the last advance play, placed; the others stop.
     fn keep_loops(&mut self) {
-        let held = std::mem::take(&mut self.held);
-        let clock = self.clock.expect("set by advance") / 1000.0;
-        self.loops.retain(|name, handle| {
-            let kept = held.contains_key(name);
-            if !kept {
-                handle.stop(Tween::default());
+        let mut held: Vec<(String, Clip, Vec<Heard>)> = (std::mem::take(&mut self.held))
+            .into_iter()
+            .map(|(name, (clip, holders))| {
+                let heard = holders.iter().map(|holder| self.heard(holder)).collect();
+                (name, clip, heard)
+            })
+            .collect();
+        let mut loops = std::mem::take(&mut self.loops);
+        self.own_loops(&mut held, &loops);
+        for (name, playing) in &mut loops {
+            if !held.iter().any(|(held, ..)| held == name) {
+                silence(playing, Tween::default());
             }
-            kept
-        });
-        for (name, (clip, places)) in held {
-            let (left, right) = places
-                .iter()
-                .map(|&(at, falloff, gain, _)| {
-                    let emitter = Emitter {
-                        at,
-                        entity: None,
-                        falloff,
-                    };
-                    let (left, right) = spatial::gains(&self.listener, &emitter);
-                    (left * gain, right * gain)
-                })
-                .fold((0.0f32, 0.0f32), |(l, r), (left, right)| {
-                    (l + left, r + right)
-                });
-            let (volume, panning) = stereo(left.min(1.0), right.min(1.0));
-            let rate = places.first().map_or(1.0, |&(.., rate)| rate);
-            if let Some(handle) = self.loops.get_mut(&name) {
-                handle.set_volume(volume, Tween::default());
-                handle.set_panning(panning, Tween::default());
-                handle.set_playback_rate(PlaybackRate(rate), Tween::default());
+        }
+        for (name, clip, mut heard) in held {
+            let playing = loops.entry(name).or_default();
+            // A loop with one holder goes on, whoever that is now.
+            if let [only] = &heard[..]
+                && playing.len() == 1
+                && let Some((_, sound)) = playing.pop_first()
+            {
+                playing.insert(only.id, sound);
+            }
+            // All of them are no louder in an ear than one at full volume.
+            let ear = |of: fn(&Heard) -> f32| {
+                let all = heard.iter().map(|heard| of(heard) * of(heard)).sum::<f32>();
+                all.sqrt().max(1.0)
+            };
+            let most = (ear(|heard| heard.ears.0), ear(|heard| heard.ears.1));
+            for heard in &mut heard {
+                heard.ears = (heard.ears.0 / most.0, heard.ears.1 / most.1);
+            }
+            playing.retain(|id, sound| {
+                let kept = heard.iter().any(|heard| heard.id == *id);
+                if !kept {
+                    // Its holder may only have lost its own sound.
+                    let fades = !heard.is_empty();
+                    (sound.handle).stop(if fades {
+                        fade(CHANGE)
+                    } else {
+                        Tween::default()
+                    });
+                }
+                kept
+            });
+            for heard in heard {
+                self.keep_loop(&clip, playing, heard);
+            }
+        }
+        loops.retain(|_, playing| !playing.is_empty());
+        self.loops = loops;
+    }
+
+    /// How `holder`'s loop is heard as a sound of its own.
+    fn heard(&self, holder: &Holder) -> Heard {
+        let emitter = Emitter {
+            at: holder.heard_at.unwrap_or(holder.at),
+            entity: None,
+            falloff: holder.falloff,
+        };
+        let way = Way {
+            volume: spatial::volume(&self.listener, &emitter),
+            wall: holder.wall,
+        };
+        let (ears, from) = self.placed(&emitter);
+        let speakers = spatial::gains(&self.listener, &emitter);
+        let gain = holder.gain * way.through();
+        Heard {
+            id: Some(holder.id),
+            ears: (ears.0 * gain, ears.1 * gain),
+            speakers: (speakers.0 * gain, speakers.1 * gain),
+            ways: vec![(way, (ears.0 + ears.1) * gain)],
+            from,
+            rate: holder.rate,
+        }
+    }
+
+    /// Leaves a sound of their own to `MOST_OWN` of the holders of loops that
+    /// several hold, the loudest, and adds the others of each loop up.
+    fn own_loops(
+        &self,
+        held: &mut [(String, Clip, Vec<Heard>)],
+        playing: &BTreeMap<String, Loops>,
+    ) {
+        let mut loudest: Vec<(f32, usize, Option<u64>)> = Vec::new();
+        for (at, (name, _, heard)) in held.iter_mut().enumerate() {
+            if heard.len() < 2 {
                 continue;
             }
-            let data = clip
-                .0
-                .loop_region(..)
-                .start_position(clock % clip.seconds().max(f64::EPSILON))
-                .volume(volume)
-                .panning(panning)
-                .playback_rate(PlaybackRate(rate));
-            if let Ok(handle) = self.track(Bus::Effects).play(data) {
-                self.loops.insert(name, handle);
+            heard.retain(|heard| heard.loud() > 0.0);
+            let owns = |id| {
+                playing
+                    .get(name)
+                    .is_some_and(|sounds| sounds.contains_key(&id))
+            };
+            loudest.extend(heard.iter().map(|heard| {
+                let keeps = if owns(heard.id) { KEEPS } else { 1.0 };
+                (heard.loud() * keeps, at, heard.id)
+            }));
+        }
+        if loudest.len() <= MOST_OWN {
+            return;
+        }
+        loudest.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, at, id) in loudest.split_off(MOST_OWN) {
+            let heard = &mut held[at].2;
+            let Some(place) = heard.iter().position(|heard| heard.id == id) else {
+                continue;
+            };
+            let one = heard.remove(place);
+            match heard.iter_mut().find(|heard| heard.id.is_none()) {
+                Some(rest) => {
+                    rest.ears.0 = (rest.ears.0 + one.speakers.0).min(1.0);
+                    rest.ears.1 = (rest.ears.1 + one.speakers.1).min(1.0);
+                    rest.ways.extend(one.ways);
+                }
+                // Several places are no one place for two ears. Such a sound
+                // is placed as for speakers.
+                None => heard.push(Heard {
+                    id: None,
+                    ears: one.speakers,
+                    from: None,
+                    ..one
+                }),
             }
+        }
+    }
+
+    /// Starts or places one of the sounds that play the loop `clip`.
+    fn keep_loop(&mut self, clip: &Clip, playing: &mut Loops, heard: Heard) {
+        let echoed = self.echoed(Bus::Effects);
+        let (volume, panning) = stereo(heard.ears.0, heard.ears.1);
+        let rate = PlaybackRate(heard.rate);
+        if let Some(Loop { handle, told, .. }) = playing.get_mut(&heard.id) {
+            told.set_mean(heard.ways.into_iter(), echoed);
+            told.face(heard.from);
+            handle.set_volume(volume, Tween::default());
+            handle.set_panning(panning, Tween::default());
+            handle.set_playback_rate(rate, Tween::default());
+            return;
+        }
+        let turn = (0..)
+            .find(|turn| playing.values().all(|other| other.turn != *turn))
+            .unwrap_or(0);
+        let clock = self.clock.expect("set by advance") / 1000.0;
+        let seconds = clip.seconds();
+        let along = clock + f64::from(turn) * APART * seconds;
+        let mut data = (clip.0)
+            .loop_region(..)
+            .start_position(along % seconds.max(f64::EPSILON))
+            .volume(volume)
+            .panning(panning)
+            .playback_rate(rate);
+        if !playing.is_empty() {
+            data = data.fade_in_tween(fade(CHANGE));
+        }
+        let told = Told::new(Way::OPEN, echoed, heard.from);
+        told.set_mean(heard.ways.into_iter(), echoed);
+        let sent = Sent {
+            data,
+            told: told.clone(),
+            feed: self.feed.clone(),
+        };
+        if let Ok(handle) = self.track(Bus::Effects).play(sent) {
+            playing.insert(heard.id, Loop { handle, told, turn });
         }
     }
 
@@ -651,26 +978,82 @@ impl Mixer {
             kept
         });
         for (name, (stream, bed)) in held {
+            let echoed = self.echoed(bed.bus);
+            let (share, panning, from) = self.beside(&bed);
+            let volume = bed.gain * bed.way.map_or(1.0, Way::loud) * share;
             if let Some(playing) = self.beds.get_mut(&name) {
-                if playing.bed.gain != bed.gain {
-                    playing
-                        .handle
-                        .set_volume(decibels(bed.gain), fade(bed.fade));
+                if playing.volume != volume {
+                    playing.volume = volume;
+                    // Only its way changed: the listener moved.
+                    let glide = if playing.bed.gain == bed.gain {
+                        10.0
+                    } else {
+                        bed.fade
+                    };
+                    (playing.handle).set_volume(decibels(volume), fade(glide));
+                }
+                if playing.panning != panning {
+                    playing.panning = panning;
+                    playing.handle.set_panning(panning, Tween::default());
+                }
+                if let (Some(told), Some(way)) = (&playing.told, bed.way) {
+                    told.set(way, echoed);
+                    told.face(from);
                 }
                 playing.bed = bed;
                 continue;
             }
             let data = BedData {
                 stream,
-                volume: decibels(bed.gain),
+                volume: decibels(volume),
+                panning,
                 fade_in: fade(bed.fade),
                 looping: bed.looping,
                 inline: self.output == Output::Capture,
             };
-            if let Ok(handle) = self.track(bed.bus).play(data) {
-                self.beds.insert(name, Playing { handle, bed });
+            let told = bed.way.map(|way| Told::new(way, echoed, from));
+            let played = match &told {
+                Some(told) => {
+                    let sent = Sent {
+                        data,
+                        told: told.clone(),
+                        feed: self.feed.clone(),
+                    };
+                    self.track(bed.bus).play(sent)
+                }
+                None => self.track(bed.bus).play(data),
+            };
+            if let Ok(handle) = played {
+                let playing = Playing {
+                    handle,
+                    bed,
+                    volume,
+                    panning,
+                    told,
+                };
+                self.beds.insert(name, playing);
             }
         }
+    }
+
+    /// How loud a bed is for the side it is heard from, 1 as in both ears
+    /// alike, which side that is, and where from for two ears.
+    fn beside(&self, bed: &Bed) -> (f32, Panning, Option<Vec3>) {
+        let Some(at) = bed.at else {
+            return (1.0, Panning::CENTER, None);
+        };
+        let emitter = Emitter {
+            at,
+            entity: None,
+            falloff: Falloff::Range {
+                near: f32::INFINITY,
+                far: f32::INFINITY,
+                placed: true,
+            },
+        };
+        let ((left, right), from) = self.placed(&emitter);
+        let loud = ((left * left + right * right) / 2.0).sqrt();
+        (loud / spatial::EAR_SHARE, stereo(left, right).1, from)
     }
 
     fn render_to(&mut self, ms: f64, mixed: &mut Vec<f32>) {
@@ -710,24 +1093,41 @@ impl Mixer {
     }
 
     fn start(&mut self, sound: Sound, interface: bool) {
-        let (left, right) = spatial::gains(&self.listener, &sound.emitter);
+        let emitter = heard_from(sound.emitter, sound.heard_at);
+        let ((left, right), from) = self.placed(&emitter);
         if left == 0.0 && right == 0.0 {
             self.unheard += 1;
             return;
         }
+        // Sounds played to their end give their places back first. While a
+        // pause lasts nothing else takes them out, so a menu's sounds
+        // filled every place and took paused sounds' places.
+        self.voices
+            .retain(|voice| voice.handle.state() != PlaybackState::Stopped);
         let own = sound.emitter.entity.is_some() && sound.emitter.entity == self.listener.entity;
         let taken = self.voices.iter().position(|voice| {
             sound.channel.cuts_off(voice.channel)
                 && (sound.channel.is_global() || voice.emitter.entity == sound.emitter.entity)
         });
-        let freed =
-            taken.or_else(|| (self.voices.len() >= MOST_VOICES).then(|| self.oldest(own))?);
+        let freed = taken
+            .or_else(|| (self.voices.len() >= MOST_VOICES).then(|| self.oldest(own, interface))?);
         if let Some(at) = freed {
             self.voices.swap_remove(at).handle.stop(Tween::default());
         } else if self.voices.len() >= MOST_VOICES {
             return;
         }
-        let (volume, panning) = stereo(left * sound.gain, right * sound.gain);
+        let bus = if sound.channel.is_voice() {
+            Bus::Voice
+        } else {
+            Bus::Effects
+        };
+        let way = Way {
+            volume: spatial::volume(&self.listener, &emitter),
+            wall: sound.wall,
+        };
+        let told = (!interface).then(|| Told::new(way, self.echoed(bus), from));
+        let gain = sound.gain * if interface { 1.0 } else { way.through() };
+        let (volume, panning) = stereo(left * gain, right * gain);
         let data = sound
             .clip
             .0
@@ -735,11 +1135,18 @@ impl Mixer {
             .volume(volume)
             .panning(panning)
             .playback_rate(PlaybackRate(sound.rate));
-        let bus = match sound.channel {
-            Channel::Voice => Bus::Voice,
-            _ => Bus::Effects,
+        let played = match &told {
+            Some(told) => {
+                let sent = Sent {
+                    data,
+                    told: told.clone(),
+                    feed: self.feed.clone(),
+                };
+                self.track(bus).play(sent)
+            }
+            None => self.track(bus).play(data),
         };
-        let Ok(handle) = self.track(bus).play(data) else {
+        let Ok(handle) = played else {
             return;
         };
         self.started += 1;
@@ -751,15 +1158,22 @@ impl Mixer {
             gain: sound.gain,
             started: self.started,
             interface,
+            wall: sound.wall,
+            heard_at: sound.heard_at,
+            core: sound.core,
+            told,
         });
     }
 
     /// The voice that gives way to a new one: the oldest, but never the
-    /// listener's own for another's.
-    fn oldest(&self, own: bool) -> Option<usize> {
+    /// listener's own for another's, and never an interface sound for a
+    /// sound of the world (`interface` is whether the new one is one), so
+    /// a fight's sounds do not cut a menu's click short.
+    fn oldest(&self, own: bool, interface: bool) -> Option<usize> {
         self.voices
             .iter()
             .enumerate()
+            .filter(|(_, voice)| interface || !voice.interface)
             .filter(|(_, voice)| {
                 own || voice.emitter.entity.is_none()
                     || voice.emitter.entity != self.listener.entity
@@ -772,20 +1186,63 @@ impl Mixer {
     /// gone silent (out of earshot, but not a voice's) stops.
     fn respatialize(&mut self) {
         let listener = self.listener;
-        self.voices.retain_mut(|voice| {
+        let (voices, effects) = (self.echoed(Bus::Voice), self.echoed(Bus::Effects));
+        let mut playing = std::mem::take(&mut self.voices);
+        playing.retain_mut(|voice| {
             if voice.handle.state() == PlaybackState::Stopped {
                 return false;
             }
-            let (left, right) = spatial::gains(&listener, &voice.emitter);
-            if left == 0.0 && right == 0.0 && voice.channel != Channel::Voice {
+            // Nobody says how these are heard any more (`hideable`), so what was
+            // said last does not count.
+            if !spatial::placed(&listener, &voice.emitter) {
+                (voice.wall, voice.heard_at) = (0.0, None);
+            } else if spatial::volume(&listener, &voice.emitter) == 0.0 {
+                voice.heard_at = None;
+            }
+            let emitter = heard_from(voice.emitter, voice.heard_at);
+            let ((left, right), from) = self.placed(&emitter);
+            if left == 0.0 && right == 0.0 && !voice.channel.is_voice() {
                 voice.handle.stop(Tween::default());
                 return false;
             }
-            let (volume, panning) = stereo(left * voice.gain, right * voice.gain);
+            let mut gain = voice.gain;
+            if let Some(told) = &voice.told {
+                let way = Way {
+                    volume: spatial::volume(&listener, &emitter),
+                    wall: voice.wall,
+                };
+                gain *= way.through();
+                told.set(
+                    way,
+                    if voice.channel.is_voice() {
+                        voices
+                    } else {
+                        effects
+                    },
+                );
+                told.face(from);
+            }
+            let (volume, panning) = stereo(left * gain, right * gain);
             voice.handle.set_volume(volume, Tween::default());
             voice.handle.set_panning(panning, Tween::default());
             true
         });
+        self.voices = playing;
+    }
+}
+
+/// `emitter` where it is heard, if that is another place than its own.
+fn heard_from(emitter: Emitter, at: Option<Vec3>) -> Emitter {
+    Emitter {
+        at: at.unwrap_or(emitter.at),
+        ..emitter
+    }
+}
+
+/// Stops each of a loop's sounds.
+fn silence(playing: &mut Loops, tween: Tween) {
+    for sound in std::mem::take(playing).values_mut() {
+        sound.handle.stop(tween);
     }
 }
 

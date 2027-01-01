@@ -28,7 +28,7 @@
 //! (`docs/modding-sdk/`), the AI agent instruction files (`docs/skills/` and
 //! `skills/`), a README, and the licence notices (including the MIT copyright
 //! and permission notice for the embedded `line-md` marker icons from
-//! `crates/studio/icons/LICENSE.md`). That `kjk` is built as the player's is,
+//! `crates/kjk_studio/icons/LICENSE.md`). That `kjk` is built as the player's is,
 //! with the four verbs Studio runs added (`editor_tools`: `detail-bake`,
 //! `collision audit`, `try-script` and `try-conversation`), so a release's
 //! Studio plays, bakes, audits and tries as a build from source does. Both
@@ -105,6 +105,94 @@ itself. Every change is listed and can be undone, the save is checked
 before it is written, and the save as it was is kept beside it
 (<id>.backup-<time>). On the Steam Deck it runs in Desktop Mode.
 
+Importing a save of the original games
+--------------------------------------
+The save editor can turn a save of the original KOTOR or KOTOR 2 into a
+kjk save, so you can go on from where you are. It only reads your
+original save and never changes it.
+
+1. Open the save editor and press \"Import a KOTOR save…\". The button
+   is at the top of the list of kjk saves, beside \"Choose folder…\".
+2. A window opens. On its left it lists the saves of KOTOR and KOTOR 2
+   that the editor found on this computer, newest first. Each row shows
+   the save's picture, its name, the game, the area and the time played.
+   If your save is not in the list, press \"Choose folder…\" or
+   \"Choose .zip…\" above the list. Then pick the save's own
+   folder, such as \"000002 - Game1\", a folder that contains saves, or
+   a .zip file that contains a save.
+3. Pick a save and press Check. The editor reads the whole save and shows
+   a report in four groups. \"Brought over as it was\" lists what comes
+   over unchanged. \"Brought over with a difference\" lists what comes
+   over changed, and how. \"Not brought over\" lists what is lost. \"Mods\"
+   compares the mods of the game that made the save with the mods of
+   kjk's install. A line that starts with \"!\" is a warning. Check
+   changes nothing. \"Copy the report\" copies the report's text.
+4. Press Import. The editor builds the new save and checks it before it
+   writes anything. The new save has the original save's name with
+   \"(from KOTOR)\" or \"(from KOTOR 2)\" after it. The editor writes it
+   into kjk's saves folder and opens it. You can load it in kjk like any
+   other save.
+
+The import brings over these things:
+  - your character and your companions, with their classes, levels, XP,
+    skills, feats, Force powers, equipment, looks and portraits
+  - the party, your credits and your items
+  - the journal, and the story's progress, which the game keeps in its
+    global variables
+  - the explored part of each area's map
+  - each area your party has visited as you left it: opened doors,
+    defeated enemies, emptied containers, the stock of each store and
+    the objects that the game's scripts made
+  - your party's place in the area it is in
+
+These things do not come over:
+  - scripted events that were waiting to happen. A timed event, such as
+    a wave of reinforcements, may not happen. Save in a quiet place
+    before you import to avoid this.
+  - Force powers, stims and other effects that were still running
+  - items that lay on the floor
+  - the pazaak side deck, the swoop race records, the message log, the
+    conversation log, and the game's date and time
+  - wounds and new places of creatures in the areas your party has left.
+    Those creatures are back at their places with full health when your
+    party returns.
+
+A few things come over with a difference. In kjk every companion has the
+same XP as your character, while in the original game a companion has
+less. A save made in combat brings the enemies back to their places, on
+full alert.
+
+Mods. kjk's install can have mods too, from the game's folder or from the
+Steam Workshop. The report compares the mods of the game that made your
+save with the mods of kjk's install.
+  - When the game that made your save had a mod that kjk's install does
+    not have, the import goes ahead. The report names the mod and lists
+    what is left out. To keep everything, install the mod into the game
+    folder kjk uses, or subscribe to it on the Steam Workshop, then import
+    the save again.
+  - When your party stands in an area that only a mod adds, the import is
+    refused. M4-78 from the M4-78 Enhancement Project is one such area.
+    Install the mod for kjk, then import the save again.
+  - A KOTOR 2 save from a game without mods can be imported into kjk with
+    The Sith Lords Restored Content Mod (TSLRCM), but the report warns you
+    first. TSLRCM's own readme says that saves made without it do not
+    work with it. What TSLRCM adds or changes before your save's point in
+    the story will not happen.
+
+When a check fails, nothing is written. Copy the report and post it in
+the bug reports on kjk's Discord, so kjk can learn to import that save.
+
+The import also runs from the command line, without a window:
+  kjk-save-editor --import \"<save folder or .zip>\" [--saves <folder>] [--check] [--report <file>]
+  --saves <folder>   writes the new save into this kjk saves folder
+                     instead of kjk's own
+  --check            builds and checks the new save, prints the report,
+                     and writes nothing
+  --report <file>    also writes the report into this file
+The exit code is 0 when the import succeeded, 1 when it was refused or a
+check failed, and 2 when the command line is wrong. On macOS the program
+is kjk Save Editor.app/Contents/MacOS/kjk-save-editor.
+
 Movies need ffmpeg on the PATH; without it they are skipped.
 
 Co-op: friends join by the host's address, as on a LAN; over the internet
@@ -156,8 +244,8 @@ macOS:    the apps are not signed by a known developer, so macOS refuses
 Starting kjk-studio without arguments opens the project and level picker.
 Studio finds your games and uses the same settings as kjk.
 
-Mod folders and export
-----------------------
+Mod folders
+-----------
 Every kjk Studio project is a standard kjk mod folder with a mod.toml
 manifest (engine_api = \"0.4\"). You can keep a project in any folder you
 choose. By default, new projects are created in:
@@ -167,13 +255,13 @@ choose. By default, new projects are created in:
 
 Editor-only settings stay in .kjk-studio/ inside the mod folder, and
 computer-specific files (test-play saves, temporary profiles, key
-bindings, and recovery copies) stay under kjk's studio folder. When you
-are ready to share a mod, use Studio's Export action or run
-`kjk mod pack` to build a .kjkmod archive.
+bindings, and recovery copies) stay under kjk's studio folder. To share a
+mod, send its folder or a zip file of it. Other players add it in the mod
+manager.
 
-kjk Studio exports kjk mods (.kjkmod archives) only. It does not export
-mods for the original Star Wars: Knights of the Old Republic or Knights
-of the Old Republic II games.
+The mods of kjk Studio work in kjk only. Studio does not export mods for
+the original Star Wars: Knights of the Old Republic or Knights of the Old
+Republic II programs.
 
 Importing projects from kjk-editor 0.20.x
 -----------------------------------------
@@ -200,10 +288,11 @@ const LEGAL_README_STUDIO: &str = "
 Star Wars, Knights of the Old Republic and Jedi Academy are trademarks of
 their respective owners; kjk is not affiliated with or endorsed by
 them. kjk and kjk Studio are MIT licensed (LICENSE.txt). NOTICE.txt
-credits the reference projects and includes the MIT licence notice for
-the embedded line-md marker icons. THIRD-PARTY-LICENSES.html lists the
-libraries kjk is built from, and THIRD-PARTY-LICENSES-studio.html lists
-kjk Studio's.
+credits the reference projects. It includes the MIT licence notice for
+the embedded line-md marker icons, and the SIL Open Font License of the
+embedded fonts Geist, Geist Mono and Jost. THIRD-PARTY-LICENSES.html
+lists the libraries kjk is built from, and
+THIRD-PARTY-LICENSES-studio.html lists kjk Studio's.
 ";
 
 /// `LEGAL_README` in a package with NVIDIA's files, which LICENSE does not
@@ -275,17 +364,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // The SDK's folder, checked before a build that would need it.
     let dlss_sdk = dlss.then(Dlss::from_env).transpose()?;
-    // Every package has FSR (the `fsr` feature), which needs no SDK.
+    // Every package has FSR (the `fsr` feature), which needs no SDK, and
+    // join-code STUN hole-punching (`relay`).
     let kjk_features: &[&str] = if studio {
         &[
             "--no-default-features",
             "--features",
-            "wasm-mods,editor_tools,fsr",
+            "wasm-mods,combat-action,combat-rtwp,editor_tools,fsr,relay",
         ]
     } else if dlss {
-        &["--no-default-features", "--features", "wasm-mods,dlss,fsr"]
+        &[
+            "--no-default-features",
+            "--features",
+            "wasm-mods,combat-action,combat-rtwp,dlss,fsr,relay",
+        ]
     } else {
-        &["--no-default-features", "--features", "wasm-mods,fsr"]
+        &[
+            "--no-default-features",
+            "--features",
+            "wasm-mods,combat-action,combat-rtwp,fsr,relay",
+        ]
     };
     // Each program of the package and the features it is built (and its
     // licences read) with: kjk and the save editor in the player's package,
@@ -389,6 +487,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         write(&stage.join("README.txt"), &readme)?;
         copy(&root.join("LICENSE"), &stage.join("LICENSE.txt"))?;
         copy(&root.join("NOTICE"), &stage.join("NOTICE.txt"))?;
+        copy_folder(&root.join(MOD_SKILL), &stage.join(MOD_SKILL))?;
     }
     for ((program, _), (mut writing, page)) in programs.into_iter().zip(licences) {
         let status = writing
@@ -531,8 +630,26 @@ const SDK_DOCS: &str = "docs/modding-sdk";
 const DOCS_SKILLS: &str = "docs/skills";
 /// The AI agent instruction files staged inside the kjk Studio package.
 const AGENT_SKILLS: &str = "skills";
+/// The skill that teaches an AI to manage the player's mods. The player
+/// package has it too, because `kjk mod mcp` is part of the player's kjk.
+const MOD_SKILL: &str = "skills/kjk-mods";
 /// Licence file for the `line-md` marker icons embedded in `kjk-studio`.
-const STUDIO_ICON_LICENSE: &str = "crates/studio/icons/LICENSE.md";
+const STUDIO_ICON_LICENSE: &str = "crates/kjk_studio/icons/LICENSE.md";
+/// The fonts embedded in `kjk-studio`: the name, the copyright, and the file
+/// with the text of the SIL Open Font License. Jost's file has no copyright
+/// line of its own.
+const STUDIO_FONTS: [(&str, &str, &str); 2] = [
+    (
+        "Geist and Geist Mono",
+        "Copyright 2026 The Geist Project Authors (https://github.com/vercel/geist-font)",
+        "crates/kjk_studio/fonts/OFL-Geist.txt",
+    ),
+    (
+        "Jost",
+        "Copyright 2019 indestructible type* (https://github.com/indestructible-type)",
+        "crates/kjk_studio/fonts/OFL-Jost.txt",
+    ),
+];
 
 /// Returns the archive stem for either the player package or the Studio package.
 ///
@@ -553,17 +670,42 @@ pub fn studio_readme() -> String {
     format!("{STUDIO_README}{LEGAL_README_STUDIO}")
 }
 
+/// The text of a licence file of the repository, with Unix line ends.
+fn licence_text(root: &Path, file: &str) -> Result<String, String> {
+    let path = root.join(file);
+    std::fs::read_to_string(&path)
+        .map(|text| text.replace("\r\n", "\n"))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The part of `NOTICE.txt` about the fonts in `kjk-studio` ([`STUDIO_FONTS`]).
+fn studio_fonts_notice(root: &Path) -> Result<String, String> {
+    let mut notice = "\nkjk Studio fonts\n\
+                      ----------------\n\
+                      These fonts are in kjk-studio (crates/kjk_studio/fonts), under the SIL\n\
+                      Open Font License 1.1.\n"
+        .to_string();
+    for (name, copyright, file) in STUDIO_FONTS {
+        let licence = licence_text(root, file)?;
+        // The copyright stands above the licence once.
+        let licence = licence.trim().trim_start_matches(copyright).trim_start();
+        if !licence.to_uppercase().contains("SIL OPEN FONT LICENSE") {
+            return Err(format!("dist: {file} is not the SIL Open Font License"));
+        }
+        notice += &format!("\n{name}\n{copyright}\n\n{licence}\n");
+    }
+    Ok(notice)
+}
+
 /// Builds `NOTICE.txt` for a kjk Studio package by combining the repository's
 /// `NOTICE` with the verbatim MIT copyright and permission notice for the
-/// embedded `line-md` marker icons from `crates/studio/icons/LICENSE.md`.
+/// embedded `line-md` marker icons from `crates/kjk_studio/icons/LICENSE.md`,
+/// and with the licences of the embedded fonts.
 pub fn studio_notice(root: &Path) -> Result<String, String> {
     let notice_path = root.join("NOTICE");
     let mut notice = std::fs::read_to_string(&notice_path)
         .map_err(|error| format!("{}: {error}", notice_path.display()))?;
-    let icon_license_path = root.join(STUDIO_ICON_LICENSE);
-    let icon_license = std::fs::read_to_string(&icon_license_path)
-        .map_err(|error| format!("{}: {error}", icon_license_path.display()))?
-        .replace("\r\n", "\n");
+    let icon_license = licence_text(root, STUDIO_ICON_LICENSE)?;
     let mit_block = icon_license
         .split_once("\n---\n")
         .map(|(_, rest)| rest.trim())
@@ -573,8 +715,8 @@ pub fn studio_notice(root: &Path) -> Result<String, String> {
         })
         .ok_or_else(|| {
             format!(
-                "dist: {} does not contain the expected line-md MIT permission notice",
-                icon_license_path.display()
+                "dist: {STUDIO_ICON_LICENSE} does not contain the expected line-md MIT permission \
+                 notice"
             )
         })?;
     if !(notice.contains("Vjacheslav Trushkin")
@@ -586,7 +728,7 @@ pub fn studio_notice(root: &Path) -> Result<String, String> {
         notice.push_str(
             "\nkjk Studio icons\n\
              ----------------\n\
-             The marker icons embedded in kjk-studio (crates/studio/icons) are from\n\
+             The marker icons embedded in kjk-studio (crates/kjk_studio/icons) are from\n\
              line-md by Vjacheslav Trushkin (https://github.com/cyberalien/line-md),\n\
              under the MIT License (except flame.svg, which was drawn for kjk under\n\
              kjk's MIT License).\n\n",
@@ -594,12 +736,14 @@ pub fn studio_notice(root: &Path) -> Result<String, String> {
         notice.push_str(mit_block);
         notice.push('\n');
     }
+    notice += &studio_fonts_notice(root)?;
     Ok(notice)
 }
 
 /// Stages all non-binary contents of the kjk Studio package into `stage`:
 /// `data/lights`, `docs/modding-sdk`, `docs/skills`, `skills`, `README.txt`,
-/// `LICENSE.txt`, and `NOTICE.txt` (including the `line-md` MIT notice).
+/// `LICENSE.txt`, and `NOTICE.txt` (including the `line-md` MIT notice and the
+/// licences of the fonts).
 pub fn stage_studio_extras(root: &Path, stage: &Path) -> Result<(), String> {
     copy_folder(&root.join(LIGHT_DATA), &stage.join(LIGHT_DATA))?;
     copy_folder(&root.join(SDK_DOCS), &stage.join(SDK_DOCS))?;
@@ -809,6 +953,7 @@ fn third_party_licenses(
 }
 
 /// `Resources/kjk.icns`, made by `iconutil` from the drawn sizes.
+#[cfg(feature = "icon")]
 fn app_icon(scratch: &Path, resources: &Path) -> Result<(), String> {
     let iconset = scratch.join("kjk.iconset");
     if iconset.exists() {
@@ -827,6 +972,11 @@ fn app_icon(scratch: &Path, resources: &Path) -> Result<(), String> {
         return Err("dist: iconutil failed".to_string());
     }
     std::fs::remove_dir_all(&iconset).map_err(|error| format!("{}: {error}", iconset.display()))
+}
+
+#[cfg(not(feature = "icon"))]
+fn app_icon(_scratch: &Path, _resources: &Path) -> Result<(), String> {
+    Err("dist: built without the `icon` feature".to_string())
 }
 
 /// Seals the whole bundle with an ad-hoc signature (no identity). The

@@ -19,6 +19,10 @@ An install's folder is named by `KJK_KOTOR1`, `KJK_KOTOR2` or `KJK_JA`, in
 the environment or in `.env` in the folder `kjk` runs from (the repo root;
 `.env.example`); a variable wins over Steam's libraries and GOG's default
 folders, and one that names something else is refused, never replaced.
+Jedi Academy (`KJK_JA`) is optional: without it (or with `KJK_NO_JA=1` /
+`--no-ja`), kjk runs strictly in Classic KOTOR mode on stand-ins without
+mounting JA archives, and `kjk installs --json` marks `"ja"` with
+`"optional": true`.
 `KJK_WORKSHOP` (`on`/`off`) plays TSL's Steam Workshop items or not; a build
 from source defaults to off and the player's build to on (below).
 
@@ -130,7 +134,13 @@ indexes the installed ones in their load order, lowest first:
   the newest subscription first; kjk sorts oldest first (`time_subscribed`
   ascending, else reversed numbering), leaving out items disabled
   locally and items not installed. Without a list, the items are taken
-  in id order.
+  in id order. A mod profile can change this
+  (`DirIndex::of_install_for`). Its key `workshop_items` lists items in
+  load order, and an item that is not in the list loads after the listed
+  ones. Its key `workshop_off` lists the items that do not load. Both keys
+  are at the top level of the profile's TOML file, before the first
+  table, as `jedi_academy` and `combat_mode` are. The co-op fingerprint
+  reads the same items in the same order.
 - **`override/`**: every item's beats the game's, the last item's winning.
   Only its top level is read (only the folder named `OVERRIDE:` reads
   subfolders).

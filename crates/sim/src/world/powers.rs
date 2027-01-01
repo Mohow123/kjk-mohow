@@ -17,8 +17,10 @@
 //! Not yet: pushing bolts back and pull's disarm (with I24's bolt
 //! deflection), rage and sight (KOTOR has no rows for them).
 
+use crate::math::DetFloat as _;
 use collision::{Bodies, Extents, UNIT};
 
+use super::scene::HeldExt as _;
 use super::{
     Avatar, BODY, Clock, Fighting, Hit, Hits, Id, Inputs, Object, Player, PlayerSheet, SHOT,
     Static, Streams, Targets, command_for, faction_of, sheet_of,
@@ -185,7 +187,21 @@ impl Scene<'_> {
     /// within `range`, with where (units): among the bodies as the caster
     /// saw them, if it is a player behind the authority. A body whose box
     /// the line starts in is met where it starts (`Bodies::shot`).
+    ///
+    /// For a player-ordered caster, the trace runs first along the
+    /// third-person crosshair line (`mind::crosshair`) and falls back to
+    /// `from` (`mind::eye`), matching interaction and ranged targeting.
     fn aimed(&self, caster: usize, from: Vec3, range: f32) -> Option<(usize, Vec3)> {
+        let me = &self.people[caster];
+        if me.ordered
+            && let Some(hit) = self.aimed_from(caster, mind::crosshair(&me.ps), range)
+        {
+            return Some(hit);
+        }
+        self.aimed_from(caster, from, range)
+    }
+
+    fn aimed_from(&self, caster: usize, from: Vec3, range: f32) -> Option<(usize, Vec3)> {
         let me = &self.people[caster];
         let end = math::mad(from, range, me.forward());
         let targets = self.views[caster].as_ref().unwrap_or(&self.targets);
@@ -281,15 +297,20 @@ impl Scene<'_> {
                 continue;
             }
             let (a, b) = ((min[axis] - origin) / dir, (max[axis] - origin) / dir);
-            enter = enter.max(a.min(b));
-            leave = leave.min(a.max(b));
+            enter = enter.fmax(a.fmin(b));
+            leave = leave.fmin(a.fmax(b));
         }
-        (enter <= leave).then(|| math::mad(from, enter.max(0.0), forward))
+        (enter <= leave).then(|| math::mad(from, enter.fmax(0.0), forward))
     }
 
     /// Nearest hostile placeable aimed at by `caster` from `from` within `range`
     /// (JA units), returning `(id, centre_units, hit_distance_units)`.
-    fn aimed_placeable(&self, caster: usize, from: Vec3, range: f32) -> Option<(SimId, Vec3, f32)> {
+    fn aimed_placeable_from(
+        &self,
+        caster: usize,
+        from: Vec3,
+        range: f32,
+    ) -> Option<(SimId, Vec3, f32)> {
         if !self.people[caster].party {
             return None;
         }
@@ -335,14 +356,7 @@ fn points(count: i32, max: u16) -> i32 {
 
 /// How long a toggled power runs at `level`.
 fn toggle_length(power: Power, level: u8, book: &rules::RuleBook) -> u64 {
-    let index = usize::from(level.clamp(1, 3) - 1);
-    match power {
-        Power::Speed => book.force.speed.length_ms[index],
-        Power::MindTrick => book.force.mind_trick.length_ms[index],
-        Power::Rage => book.force.rage.length_ms[index],
-        Power::Sight => book.force.sight.length_ms[index],
-        _ => book.force.protect.length_ms,
-    }
+    crate::combat::force::toggle_length(power, level, book)
 }
 
 /// The Force system (see the module documentation).
@@ -354,8 +368,11 @@ pub(super) fn force(
     mut streams: ResMut<Streams>,
     mut hits: ResMut<Hits>,
     mut spells: ResMut<super::scripts::SpellsAt>,
-    mut casts: ResMut<super::scripts::Casts>,
-    mut shaped: ResMut<super::scripts::ShapedCasts>,
+    (mut casts, mut bolt_casts): (ResMut<super::scripts::Casts>, ResMut<sim_world::Casts>),
+    (mut shaped, mut stand_ins): (
+        ResMut<super::scripts::ShapedCasts>,
+        ResMut<super::scripts::StandIns>,
+    ),
     mut ordered: ResMut<super::scripts::Ordered>,
     mut let_go: ResMut<super::scripts::LetGo>,
     scripts: Res<super::scripts::Scripts>,
@@ -380,7 +397,9 @@ pub(super) fn force(
 ) {
     spells.0.clear();
     casts.0.clear();
+    bolt_casts.0.clear();
     shaped.0.clear();
+    stand_ins.0.clear();
     ordered.0.clear();
     let_go.0.clear();
     let mut actors: Vec<_> = actors.iter_mut().collect();
@@ -429,7 +448,8 @@ pub(super) fn force(
         })
         .collect();
     let mut bodies: Vec<MotionState> = people.iter().map(|person| person.ps).collect();
-    let mut fighters: Vec<Fighter> = actors.iter().map(|row| row.5.0).collect();
+    // Not copies: a fighter is more than 4 KB.
+    let mut fighters: Vec<&mut Fighter> = actors.iter_mut().map(|row| &mut row.5.0).collect();
     let states = level.0.states(
         objects
             .iter()
@@ -540,7 +560,7 @@ pub(super) fn force(
                 &inputs.0,
                 seats[at].as_ref(),
                 &people[at].ps,
-                &cast.fighters[at],
+                cast.fighters[at],
                 clock.time_ms,
             );
             cast.turn(at, command.buttons, command.force);
@@ -549,9 +569,8 @@ pub(super) fn force(
     for at in 0..people.len() {
         cast.upkeep(at);
     }
-    for (at, row) in actors.iter_mut().enumerate() {
-        row.4.0 = bodies[at];
-        row.5.0 = fighters[at];
+    for (row, body) in actors.iter_mut().zip(bodies) {
+        row.4.0 = body;
     }
 }
 
@@ -582,7 +601,7 @@ fn regenerate(
     if !fighter.alive() || fighter.hp <= 0 || fighter.hp >= max {
         return;
     }
-    let every = (table.time_per_hp.max(0.0001) * 1000.0) as u64;
+    let every = (table.time_per_hp.fmax(0.0001) * 1000.0) as u64;
     if every == 0 || now / every == now.saturating_sub(u64::from(msec)) / every {
         return;
     }
@@ -636,11 +655,11 @@ fn regenerate_k1(
     fighter.hp = fighter.hp.saturating_add(gained).min(max);
 }
 
-/// One step's casting over copies of everyone's movement and fight.
+/// One step's casting over a copy of everyone's movement and over their fights.
 struct Cast<'a, 'b> {
     scene: &'a Scene<'b>,
     bodies: &'a mut [MotionState],
-    fighters: &'a mut [Fighter],
+    fighters: &'a mut [&'b mut Fighter],
     hits: &'a mut Vec<Hit>,
     /// Whom powers reached (`scripts::SpellsAt`), and the `spells.2da` row
     /// the one acting now uses.
@@ -805,6 +824,7 @@ impl Cast<'_, '_> {
             rolled: Vec::new(),
             from_item: false,
             area_effect: None,
+            delivery: crate::script::CastDelivery::RealTime,
         }
     }
 
@@ -872,22 +892,32 @@ impl Cast<'_, '_> {
         self.reached_id(at, self.person(them).id, harmful);
     }
 
-    /// Nearest creature or hostile placeable along `at`'s aim from `eye`
-    /// within `reach` (JA units).
+    /// Nearest creature or hostile placeable along `at`'s aim within `reach`
+    /// (JA units), checking the crosshair line first for player-ordered
+    /// casters before falling back to `eye`.
     fn aimed_creature_or_placeable(&self, at: usize, eye: Vec3, reach: f32) -> Option<AimTarget> {
-        let creature = self
-            .scene
-            .aimed(at, eye, reach)
-            .map(|(them, hit)| (them, math::length(math::sub(hit, eye))));
-        let placeable = self.scene.aimed_placeable(at, eye, reach);
-        match (creature, placeable) {
-            (Some((_, cd)), Some((oid, pos, pd))) if pd < cd => {
-                Some(AimTarget::Placeable(oid, pos))
+        let from_origin = |origin: Vec3| -> Option<AimTarget> {
+            let creature = self
+                .scene
+                .aimed_from(at, origin, reach)
+                .map(|(them, hit)| (them, math::length(math::sub(hit, origin))));
+            let placeable = self.scene.aimed_placeable_from(at, origin, reach);
+            match (creature, placeable) {
+                (Some((_, cd)), Some((oid, pos, pd))) if pd < cd => {
+                    Some(AimTarget::Placeable(oid, pos))
+                }
+                (Some((them, _)), _) => Some(AimTarget::Creature(them)),
+                (None, Some((oid, pos, _))) => Some(AimTarget::Placeable(oid, pos)),
+                (None, None) => None,
             }
-            (Some((them, _)), _) => Some(AimTarget::Creature(them)),
-            (None, Some((oid, pos, _))) => Some(AimTarget::Placeable(oid, pos)),
-            (None, None) => None,
+        };
+        let me = self.person(at);
+        if me.ordered
+            && let Some(hit) = from_origin(mind::crosshair(&me.ps))
+        {
+            return Some(hit);
         }
+        from_origin(eye)
     }
 
     /// A power's hit from `from` on `to` of `points` JA points (and up to
@@ -1704,7 +1734,7 @@ impl Cast<'_, '_> {
         let now = self.now;
         if until == 0 {
             effects::end_power(
-                &mut self.fighters[at],
+                self.fighters[at],
                 power,
                 now,
                 force::Shapes::of(self.library),
@@ -1948,10 +1978,10 @@ impl Cast<'_, '_> {
         if pull {
             direction = scale(direction, -1.0);
         }
-        let speed = (strength - push.falloff * distance).max(push.least_shove);
+        let speed = (strength - push.falloff * distance).fmax(push.least_shove);
         let up = direction[2] * speed;
         let rise = if body.velocity[2] == 0.0 {
-            up.max(push.least_lift)
+            up.fmax(push.least_lift)
         } else {
             up
         };
@@ -2533,11 +2563,11 @@ impl Cast<'_, '_> {
                 if self.scripted() {
                     self.cast_at(at, Some(them), &[them]);
                     if level >= 2 {
-                        effects::end_mod_bonuses(&mut self.fighters[them]);
+                        effects::end_mod_bonuses(self.fighters[them]);
                     }
                 } else {
                     effects::dispel_with_rules(
-                        &mut self.fighters[them],
+                        self.fighters[them],
                         level >= 2,
                         self.now,
                         self.book,
@@ -2727,7 +2757,7 @@ impl Cast<'_, '_> {
             && let Some(regeneration) = self.regeneration
         {
             regenerate(
-                &mut self.fighters[at],
+                self.fighters[at],
                 &sheet,
                 regeneration,
                 (now, self.msec),
@@ -2738,7 +2768,7 @@ impl Cast<'_, '_> {
             && let Some(rates) = self.health_regeneration
         {
             regenerate_k1(
-                &mut self.fighters[at],
+                self.fighters[at],
                 &sheet,
                 rates,
                 (now, self.msec),
@@ -2853,7 +2883,9 @@ impl Cast<'_, '_> {
         let force = fighter.force;
         let two_hands = two_handed_lightning(&sheet) || fighter.weapon_away(now);
         let slowed = fighter.effects.slowed_down(now);
-        let speeding = force.speed_until > now;
+        // KOTOR 2's Force Enlightenment casts Speed with its own row, so it
+        // moves the caster as Speed does and adds nothing beside it.
+        let speeding = force.speed_until > now || fighter.effects.scripted_speed(now);
         let mut speed = if speeding {
             self.book.force.speed.scale
         } else {

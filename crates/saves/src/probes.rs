@@ -3,6 +3,10 @@
 use super::*;
 use sim::probe::check;
 
+mod flags;
+mod objects;
+mod schema_2;
+
 /// A refusal case: its name, the refusal expected, the change made.
 type Case<'a> = (
     &'static str,
@@ -50,7 +54,7 @@ pub fn refusal_probes() -> Vec<(&'static str, Result<String, String>)> {
     };
     // A player's own conversation `listener` stands in.
     let talk = |listener: u32| {
-        let mut own = sim::script::dialogue_probes::conversation();
+        let mut own = sim::probe::conversation();
         own.listener.0 = listener;
         own.joined.clear();
         own.party = false;
@@ -235,13 +239,18 @@ pub fn refusal_probes() -> Vec<(&'static str, Result<String, String>)> {
 /// - a story without hints starts each at its first row;
 /// - a new game starts every hint at its first row with no module visited;
 /// - the hint rows go down their columns and start over at a blank cell,
-///   and KOTOR 2's planets keep their own rows.
+///   and KOTOR 2's planets keep their own rows;
+/// - what story schema 2 added is kept, restored and read from a story of
+///   schema 1 (`schema_2`);
+/// - the flags scripts set on creatures and characters are kept, restored
+///   where kjk keeps each one, and read as none from a story without them
+///   (`flags`).
 pub fn story_probes() -> sim::probe::Checks {
     let (level, save) = sim::fixtures::kitchen_sink();
     let story = Story::of(&save, &level);
     let root = std::env::temp_dir().join(format!("kjk-save-story-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let checks = vec![
+    let mut checks = vec![
         ("story_of_sink", of_sink(&story)),
         ("story_roster_module", roster_module(&level, &save)),
         ("story_companions_items", companions_items(&level, &save)),
@@ -289,7 +298,11 @@ pub fn story_probes() -> sim::probe::Checks {
             "story_scales_creatures_by_pc_level",
             scales_creatures_by_pc_level(),
         ),
+        ("story_seeds_missing_pc_globals", seeds_missing_pc_globals()),
     ];
+    checks.extend(schema_2::checks());
+    checks.extend(objects::checks());
+    checks.extend(flags::checks());
     let _ = std::fs::remove_dir_all(&root);
     checks
 }
@@ -398,7 +411,9 @@ fn roster_save(save: &sim::Save) -> Result<sim::Save, String> {
         made(9_002, ObjectKind::Placeable, 1, sim::ObjectState::GONE),
         dead,
     ]);
-    save.script.locals.insert((9_001, 1, 5), 7);
+    save.script
+        .locals
+        .insert((sim::LocalOwnerKey::Entity(9_001), 1, 5), 7);
     Ok(save)
 }
 
@@ -595,6 +610,20 @@ fn companions_items(level: &sim::Level, save: &sim::Save) -> Result<String, Stri
     check(missing.is_empty(), format!("missing: {missing:?}"))
 }
 
+/// `world`, of `level`, as a save of it has it.
+fn saved(world: &mut sim::SimWorld, level: &sim::Level) -> sim::Save {
+    sim::Save {
+        hz: sim::TICK_HZ,
+        level: level.id(),
+        snapshot: world.snapshot(),
+        script: world.script_state().clone(),
+        stances: world.stance_ids(),
+        power_labels: world.power_labels(),
+        feat_labels: world.feat_labels(),
+        mods: world.saved_mods(),
+    }
+}
+
 /// What a round trip leaves out of the comparison: what it is, why it
 /// cannot come back, and the change that blanks it in both stories.
 type Exclusion = (&'static str, &'static str, fn(&mut Story));
@@ -610,17 +639,7 @@ fn round_trip(
     lost: &[&str],
 ) -> Result<String, String> {
     let (mut world, said) = story.restore(level, 1, &|_| None)?;
-    let again = sim::Save {
-        hz: sim::TICK_HZ,
-        level: level.id(),
-        snapshot: world.snapshot(),
-        script: world.script_state().clone(),
-        stances: world.stance_ids(),
-        power_labels: world.power_labels(),
-        feat_labels: world.feat_labels(),
-        mods: world.saved_mods(),
-    };
-    let (mut before, mut after) = (story.clone(), Story::of(&again, level));
+    let (mut before, mut after) = (story.clone(), Story::of(&saved(&mut world, level), level));
     for (_, _, blank) in excluded {
         blank(&mut before);
         blank(&mut after);
@@ -631,10 +650,21 @@ fn round_trip(
         .filter(|words| !said.iter().any(|line| line.contains(**words)))
         .collect();
     let named: Vec<&str> = excluded.iter().map(|(what, _, _)| *what).collect();
+    // The modules kept otherwise, as written before and after, to show
+    // where a difference in "visited" is.
+    let mut modules = Vec::new();
+    if differ.contains(&"visited") {
+        let names: std::collections::BTreeSet<&String> =
+            before.visited.keys().chain(after.visited.keys()).collect();
+        let both = names
+            .into_iter()
+            .map(|name| (name, before.visited.get(name), after.visited.get(name)));
+        modules.extend(both.filter(|(_, was, is)| was != is));
+    }
     check(
         differ.is_empty() && off <= story::PLACE_SLACK_M && unsaid.is_empty(),
         format!(
-            "differ {differ:?}, place {off:.2} m off, lost {said:?}, unsaid {unsaid:?}, excluded {named:?}"
+            "differ {differ:?}, place {off:.2} m off, lost {said:?}, unsaid {unsaid:?}, excluded {named:?}, modules apart {modules:?}"
         ),
     )
 }
@@ -761,8 +791,8 @@ fn restores_items_elsewhere(level: &sim::Level, save: &sim::Save) -> Result<Stri
 
 /// An item with every field set to something other than a default comes
 /// back from its story entry as it was, on an item made from its template,
-/// but for the holder and `infinite`, which the story leaves out on
-/// purpose. A field `Item` gains and the story misses shows here.
+/// but for the holder, which the story leaves out on purpose. A field
+/// `Item` gains and the story misses shows here.
 fn item_carries_every_field() -> Result<String, String> {
     use sim::inventory::Item;
     let item = Item {
@@ -794,11 +824,7 @@ fn item_carries_every_field() -> Result<String, String> {
         fitted: Vec::new(),
     };
     story::StoryItem::of(&item).apply(&mut made);
-    let expected = Item {
-        holder: 9,
-        infinite: false,
-        ..item
-    };
+    let expected = Item { holder: 9, ..item };
     check(
         made == expected,
         format!("restored {made:?}, expected {expected:?}"),
@@ -1065,7 +1091,13 @@ fn restores_left_and_here(save: &sim::Save) -> Result<String, String> {
     };
     let gate = object(&left_gate);
     let placed_at = left.placed()[left_gate.index as usize].position;
-    let local = gate.and_then(|gate| world.script_state().locals.get(&(gate.id.0, 1, 5)).copied());
+    let local = gate.and_then(|gate| {
+        world
+            .script_state()
+            .locals
+            .get(&(sim::LocalOwnerKey::Entity(gate.id.0), 1, 5))
+            .copied()
+    });
     let gate = gate.map(|gate| {
         let state = gate.object.unwrap_or(sim::ObjectState::GONE);
         (state.state, state.lock, gate.position == placed_at)
@@ -1404,5 +1436,240 @@ fn scales_creatures_by_pc_level() -> Result<String, String> {
     check(
         max_hp > 40 && hp == i32::from(max_hp) * 100,
         format!("restored scaled_foe max_hp={max_hp}, hp={hp}"),
+    )
+}
+
+/// Restoring a story whose `globals.numbers` omits TSL's `G_PC_LEVEL` or
+/// `G_PC_Align_Val` backfills them from seat 0's character when the module
+/// declares them, preserves explicit values (including 0 for full dark side),
+/// and adds neither on modules that do not declare them (KOTOR 1).
+fn seeds_missing_pc_globals() -> Result<String, String> {
+    use sim::module::Global;
+    use sim::script::global;
+    let ground = sim::determinism::proving_ground();
+    let module_name = ground.place().ok_or("no place")?.module.clone();
+
+    let mut tsl_data = (**ground.module().ok_or("the ground has no module")?).clone();
+    tsl_data.globals.insert("g_pc_level".into(), Global::Number);
+    tsl_data
+        .globals
+        .insert("g_pc_align_val".into(), Global::Number);
+    let tsl_level = ground.clone().with_module(tsl_data);
+
+    let mut k1_data = (**ground.module().ok_or("the ground has no module")?).clone();
+    k1_data.globals.remove("g_pc_level");
+    k1_data.globals.remove("g_pc_align_val");
+    let k1_level = ground.with_module(k1_data);
+
+    let base_story = Story {
+        schema: STORY_SCHEMA,
+        place: story::StoryPlace {
+            module: module_name,
+            ..Default::default()
+        },
+        party: vec![story::StoryCharacter {
+            seat: Some(0),
+            member: true,
+            leader: true,
+            level: 3,
+            alignment: 50,
+            max_hp: 12,
+            hp: 1200,
+            ..Default::default()
+        }],
+        ..Story::default()
+    };
+
+    // 1. Missing globals on TSL are backfilled from seat 0.
+    let (tsl_world, _) = base_story.restore(&tsl_level, 1, &|_| None)?;
+    let tsl_nums = &tsl_world.script_state().numbers;
+    let backfilled = (
+        global(tsl_nums, "G_PC_LEVEL").copied(),
+        global(tsl_nums, "G_PC_Align_Val").copied(),
+    );
+
+    // 2. Explicit values (including 0 for full dark side, any case) are kept.
+    let mut explicit = base_story.clone();
+    explicit.globals.numbers.insert("g_pc_align_val".into(), 0);
+    explicit.globals.numbers.insert("G_PC_LEVEL".into(), 12);
+    let (explicit_world, _) = explicit.restore(&tsl_level, 1, &|_| None)?;
+    let explicit_nums = &explicit_world.script_state().numbers;
+    let preserved = (
+        global(explicit_nums, "G_PC_LEVEL").copied(),
+        global(explicit_nums, "G_PC_Align_Val").copied(),
+    );
+
+    // 3. K1 (neither global declared) adds nothing.
+    let (k1_world, _) = base_story.restore(&k1_level, 1, &|_| None)?;
+    let k1_nums = &k1_world.script_state().numbers;
+    let k1_untouched = k1_nums.is_empty();
+
+    check(
+        backfilled == (Some(3), Some(50)) && preserved == (Some(12), Some(0)) && k1_untouched,
+        format!("backfilled={backfilled:?} preserved={preserved:?} k1_numbers={k1_nums:?}"),
+    )
+}
+
+/// The save screens' bookmarks, renames and the key that groups saves by
+/// character (`kjk sim probes`, group "save bookmarks"):
+/// - a bookmarked save keeps its bookmark when a save is written over it,
+///   and loses it when the bookmark is taken away, after which its
+///   `meta.json` has no bookmark field at all;
+/// - a renamed save has its new name and keeps everything else, its
+///   bookmark among it;
+/// - a `meta.json` written before bookmarks reads as not bookmarked;
+/// - a save's party portraits are read back in their order, and a save
+///   with no party leaves them out of its `meta.json`;
+/// - a character with a number is keyed by that number, so two characters
+///   with the same name are told apart, and a renamed character is not;
+/// - a character made before characters had numbers is keyed by what was
+///   made, so two with the same name but different classes are told apart,
+///   and the key read back from a `meta.json` is the key it was written
+///   with.
+pub fn bookmark_probes() -> sim::probe::Checks {
+    let root = std::env::temp_dir().join(format!("kjk-save-bookmarks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let checks = vec![
+        ("bookmark_kept_over_a_write", bookmark_kept(&root)),
+        ("rename_keeps_the_rest", rename_keeps_the_rest(&root)),
+        ("meta_without_bookmark_reads", meta_without_bookmark()),
+        ("party_portraits_kept", party_kept(&root)),
+        ("character_keyed_by_number", keyed_by_number()),
+        ("character_keyed_by_what_was_made", keyed_by_what_was_made()),
+    ];
+    let _ = std::fs::remove_dir_all(&root);
+    checks
+}
+
+fn bookmark_kept(root: &Path) -> Result<String, String> {
+    let first = Meta {
+        name: "First".into(),
+        ..Meta::default()
+    };
+    let id = write_encoded(root, Some("0001"), b"world", &first, None)?;
+    bookmark(root, &id, true)?;
+    let marked = read_meta(&root.join(&id))?.bookmarked;
+    let second = Meta {
+        name: "Second".into(),
+        ..Meta::default()
+    };
+    write_encoded(root, Some(&id), b"world again", &second, None)?;
+    let over = read_meta(&root.join(&id))?;
+    bookmark(root, &id, false)?;
+    let unmarked = read_meta(&root.join(&id))?.bookmarked;
+    let text =
+        std::fs::read_to_string(root.join(&id).join(META)).map_err(|error| error.to_string())?;
+    check(
+        marked
+            && over.bookmarked
+            && over.name == "Second"
+            && !unmarked
+            && !text.contains("bookmarked"),
+        format!(
+            "marked {marked}, written over {} as {:?}, unmarked {}",
+            over.bookmarked, over.name, !unmarked
+        ),
+    )
+}
+
+fn rename_keeps_the_rest(root: &Path) -> Result<String, String> {
+    let meta = Meta {
+        name: "Upper City".into(),
+        module: "tar_m02aa".into(),
+        saved: 77,
+        ..Meta::default()
+    };
+    let id = write_encoded(root, Some("0002"), b"world", &meta, None)?;
+    bookmark(root, &id, true)?;
+    rename(root, &id, "Before the swoop race")?;
+    let renamed = read_meta(&root.join(&id))?;
+    let world = std::fs::read(root.join(&id).join(WORLD)).map_err(|error| error.to_string())?;
+    check(
+        renamed.name == "Before the swoop race"
+            && renamed.module == "tar_m02aa"
+            && renamed.saved == 77
+            && renamed.bookmarked
+            && world == b"world",
+        format!(
+            "{:?}, {}, saved {}, bookmarked {}",
+            renamed.name, renamed.module, renamed.saved, renamed.bookmarked
+        ),
+    )
+}
+
+fn party_kept(root: &Path) -> Result<String, String> {
+    let party: Vec<String> = vec!["po_pmhc01".into(), "po_pcarth".into()];
+    let with = Meta {
+        name: "Upper City".into(),
+        party: party.clone(),
+        ..Meta::default()
+    };
+    let id = write_encoded(root, Some("0003"), b"world", &with, None)?;
+    let read = read_meta(&root.join(&id))?;
+    let without = Meta {
+        name: "Lower City".into(),
+        ..Meta::default()
+    };
+    let id = write_encoded(root, Some("0004"), b"world", &without, None)?;
+    let text = std::fs::read_to_string(root.join(&id).join("meta.json"))
+        .map_err(|error| error.to_string())?;
+    check(
+        read.party == party && !text.contains("party"),
+        format!(
+            "{:?}, the empty party left out {}",
+            read.party,
+            !text.contains("party")
+        ),
+    )
+}
+
+fn meta_without_bookmark() -> Result<String, String> {
+    let text = r#"{"name":"old","module":"m","area":"a","saved":1,"seats":1}"#;
+    let (meta, _) = parse_meta(text)?;
+    check(!meta.bookmarked, format!("bookmarked {}", meta.bookmarked))
+}
+
+/// A character of class `class` named `name`, with the number `id`.
+fn made(name: &str, class: u8, id: Option<u64>) -> CharacterDesc {
+    CharacterDesc {
+        class,
+        female: false,
+        portrait: "po_pmhc01".into(),
+        abilities: [14; 6],
+        skills: [0; 8],
+        name: name.into(),
+        feats: Vec::new(),
+        id,
+    }
+}
+
+fn keyed_by_number() -> Result<String, String> {
+    let first = made("Revan", 0, Some(1));
+    let second = made("Revan", 0, Some(2));
+    let renamed = CharacterDesc {
+        name: "Malak".into(),
+        ..first.clone()
+    };
+    let keys = [&first, &second, &renamed].map(character_key);
+    check(
+        keys[0] != keys[1] && keys[0] == keys[2],
+        format!("{keys:?}"),
+    )
+}
+
+fn keyed_by_what_was_made() -> Result<String, String> {
+    let soldier = made("Revan", 0, None);
+    let scout = made("Revan", 1, None);
+    let meta = Meta {
+        character: Some(soldier.clone()),
+        ..Meta::default()
+    };
+    let text = serde_json::to_string(&meta).map_err(|error| error.to_string())?;
+    let (read, _) = parse_meta(&text)?;
+    let back = read.character.as_ref().map(character_key);
+    let keys = [character_key(&soldier), character_key(&scout)];
+    check(
+        keys[0] != keys[1] && back.as_deref() == Some(keys[0].as_str()),
+        format!("{keys:?}, read back {back:?}"),
     )
 }

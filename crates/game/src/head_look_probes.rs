@@ -8,7 +8,9 @@
 //! on its target; a head with nothing to look at is left as the level hold
 //! sets it. A party member's glance never starts through a wall, never at
 //! a player in stealth, lets go after `GLANCE_S` and does not start again
-//! while it rests. On the games' heads: how many have eyeballs of their own
+//! while it rests. In a conversation with a `StuntList`, only a line that
+//! poses a body on a stunt clip stops its talking animation and its head's
+//! look (`stunt_lines`). On the games' heads: how many have eyeballs of their own
 //! to turn (none: the eyes stay in the head), and a look split with the neck
 //! keeps the neck's ring on the collar (`recoil`'s measure).
 
@@ -47,6 +49,7 @@ pub fn probes() -> Checks {
         ),
         ("hung head's neck shares the turn", neck_share()),
         ("head with nothing to look at", no_look()),
+        ("a ragdoll's head is let go at once", limp()),
         ("glance never through a wall", glance_wall()),
         ("glance never at a player in stealth", glance_stealth()),
         ("glance never at a hidden player", glance_hidden()),
@@ -60,10 +63,166 @@ pub fn probes() -> Checks {
             "blended clip on unkeyed head bone does not compound",
             blended_clip_does_not_compound(),
         ),
+        (
+            "a stunt list stops talking only on its posed lines",
+            stunt_lines(),
+        ),
         ("heads' eyes", eyes()),
     ];
     checks.extend(crate::recoil::look_seams());
     checks
+}
+
+/// A conversation of two creatures whose `StuntList` names only its owner
+/// (as Kreia's `101kreia` does), without `AnimatedCut`. On a line that names
+/// no cutscene clip, whoever speaks plays the talking animation and both
+/// heads turn. On a line that poses the owner on a stunt clip, by the
+/// camera's clip or by the line's own `AnimList`, the owner does neither and
+/// the other creature still does. An animated cut stops both for everyone.
+fn stunt_lines() -> Result<String, String> {
+    use fmt_odyssey::gff::{GffField, GffStruct, GffValue};
+    use sim::module::{Body, ObjectData, ObjectKind, Placement};
+    use sim::script::dialogue::Conversation;
+
+    const CUT_CLIP: u16 = 1201;
+    let record = |fields: Vec<(&str, GffValue)>| GffStruct {
+        id: 0,
+        fields: (fields.into_iter())
+            .map(|(name, value)| GffField {
+                label: name.as_bytes().to_vec(),
+                value,
+            })
+            .collect(),
+    };
+    let line = |camera: u16, own: u16| {
+        let anim = record(vec![
+            ("Participant", GffValue::String(Vec::new())),
+            ("Animation", GffValue::Word(own)),
+        ]);
+        record(vec![
+            ("CameraAnimation", GffValue::Word(camera)),
+            ("AnimList", GffValue::List(vec![anim])),
+        ])
+    };
+    let talk = |animated_cut: u8| {
+        let stunt = record(vec![
+            ("Participant", GffValue::String(Vec::new())),
+            ("StuntModel", GffValue::ResRef(b"stunt".to_vec())),
+        ]);
+        let entries = vec![line(0, 0), line(CUT_CLIP, 0), line(0, CUT_CLIP)];
+        fmt_odyssey::dlg::Dlg::read(&record(vec![
+            ("AnimatedCut", GffValue::Byte(animated_cut)),
+            ("StuntList", GffValue::List(vec![stunt])),
+            ("EntryList", GffValue::List(entries)),
+        ]))
+    };
+    let ground = sim::determinism::proving_ground();
+    let mut data = (**ground.module().ok_or("no module")?).clone();
+    let entry = data.entry.position;
+    for (tag, x) in [("owner_body", 1.0), ("other_body", 2.5)] {
+        data.placements.push(Placement::Own(ObjectData {
+            body: Some(Body {
+                appearance: 6,
+                size: 3,
+                movement: 0,
+                walk_mps: 1.7,
+                run_mps: 5.4,
+                head_arc_h: 35.0,
+                bag: 0,
+                destroy_ms: 0,
+                fade_ms: None,
+                bulk: None,
+            }),
+            ..ObjectData::bare(
+                ObjectKind::Creature,
+                tag,
+                [entry[0] + x, entry[1] + 3.0, entry[2]],
+            )
+        }));
+    }
+    let library = sim::probe::library_of(Vec::new(), Default::default())
+        .with_dialogue("listed", talk(0))
+        .with_dialogue("cut", talk(1));
+    let level = ground.with_module(data).with_scripts(library);
+    let mut world = sim::SimWorld::new(sim::WorldConfig::one_seat(), level.clone())
+        .map_err(|error| error.to_string())?;
+    let mut snapshot = world.snapshot();
+    let objects = sim::Instances::in_snapshot(&level, &snapshot);
+    let body = |tag: &str| crate::cast::tagged(&snapshot, &objects, tag).ok_or("a body is missing");
+    let (owner, other) = (body("owner_body")?, body("other_body")?);
+    let object = |id: SimId| script_ncs::vm::ObjectId(id.0);
+
+    let both = vec![owner, other];
+    let cases = [
+        ("ordinary line", "listed", 0, owner, true, both.clone()),
+        (
+            "camera clip, owner speaks",
+            "listed",
+            1,
+            owner,
+            false,
+            vec![other],
+        ),
+        (
+            "camera clip, other speaks",
+            "listed",
+            1,
+            other,
+            true,
+            vec![other],
+        ),
+        (
+            "own clip, owner speaks",
+            "listed",
+            2,
+            owner,
+            false,
+            vec![other],
+        ),
+        (
+            "own clip, other speaks",
+            "listed",
+            2,
+            other,
+            true,
+            vec![other],
+        ),
+        ("animated cut", "cut", 0, owner, false, Vec::new()),
+    ];
+    let mut wrong = Vec::new();
+    for (name, dialog, entry, speaker, talks, turns) in &cases {
+        let listener = if *speaker == owner { other } else { owner };
+        snapshot.talk.conversations = vec![Conversation {
+            id: 1,
+            dialog: dialog.to_string(),
+            owner: object(owner),
+            entry: *entry,
+            speaker: object(*speaker),
+            listener_now: object(listener),
+            ..Default::default()
+        }];
+        let speakers = crate::cast::speakers(&snapshot, &level);
+        let talking = speakers.iter().any(|(_, who)| who == speaker);
+        let mut turned: Vec<SimId> = (crate::head_look::looks(&snapshot, &level).iter())
+            .map(|(who, ..)| *who)
+            .collect();
+        turned.sort();
+        let mut turns = turns.clone();
+        turns.sort();
+        if talking != *talks || turned != turns {
+            wrong.push(format!(
+                "{name}: talking {talking}, heads {turned:?}, expected {talks} and {turns:?}"
+            ));
+        }
+    }
+    check(
+        wrong.is_empty(),
+        if wrong.is_empty() {
+            format!("{} lines", cases.len())
+        } else {
+            wrong.join("; ")
+        },
+    )
 }
 
 /// A body made here: its spine and, with `hung`, a head model hung at its
@@ -148,6 +307,7 @@ impl Made {
             heading: None,
             share: 1.0,
             alive: true,
+            down: false,
             crouched: false,
             armed: false,
         };
@@ -157,6 +317,19 @@ impl Made {
             &self.bone,
             &mut transforms,
         );
+    }
+
+    /// One frame at `ms` of a body that falls as a ragdoll: the pose put
+    /// back at rest, then the head let go (`Head::go_limp`).
+    fn limp_frame(&mut self, head: &mut Head, ms: f64) {
+        let mut state: SystemState<Query<&mut Transform>> = SystemState::new(&mut self.world);
+        let mut transforms = state.get_mut(&mut self.world).expect("transforms");
+        for &(entity, at) in &self.rest {
+            if let Ok(mut t) = transforms.get_mut(entity) {
+                *t = at;
+            }
+        }
+        head.go_limp(&self.bone, ms, &mut transforms);
     }
 
     /// The head's place and the way its face looks (the model's space).
@@ -189,6 +362,49 @@ fn settle(
         ms += FRAME_MS;
     }
     ms
+}
+
+/// A head that hangs on its body looks 60° to the left for 2 seconds. On
+/// the first frame its body falls as a ragdoll, the head is let go: its
+/// face looks straight ahead as the pose has it, with nothing of the look
+/// left. Half a second later it still does. When the body is up and the
+/// head looks at the same point again, it starts from straight ahead: after
+/// one frame it has turned less than 5°. A look or another turn that stayed
+/// on a ragdoll would put the head of a knocked-down enemy out of line with
+/// its body.
+fn limp() -> Result<String, String> {
+    let mut made = Made::new(true);
+    let mut head = Head::default();
+    let (eyes, _) = made.facing();
+    let gaze = Gaze {
+        at: eyes + Vec3::NEG_X * 1.5,
+        arc: (60.0, 25.0),
+        speed: TALK_TURN_DEG_S,
+    };
+    let turned = |made: &mut Made| {
+        let (_, face) = made.facing();
+        Vec3::Y.angle_between(face.with_z(0.0)).to_degrees()
+    };
+    let ms = settle(&mut made, &mut head, Some(gaze), (0.0, 2.0));
+    let looking = turned(&mut made);
+    made.limp_frame(&mut head, ms);
+    let at_once = turned(&mut made);
+    let mut now = ms;
+    while now < ms + 500.0 {
+        now += FRAME_MS;
+        made.limp_frame(&mut head, now);
+    }
+    let later = turned(&mut made);
+    made.frame(&mut head, Some(gaze), now + FRAME_MS);
+    let again = turned(&mut made);
+    check(
+        looking > 55.0 && at_once < 0.5 && later < 0.5 && again < 5.0,
+        format!(
+            "the face stands off straight ahead: looking {looking:.1}°, on the first limp frame \
+             {at_once:.2}°, half a second later {later:.2}°, one frame into looking again \
+             {again:.2}°"
+        ),
+    )
 }
 
 fn arcs() -> Result<String, String> {

@@ -1,0 +1,5 @@
+[force.pool]
+refill_ms = 10000
+
+[combat.damage]
+pace = 2

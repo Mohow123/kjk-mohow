@@ -21,10 +21,55 @@
 //! as it is then, but for the holster key, which the moves take before the
 //! body moves.
 
+use crate::combat::sheet::SheetSimExt as _;
 use crate::wire::{DecodeError, Reader, Writer};
 
 /// A module object (a container) by its index in `ModuleData::objects`.
 pub type ObjectIndex = u32;
+
+/// Cell-qualified target reference for multi-cell actions (`PR 4.0b` / `H7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetRef {
+    /// A globally unique entity [`crate::snapshot::SimId`].
+    Entity(crate::snapshot::SimId),
+    /// A module object index qualified by its owning [`crate::CellId`].
+    Object {
+        cell: crate::CellId,
+        index: ObjectIndex,
+    },
+    /// A seat's avatar target (`target::AVATARS + seat`) qualified by cell.
+    Avatar {
+        cell: crate::CellId,
+        seat: crate::input::Seat,
+    },
+}
+
+impl TargetRef {
+    /// Builds a cell-qualified [`TargetRef`] from a raw target number (handling
+    /// both area object indices and `target::AVATARS + seat`).
+    pub const fn from_object_index(cell: crate::CellId, index: ObjectIndex) -> Self {
+        if index >= crate::target::AVATARS {
+            let seat = (index - crate::target::AVATARS) as u8;
+            Self::Avatar {
+                cell,
+                seat: crate::input::Seat(seat),
+            }
+        } else {
+            Self::Object { cell, index }
+        }
+    }
+}
+
+/// Canonical multi-cell routing destination for an [`Action`] (`PR 4.0b` / `H7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionRoute {
+    /// Execute inside the acting seat's current cell.
+    SeatCell,
+    /// Route to the explicit target cell (for cross-cell object/entity actions).
+    TargetCell(crate::CellId),
+    /// Execute at the universe coordinator barrier (Step 1 / Step 3).
+    Universe,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -213,6 +258,11 @@ pub enum Action {
     /// (`combat::picks`); no action, no cost, in a fight too. A grenade
     /// picked while the key is held drops the charge (`Pack::charge_off`).
     PickItem { row: u16 },
+    /// The mine kit of `traps.2da` row `row` picked for the mine key, as
+    /// both games' mine menu lists each kit the party carries
+    /// (`Picks::mine`, `traps::chosen_kit`); no action, no cost, in a fight
+    /// too. A row the party carries no kit of changes nothing.
+    PickMine { row: u8 },
     /// A change to the action bar of party member `who` (`combat::bar`), by
     /// the equipping rule (`items::may_dress`). A content is put on the bar
     /// only when the character may put it there (`bar::assignable`).
@@ -324,6 +374,17 @@ pub enum Action {
     /// A player's routed target-walk in `GroundNav` mode requests crossing a
     /// validated off-mesh navigation link (`target_view` -> `move_actors`).
     CrossLink { link_index: u32, reverse: bool },
+    /// Cell-qualified wrapper routing an object-index or cell-local action to
+    /// an explicit active cell in `UniverseMode::MultiCell` (`PR 4.0b` / `H7`).
+    InCell {
+        cell: crate::CellId,
+        action: Box<Action>,
+    },
+    /// The client of this seat has loaded `cell`, or no longer has it. When
+    /// portals wait for clients (`Universe::set_portals_wait`), the character of
+    /// the seat can only go into cells that are ready. Only the host orders it,
+    /// and it refuses this action from every client.
+    CellReady { cell: crate::CellId, ready: bool },
 }
 
 /// A rebuild's second class byte when it has none (`ArenaOrder::Rebuild`).
@@ -694,6 +755,9 @@ const RETIRED_UNPAUSE: u8 = 83;
 const AI_STYLE: u8 = 84;
 const BASH: u8 = 85;
 const CROSS_LINK: u8 = 86;
+const PICK_MINE: u8 = 87;
+const IN_CELL: u8 = 88;
+const CELL_READY: u8 = 89;
 
 /// A cheat order's optional object: `u32::MAX` for none.
 const NO_ONE: u32 = u32::MAX;
@@ -837,7 +901,7 @@ fn flag(input: &mut Reader) -> Result<bool, DecodeError> {
 }
 
 impl Action {
-    pub(crate) fn encode(&self, out: &mut Writer) {
+    pub fn encode(&self, out: &mut Writer) {
         match self {
             Action::Open(container) => {
                 out.u8(OPEN);
@@ -1053,6 +1117,10 @@ impl Action {
                 out.u8(PICK_ITEM);
                 out.u16(*row);
             }
+            Action::PickMine { row } => {
+                out.u8(PICK_MINE);
+                out.u8(*row);
+            }
             Action::Bar { who, edit } => {
                 out.u8(BAR);
                 out.u32(*who);
@@ -1202,10 +1270,20 @@ impl Action {
                 out.u32(*link_index);
                 out.u8(u8::from(*reverse));
             }
+            Action::InCell { cell, action } => {
+                out.u8(IN_CELL);
+                out.u32(cell.0);
+                action.encode(out);
+            }
+            Action::CellReady { cell, ready } => {
+                out.u8(CELL_READY);
+                out.u32(cell.0);
+                out.u8(u8::from(*ready));
+            }
         }
     }
 
-    pub(crate) fn decode(input: &mut Reader) -> Result<Action, DecodeError> {
+    pub fn decode(input: &mut Reader) -> Result<Action, DecodeError> {
         let at = input.at();
         let tag = input.u8()?;
         Self::decode_tag(input, tag, at)
@@ -1370,6 +1448,7 @@ impl Action {
             FORM => Action::Form(input.u16()?),
             NEXT_FEAT => Action::NextFeat { hand: input.u8()? },
             PICK_ITEM => Action::PickItem { row: input.u16()? },
+            PICK_MINE => Action::PickMine { row: input.u8()? },
             BAR => Action::Bar {
                 who: input.u32()?,
                 edit: BarEdit::decode(input)?,
@@ -1498,18 +1577,164 @@ impl Action {
                     reverse,
                 }
             }
+            IN_CELL => {
+                let cell = crate::CellId(input.u32()?);
+                let inner_at = input.at();
+                let inner = input.u8()?;
+                // The tag is refused before the action behind it is read. A peer
+                // could otherwise nest enough of them to overflow the stack.
+                if inner == IN_CELL {
+                    return Err(input.invalid("nested in-cell action", inner_at));
+                }
+                Action::InCell {
+                    cell,
+                    action: Box::new(Action::decode_tag(input, inner, inner_at)?),
+                }
+            }
+            CELL_READY => Action::CellReady {
+                cell: crate::CellId(input.u32()?),
+                ready: input.u8()? != 0,
+            },
             _ => return Err(input.invalid("action", at)),
         })
     }
 
+    /// Wraps this action with an explicit target [`crate::CellId`] when targeting
+    /// a non-default cell.
+    pub fn in_cell(self, cell: crate::CellId) -> Self {
+        match self {
+            Action::InCell { action, .. } => Action::InCell { cell, action },
+            other => Action::InCell {
+                cell,
+                action: Box::new(other),
+            },
+        }
+    }
+
+    /// Returns the cell-qualified [`TargetRef`] for every object-index and
+    /// targeted entity action (`PR 4.0b` / `H7`).
+    pub fn target_ref(&self, default_cell: crate::CellId) -> Option<TargetRef> {
+        match self {
+            Action::InCell { cell, action } => action.target_ref(*cell),
+            Action::Open(index)
+            | Action::Close(index)
+            | Action::Take {
+                container: index, ..
+            }
+            | Action::TakeAll(index)
+            | Action::Put {
+                container: index, ..
+            }
+            | Action::Unlock { object: index, .. }
+            | Action::Use { object: index, .. }
+            | Action::Disarm(index)
+            | Action::Recover(index)
+            | Action::Mine { object: index, .. }
+            | Action::Bash(index) => Some(TargetRef::from_object_index(default_cell, *index)),
+            Action::Lead(id)
+            | Action::Play(id)
+            | Action::Revive(id)
+            | Action::PickStance { whom: id, .. }
+            | Action::AiStyle { who: id, .. } => Some(TargetRef::Entity(*id)),
+            _ => None,
+        }
+    }
+
+    /// Exhaustive routing classification for multi-cell Step 1 dispatch (`PR 4.0b` / `H7`).
+    pub fn route(
+        &self,
+        seat_cell: crate::CellId,
+        entity_cell: &dyn Fn(crate::snapshot::SimId) -> Option<crate::CellId>,
+    ) -> ActionRoute {
+        match self {
+            Action::InCell { cell, .. } => ActionRoute::TargetCell(*cell),
+            // Universe-global campaign / party / pause / mode controls:
+            Action::Break
+            | Action::Resume
+            | Action::Ready
+            | Action::Force
+            | Action::ChooseParty(_)
+            | Action::ShowParty
+            | Action::SetLeader(_)
+            | Action::Solo(_)
+            | Action::Travel(_)
+            | Action::ReturnToShip
+            | Action::Forfeit
+            | Action::SetModMode { .. }
+            | Action::JoinTalks(_)
+            | Action::Screen(_)
+            | Action::ScreenOpened
+            | Action::ScreenClosed
+            | Action::SubScreen(_)
+            | Action::CellReady { .. }
+            | Action::Cheat(_) => ActionRoute::Universe,
+            // Cross-cell entity-targeted actions:
+            Action::Lead(id)
+            | Action::Play(id)
+            | Action::Revive(id)
+            | Action::PickStance { whom: id, .. }
+            | Action::AiStyle { who: id, .. } => match entity_cell(*id) {
+                Some(cell) if cell != seat_cell => ActionRoute::TargetCell(cell),
+                _ => ActionRoute::SeatCell,
+            },
+            // Cell-local / seat-cell actions (all 11 object-index actions route
+            // via `Action::InCell` when targeting an adjacent cell):
+            Action::Open(_)
+            | Action::Close(_)
+            | Action::Take { .. }
+            | Action::TakeAll(_)
+            | Action::Put { .. }
+            | Action::Buy { .. }
+            | Action::Sell { .. }
+            | Action::Leave(_)
+            | Action::Equip { .. }
+            | Action::Unequip(_)
+            | Action::EquipOn { .. }
+            | Action::UnequipFrom { .. }
+            | Action::LevelUp(_)
+            | Action::LevelUpOn { .. }
+            | Action::Unlock { .. }
+            | Action::Use { .. }
+            | Action::Pazaak(_)
+            | Action::UseItem { .. }
+            | Action::Fit { .. }
+            | Action::Unfit { .. }
+            | Action::Disarm(_)
+            | Action::Recover(_)
+            | Action::Mine { .. }
+            | Action::Bash(_)
+            | Action::Holster
+            | Action::Request { .. }
+            | Action::Watch { .. }
+            | Action::Breakdown { .. }
+            | Action::Create { .. }
+            | Action::SwitchWeapons
+            | Action::SwitchWeaponsOn { .. }
+            | Action::Form(_)
+            | Action::NextFeat { .. }
+            | Action::PickItem { .. }
+            | Action::PickMine { .. }
+            | Action::Bar { .. }
+            | Action::Feat { .. }
+            | Action::Grenade(_)
+            | Action::Cast { .. }
+            | Action::Assemble { .. }
+            | Action::Arena(_)
+            | Action::DialogPick(_)
+            | Action::Mod { .. }
+            | Action::CrossLink { .. } => ActionRoute::SeatCell,
+        }
+    }
+
     /// The container it is about, if it is about one.
     pub fn container(&self) -> Option<ObjectIndex> {
-        match *self {
+        match self {
+            Action::InCell { action, .. } => action.container(),
             Action::Open(container)
             | Action::Close(container)
             | Action::Take { container, .. }
             | Action::TakeAll(container)
-            | Action::Put { container, .. } => Some(container),
+            | Action::Put { container, .. } => Some(*container),
             Action::Buy { .. }
             | Action::Sell { .. }
             | Action::Leave(_)
@@ -1552,6 +1777,7 @@ impl Action {
             | Action::Form(_)
             | Action::NextFeat { .. }
             | Action::PickItem { .. }
+            | Action::PickMine { .. }
             | Action::Bar { .. }
             | Action::Feat { .. }
             | Action::Grenade(_)
@@ -1570,7 +1796,8 @@ impl Action {
             | Action::Mod { .. }
             | Action::SetModMode { .. }
             | Action::AiStyle { .. }
-            | Action::CrossLink { .. } => None,
+            | Action::CrossLink { .. }
+            | Action::CellReady { .. } => None,
         }
     }
 

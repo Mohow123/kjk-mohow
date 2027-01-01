@@ -7,6 +7,7 @@
 //! samples the same texels the games did. DXT blocks are stored in that
 //! same row order, so they upload unchanged.
 
+use fmt_odyssey::DetFloat as _;
 use fmt_odyssey::dxt;
 use fmt_odyssey::texture::{Mip, PixelFormat, Texture};
 use fmt_odyssey::txi::Txi;
@@ -19,6 +20,11 @@ pub enum Blending {
     Additive,
     PunchThrough,
 }
+
+/// The `TextureFacts::sort_key` of a see-through layer that lies on the floor:
+/// it is drawn after the rooms and before every see-through object. That of a
+/// texture read from a file is always finite (`sort_key`).
+pub const ON_THE_FLOOR: f32 = f32::INFINITY;
 
 /// What a texture tells the material, from its format and TXI.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -55,6 +61,12 @@ pub struct TextureFacts {
     pub bump_scale: Option<f32>,
     /// `isbumpmap 1`: true when this texture itself is declared as a bump map.
     pub is_bumpmap: bool,
+    /// Cached result of [`looks_like_tangent_normal_map`] so post-strip
+    /// metadata queries remain accurate after CPU pixels are released.
+    pub tangent_normal: Option<bool>,
+    /// Cached result of `_rm` paint-coat detection so post-strip metadata
+    /// queries remain accurate after CPU pixels are released.
+    pub rm_has_coat: Option<bool>,
     /// A `blending` value that is not one of the three spellings xoreos
     /// matches exactly (it compares case-sensitively).
     pub odd_blending: Option<String>,
@@ -72,6 +84,10 @@ pub struct TextureFacts {
     /// alpha (`material::Surface`'s `water`); the diffuse texture is not drawn.
     /// Equal to 1 (`== 1.0`), Phase 5 uses it to enhance opaque ocean water.
     pub water_alpha: Option<f32>,
+    /// The numbers a texture pack sets in a companion map's TXI to tune how
+    /// kjk draws the texture it belongs to, as keyword and value (the game
+    /// crate's `material_maps::Tuning`). Empty for every other texture.
+    pub tuning: Vec<(String, f32)>,
 }
 
 /// An animated map's frames, stacked top to bottom in one texture: how
@@ -89,7 +105,7 @@ impl FrameStrip {
     /// renderer picks it): none before it starts, a one-shot's last
     /// once it is over, else round again.
     pub fn frame(&self, seconds: f32) -> u32 {
-        let index = (seconds * self.fps).floor().max(0.0) as u32;
+        let index = (seconds * self.fps).floor().fmax(0.0) as u32;
         if self.once {
             index.min(self.frames.saturating_sub(1))
         } else {
@@ -99,6 +115,15 @@ impl FrameStrip {
 }
 
 impl TextureFacts {
+    /// Whether the texture is added to the picture (TXI `blending
+    /// additive`, in any case). It can then only make what is behind it
+    /// brighter, and its black shows nothing.
+    pub fn adds_light(&self) -> bool {
+        self.blending == Blending::Additive
+            || (self.odd_blending.as_deref())
+                .is_some_and(|value| value.eq_ignore_ascii_case("additive"))
+    }
+
     pub fn from_txi(txi: &Txi, alpha: bool) -> TextureFacts {
         let joined = |keyword: &str| txi.get(keyword).map(|values| values.join(" "));
         let (blending, odd_blending) = match joined("blending").as_deref() {
@@ -138,6 +163,8 @@ impl TextureFacts {
                 .number("bumpmapscaling")
                 .filter(|scale| scale.is_finite() && *scale >= 0.0),
             is_bumpmap,
+            tangent_normal: None,
+            rm_has_coat: None,
             odd_blending,
             cycle: txi
                 .cycle()
@@ -147,6 +174,7 @@ impl TextureFacts {
             water_alpha: txi
                 .number("wateralpha")
                 .filter(|alpha| alpha.is_finite() && *alpha > 0.0 && *alpha <= 1.0),
+            tuning: Vec::new(),
         }
     }
 }
@@ -290,25 +318,65 @@ impl TextureIr {
                 faces.push(layer(index)?);
             }
         }
+        let is_cube = faces.len() == 6;
         let mut frame_mips = Vec::new();
-        if !texture.cube && texture.layers.len() > 1 {
+        if !is_cube && texture.layers.len() > 1 {
             for index in 0..texture.layers.len() {
                 frame_mips.push(layer(index)?);
             }
         }
-        Some(TextureIr {
+        let mut ir = TextureIr {
             faces,
             frame_mips,
             width,
             height,
             encoding,
             mips,
-            cube: texture.cube,
-            frames: if texture.cube {
-                1
-            } else {
-                texture.layers.len()
-            },
+            cube: is_cube,
+            frames: if is_cube { 1 } else { texture.layers.len() },
+            facts,
+        };
+        if ir.facts.is_bumpmap {
+            ir.cache_tangent_normal();
+        }
+        Some(ir)
+    }
+
+    /// Fast-path conversion for companion PBR data maps (`_n`, `_rm`, `_h`,
+    /// `_g`), which are sampled directly as linear data and never participate
+    /// in alpha sorting or punch-through cutout classification. Skips full-mip
+    /// alpha scans (`has_alpha`, `all_transparent`, `sort_key`,
+    /// `is_binary_alpha`), cutting 4K BC3/RGBA8 reload latency dramatically.
+    pub fn from_companion_texture(texture: &Texture, loose_txi: Option<&Txi>) -> Option<TextureIr> {
+        let encoding = encoding(texture);
+        let txi = loose_txi.unwrap_or(&texture.txi);
+        let facts = TextureFacts::from_txi(txi, false);
+        let make_mips = !texture.mips_stored
+            && encoding == Encoding::Rgba8
+            && txi.number("mipmap") != Some(0.0);
+        let chain = texture.layers.first()?;
+        let mut mips = Vec::with_capacity(chain.len());
+        if make_mips && let [first] = chain.as_slice() {
+            let rgba = texture.stored_rgba(0, 0)?;
+            mips = made_mips(rgba, first.width, first.height);
+        } else {
+            for (level, mip) in chain.iter().enumerate() {
+                if encoding != Encoding::Rgba8 {
+                    mips.push(blocks(texture.format, mip)?.to_vec());
+                } else {
+                    mips.push(texture.stored_rgba(0, level)?);
+                }
+            }
+        }
+        Some(TextureIr {
+            faces: Vec::new(),
+            frame_mips: Vec::new(),
+            width: texture.width() as u32,
+            height: texture.height() as u32,
+            encoding,
+            mips,
+            cube: false,
+            frames: 1,
             facts,
         })
     }
@@ -349,7 +417,7 @@ impl TextureIr {
             encoding: Encoding::Rgba8,
             mips: chain(&self.mips),
             frame_mips: self.frame_mips.iter().map(chain).collect(),
-            faces: self.faces.clone(),
+            faces: self.faces.iter().map(chain).collect(),
             facts: self.facts.clone(),
             ..*self
         }
@@ -410,9 +478,56 @@ impl TextureIr {
         self.frame_mips.iter_mut().for_each(&mut change);
     }
 
+    /// Whether this texture is a 6-face cubemap. Remains accurate even after
+    /// CPU pixel buffers (`faces`) are stripped.
+    pub fn is_cube(&self) -> bool {
+        self.cube || self.faces.len() == 6
+    }
+
+    /// Whether this texture still carries CPU pixel buffers (as opposed to
+    /// having been pixel-stripped after GPU upload to save host RAM).
+    pub fn has_pixels(&self) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
+        }
+        if self.is_cube() {
+            self.faces.len() == 6
+                && self
+                    .faces
+                    .iter()
+                    .all(|face| !face.is_empty() && !face[0].is_empty())
+        } else {
+            !self.mips.is_empty() && !self.mips[0].is_empty()
+        }
+    }
+
+    /// Returns a pixel-stripped copy preserving dimensions, encoding,
+    /// cube/frame metadata, and `TextureFacts` without cloning CPU pixels.
+    pub fn metadata_shell(&self) -> TextureIr {
+        TextureIr {
+            width: self.width,
+            height: self.height,
+            encoding: self.encoding,
+            mips: Vec::new(),
+            cube: self.is_cube(),
+            frames: self.frames,
+            facts: self.facts.clone(),
+            faces: Vec::new(),
+            frame_mips: Vec::new(),
+        }
+    }
+
+    /// Computes and caches [`looks_like_tangent_normal_map`] on `self.facts`
+    /// while CPU pixels are still present.
+    pub fn cache_tangent_normal(&mut self) {
+        if self.facts.tangent_normal.is_none() && self.has_pixels() {
+            self.facts.tangent_normal = Some(detect_tangent_normal_map(self));
+        }
+    }
+
     /// Whether this texture carries alpha mip chains eligible for Enhanced cutout coverage rescaling.
     pub fn can_rescale_alpha_mips(&self) -> bool {
-        !self.cube
+        !self.is_cube()
             && self.facts.alpha
             && !self.facts.all_transparent
             && self.mips.len() > 1
@@ -654,7 +769,7 @@ fn rescale_chain(
     if target <= 0.0 || target >= 1.0 {
         return;
     }
-    let max_scale = max_scale.max(1.0);
+    let max_scale = max_scale.fmax(1.0);
     for (level, data) in chain.iter_mut().enumerate().skip(1) {
         let mw = (width >> level).max(1);
         let mh = (height >> level).max(1);
@@ -715,8 +830,18 @@ fn rescale_chain(
 /// Returns true when a bump/normal texture looks like an RGB tangent-space
 /// normal map (predominantly blue Z+ normals around `(128, 128, 255)`) rather
 /// than a grayscale heightmap where `R == G == B`.
+///
+/// Uses the cached value in [`TextureFacts::tangent_normal`] when available so
+/// post-strip metadata queries remain accurate.
 pub fn looks_like_tangent_normal_map(ir: &TextureIr) -> bool {
-    if ir.cube || ir.mips.is_empty() || ir.encoding == Encoding::Rgba16Float {
+    if let Some(cached) = ir.facts.tangent_normal {
+        return cached;
+    }
+    detect_tangent_normal_map(ir)
+}
+
+fn detect_tangent_normal_map(ir: &TextureIr) -> bool {
+    if ir.is_cube() || ir.mips.is_empty() || ir.encoding == Encoding::Rgba16Float {
         return false;
     }
     let decoded;
@@ -752,7 +877,7 @@ pub fn looks_like_tangent_normal_map(ir: &TextureIr) -> bool {
     let mean_r = sum_r as f32 / count as f32;
     let mean_g = sum_g as f32 / count as f32;
     let mean_b = sum_b as f32 / count as f32;
-    mean_b > 175.0 && (mean_b - mean_r.max(mean_g)) > 45.0
+    mean_b > 175.0 && (mean_b - mean_r.fmax(mean_g)) > 45.0
 }
 
 /// An RGBA8 level of `width` × `height` at half its size (one texel at

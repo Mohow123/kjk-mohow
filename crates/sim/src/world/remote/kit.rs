@@ -6,6 +6,7 @@
 //! dice. Its numbers are fixed (`rules::remote`), so a droid never shifts
 //! what the story rolls next.
 
+use crate::math::DetFloat as _;
 use bevy_ecs::prelude::*;
 use collision::UNIT;
 
@@ -23,19 +24,19 @@ use crate::snapshot::SimId;
 #[allow(dead_code)]
 pub(crate) const BOLT_DAMAGE: u16 = rules::remote::bolt::DAMAGE;
 #[cfg(feature = "probes")]
-pub(crate) const HEAL_PERMILLE: i32 = rules::remote::dart::HEAL_PERMILLE;
+pub const HEAL_PERMILLE: i32 = rules::remote::dart::HEAL_PERMILLE;
 #[cfg(feature = "probes")]
-pub(crate) const REVIVE_PERMILLE: i32 = rules::remote::dart::REVIVE_PERMILLE;
+pub const REVIVE_PERMILLE: i32 = rules::remote::dart::REVIVE_PERMILLE;
 /// The `visualeffects.2da` rows a stim dart shows on its patient: KOTOR's
 /// medpac's (`VFX_IMP_HEALING_SMALL`), and its full heal's for one got up
 /// (`VFX_IMP_HEAL`).
-pub(crate) const HEALED_VISUAL: u16 = 1001;
-pub(crate) const REVIVED_VISUAL: u16 = 1019;
+pub const HEALED_VISUAL: u16 = 1001;
+pub const REVIVED_VISUAL: u16 = 1019;
 
 /// What a shock bolt strikes with: its fixed points, untyped, the sim's
 /// own (not a story's staged blow).
 #[cfg(feature = "probes")]
-pub(crate) fn bolt_source() -> Source {
+pub fn bolt_source() -> Source {
     bolt_source_with_rules(&rules::DEFAULTS)
 }
 
@@ -97,7 +98,7 @@ struct Deeds {
 }
 
 /// See the module documentation.
-pub(crate) fn kit(world: &mut World) {
+pub fn kit(world: &mut World) {
     if world.resource::<Remotes>().0.is_empty() {
         return;
     }
@@ -360,8 +361,8 @@ fn entry(from: Vec3, aim: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
             continue;
         }
         let (a, b) = ((min[i] - from[i]) / aim[i], (max[i] - from[i]) / aim[i]);
-        near = near.max(a.min(b));
-        far = far.min(a.max(b));
+        near = near.fmax(a.fmin(b));
+        far = far.fmin(a.fmax(b));
     }
     (near <= far).then_some(near)
 }

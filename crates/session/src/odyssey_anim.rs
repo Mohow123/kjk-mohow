@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use asset_odyssey::anim::{AnimationIr, NodeTrack};
 use sim::combat::effects::state as effect_state;
+use sim::combat::items::{Use as ItemUseKind, use_of as item_use_of};
 use sim::combat::sheet::Sheet;
-use sim::ground_nav::EXCHANGE_FLAG_DEFLECTED;
+use sim::ground_nav::{EXCHANGE_FLAG_CLOSE_THROW, EXCHANGE_FLAG_DEFLECTED};
 use sim::hooks::SimModeSpec;
 use sim::script::effects::Hold;
 use sim::{
@@ -42,7 +43,7 @@ pub const CROSS_FADE_DURATION_MS: f64 = 150.0;
 const WALK_SPEED_THRESHOLD_MPS: f32 = 0.20;
 
 /// Speed threshold (m/s) above which a moving actor switches from walk to run.
-const RUN_SPEED_THRESHOLD_MPS: f32 = 2.40;
+pub const RUN_SPEED_THRESHOLD_MPS: f32 = 2.40;
 
 /// The share of its maximum hit points below which a character is injured,
 /// and stands, walks and runs with the injured clips (`pauseinj`, `walkinj`,
@@ -132,6 +133,21 @@ impl JaAssets {
     /// (`ja_installed`), and whether the profile is Odyssey-native
     /// (`odyssey_profile`).
     pub const fn plan(ja_installed: bool, odyssey_profile: bool) -> Self {
+        Self::plan_for(ja_installed, odyssey_profile, false)
+    }
+
+    /// Like [`Self::plan`], honoring an explicit session policy (`force_stand_in`)
+    /// that keeps both simulation and presentation strictly JA-free even when
+    /// Jedi Academy is installed on this machine (e.g. a Classic-only co-op
+    /// session, a JA-free replay, or `--no-ja`).
+    pub const fn plan_for(ja_installed: bool, odyssey_profile: bool, force_stand_in: bool) -> Self {
+        if force_stand_in {
+            return if odyssey_profile {
+                Self::StandIn
+            } else {
+                Self::Missing
+            };
+        }
         match (ja_installed, odyssey_profile) {
             (true, _) => Self::Installed,
             (false, true) => Self::StandIn,
@@ -350,8 +366,9 @@ pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     // The angle between the two rotations comes from `atan2(sin, cos)`, because
     // the platform's own `acos` and `sin` differ in their last bits between C
     // libraries (see this crate's `clippy.toml`).
-    let theta = collision::trig::atan2_deg((1.0 - dot * dot).max(0.0).sqrt(), dot).to_radians();
-    let sin_theta = collision::trig::sin_cos(theta).0.max(1e-6);
+    let theta =
+        collision::trig::atan2_deg(sim::math::fmax(1.0 - dot * dot, 0.0).sqrt(), dot).to_radians();
+    let sin_theta = sim::math::fmax(collision::trig::sin_cos(theta).0, 1e-6);
     let w0 = collision::trig::sin_cos((1.0 - t) * theta).0 / sin_theta;
     let w1 = collision::trig::sin_cos(t * theta).0 / sin_theta;
     safe_normalize([
@@ -419,6 +436,21 @@ impl OdysseyActorState {
     /// the injured clips off.
     pub fn injured(&self) -> bool {
         !self.injured_anim_off && self.hp_ratio < INJURED_BELOW
+    }
+
+    /// The character as it is once a knockdown is over: it stands still. Its
+    /// fall is drawn over that (`knocked_down_clips`). A character whose body
+    /// has no clips of a fall keeps the status, and `select_base_clip` finds
+    /// it another clip.
+    pub fn under_its_fall(mut self, catalog: &OdysseyClipCatalog) -> Self {
+        if self.status == OdysseyStatusLoop::Knockdown {
+            self.speed_mps = 0.0;
+            self.running = false;
+            if knocked_down_clips(|clip| catalog.has(clip)).is_some() {
+                self.status = OdysseyStatusLoop::None;
+            }
+        }
+        self
     }
 
     /// Whether the character moves over the ground fast enough to walk.
@@ -512,7 +544,9 @@ impl OdysseyActorState {
         let max_hp = (i32::from(sheet.max_hp) * 100).max(1);
         let hp_ratio = (f.hp.max(0) as f32 / max_hp as f32).clamp(0.0, 1.0);
         let in_combat = f.combat_until > now_ms || f.target.is_some();
-        let weapon_drawn = !f.weapon_away(now_ms) && (!grip.is_saber() || f.saber.on);
+        let lowered = f.last_command.holds & sim::holds::LOWERED != 0;
+        let weapon_drawn =
+            !f.weapon_away(now_ms) && (!lowered || in_combat) && (!grip.is_saber() || f.saber.on);
         let stealth = f.covert.stealth || f.effects.invisible(now_ms).0;
         let status = status_from_fighter(&f, now_ms);
         let idle_variant = ((now_ms / 4000).wrapping_add(u64::from(entity.id.0)) % 2) as u8;
@@ -573,6 +607,7 @@ fn status_from_fighter(f: &sim::combat::Fighter, now_ms: u64) -> OdysseyStatusLo
 #[derive(Debug, Clone, Default)]
 pub struct OdysseyClipCatalog {
     clips: BTreeMap<String, Option<Arc<AnimationIr>>>,
+    by_row: BTreeMap<u16, String>,
 }
 
 impl OdysseyClipCatalog {
@@ -582,7 +617,10 @@ impl OdysseyClipCatalog {
         for name in names {
             clips.insert(name.to_ascii_lowercase(), None);
         }
-        Self { clips }
+        Self {
+            clips,
+            by_row: BTreeMap::new(),
+        }
     }
 
     /// Builds a catalog populated with full decoded [`AnimationIr`] clips.
@@ -591,7 +629,27 @@ impl OdysseyClipCatalog {
         for anim in anims {
             clips.insert(anim.name.to_ascii_lowercase(), Some(anim));
         }
-        Self { clips }
+        Self {
+            clips,
+            by_row: BTreeMap::new(),
+        }
+    }
+
+    /// Adds the clip `name` that the body plays for `animation`. A clip of
+    /// an `animations.2da` row (`creature::row_animation`) is found by that
+    /// row too (`name_for_row`). A script's `ANIMATION_…` constant is not a
+    /// row, although it can be the same number as one.
+    pub fn insert_animation(&mut self, animation: u16, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        self.clips.entry(lower.clone()).or_insert(None);
+        if let Some(row) = asset_odyssey::creature::animation_row(animation) {
+            self.by_row.insert(row, lower);
+        }
+    }
+
+    /// Returns the lowercase clip name registered for `animations.2da` `row`.
+    pub fn name_for_row(&self, row: u16) -> Option<&str> {
+        self.by_row.get(&row).map(String::as_str)
     }
 
     /// Inserts or replaces one clip.
@@ -620,13 +678,16 @@ impl OdysseyClipCatalog {
             "castout3",
             "castout",
             "throwgren",
+            "throwgren1",
             "inject",
+            "activate",
             "pausepsn",
             "horror",
             "choke",
             "whirlwind",
-            "kdbck",
-            "kdbckloop",
+            "g1x1",
+            "g1y1",
+            "g1z1",
             "paralyzed",
             "sleep",
             "disabled",
@@ -816,6 +877,20 @@ pub fn weapon_draw_candidates(grip: WeaponGripStyle, is_k1: bool) -> &'static [&
     }
 }
 
+/// KOTOR's clips of a body that is knocked down: the first of the two sets of
+/// which the body `has` every clip. It plays the first clip for as long as a
+/// push moves it. Then it drops to the floor with the second, and gets up with
+/// the third. A person has the clips of `animations.2da` rows 84 to 86, and a
+/// creature or a droid those of rows 271 to 273, in both games.
+pub fn knocked_down_clips(has: impl Fn(&str) -> bool) -> Option<[&'static str; 3]> {
+    [
+        ["g1x1", "g1y1", "g1z1"],
+        ["ckdbcklp", "ckdbck", "cgustandb"],
+    ]
+    .into_iter()
+    .find(|set| set.iter().all(|clip| has(clip)))
+}
+
 /// Ordered candidate status-effect loop clips.
 pub fn status_loop_candidates(
     status: OdysseyStatusLoop,
@@ -839,9 +914,9 @@ pub fn status_loop_candidates(
         }
         OdysseyStatusLoop::Knockdown => {
             if is_creature {
-                &["kdbck", "cdamages", "cpause1", "pause1"]
+                &["ckdbcklp", "cdamages", "cpause1", "pause1"]
             } else {
-                &["kdbck", "kdbckloop", "sleep", "dead1", "pause1"]
+                &["g1x1", "sleep", "dead1", "pause1"]
             }
         }
         OdysseyStatusLoop::Fear => {
@@ -1406,13 +1481,26 @@ pub fn select_paired_exchange_clips(
             (att, def)
         }
         CombatExchangeKind::GrenadeThrow => {
-            let att = vec![
-                "throwgren".into(),
-                "g8a1".into(),
-                "g0a1".into(),
-                "cpause1".into(),
-                "pause1".into(),
-            ];
+            let close = exchange.flags & EXCHANGE_FLAG_CLOSE_THROW != 0;
+            let att = if close {
+                vec![
+                    "throwgren1".into(),
+                    "throwgren".into(),
+                    "g8a1".into(),
+                    "g0a1".into(),
+                    "cpause1".into(),
+                    "pause1".into(),
+                ]
+            } else {
+                vec![
+                    "throwgren".into(),
+                    "throwgren1".into(),
+                    "g8a1".into(),
+                    "g0a1".into(),
+                    "cpause1".into(),
+                    "pause1".into(),
+                ]
+            };
             let def = if answer_hurt && exchange.defender.is_some() {
                 vec![format!("g{w_d}d1"), "cdamages".into(), "pause1".into()]
             } else {
@@ -1420,10 +1508,25 @@ pub fn select_paired_exchange_clips(
             };
             (att, def)
         }
-        CombatExchangeKind::ItemUse => (
-            vec!["inject".into(), "pause1".into(), "cpause1".into()],
-            Vec::new(),
-        ),
+        CombatExchangeKind::ItemUse => {
+            let activate = matches!(
+                item_use_of(exchange.swing_row),
+                Some(
+                    ItemUseKind::Shield { .. } | ItemUseKind::Activated | ItemUseKind::Squad { .. }
+                )
+            );
+            let att = if activate {
+                vec![
+                    "activate".into(),
+                    "inject".into(),
+                    "pause1".into(),
+                    "cpause1".into(),
+                ]
+            } else {
+                vec!["inject".into(), "pause1".into(), "cpause1".into()]
+            };
+            (att, Vec::new())
+        }
         CombatExchangeKind::ForceLeap => {
             let att = if matches!(w_a, 2..=4) {
                 vec![
@@ -1462,12 +1565,7 @@ pub fn select_paired_exchange_clips(
             let def = if exchange.defender_grip.is_creature() {
                 vec!["cdamages".into(), "cpause1".into()]
             } else {
-                vec![
-                    "kdbck".into(),
-                    "pausepsn".into(),
-                    "cdamages".into(),
-                    "pause1".into(),
-                ]
+                vec!["pausepsn".into(), "cdamages".into(), "pause1".into()]
             };
             (att, def)
         }
@@ -1513,13 +1611,23 @@ pub fn select_paired_exchange_clips(
     let attacker_clip = if att_cands.is_empty() {
         None
     } else {
-        attacker_catalog.pick_owned(&att_cands).map(wrap)
+        let row_pick = (exchange.kind.swings_a_clip())
+            .then(|| attacker_catalog.name_for_row(exchange.swing_row))
+            .flatten()
+            .filter(|name| attacker_catalog.has(name))
+            .map(str::to_string);
+        row_pick
+            .or_else(|| attacker_catalog.pick_owned(&att_cands))
+            .map(wrap)
     };
     let defender_clip = if def_cands.is_empty() || exchange.defender.is_none() {
         None
     } else {
         let cat = defender_catalog.unwrap_or(attacker_catalog);
-        cat.pick_owned(&def_cands).map(wrap)
+        let row_pick = (cat.name_for_row(exchange.answer_row))
+            .filter(|name| cat.has(name))
+            .map(str::to_string);
+        row_pick.or_else(|| cat.pick_owned(&def_cands)).map(wrap)
     };
 
     PairedExchangeClips {
@@ -1567,10 +1675,10 @@ fn defender_melee_response(
         }
     } else if answer_hurt {
         vec![
-            format!("g{w_d}g1"),
             format!("g{w_d}d1"),
             "cdamages".into(),
             "pauseinj".into(),
+            format!("g{w_d}g1"),
             "pause1".into(),
         ]
     } else if blade_duel {
@@ -1608,7 +1716,7 @@ pub fn sample_odyssey_clip(
     time_s: f32,
     looping: bool,
 ) -> Vec<BonePose> {
-    let len = clip.length.max(1e-4);
+    let len = sim::math::fmax(clip.length, 1e-4);
     let t = if looping {
         time_s.rem_euclid(len)
     } else {
@@ -1653,7 +1761,7 @@ fn sample_vec3_track(keys: &[(f32, [f32; 3])], t: f32) -> Option<[f32; 3]> {
         .clamp(1, keys.len() - 1);
     let (t0, v0) = keys[idx - 1];
     let (t1, v1) = keys[idx];
-    let alpha = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+    let alpha = ((t - t0) / sim::math::fmax(t1 - t0, 1e-6)).clamp(0.0, 1.0);
     Some([
         v0[0] + (v1[0] - v0[0]) * alpha,
         v0[1] + (v1[1] - v0[1]) * alpha,
@@ -1675,7 +1783,7 @@ fn sample_quat_track(keys: &[(f32, [f32; 4])], t: f32) -> Option<[f32; 4]> {
         .clamp(1, keys.len() - 1);
     let (t0, q0) = keys[idx - 1];
     let (t1, q1) = keys[idx];
-    let alpha = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+    let alpha = ((t - t0) / sim::math::fmax(t1 - t0, 1e-6)).clamp(0.0, 1.0);
     Some(quat_slerp(q0, q1, alpha))
 }
 
@@ -1835,30 +1943,70 @@ impl OdysseyAnimRuntime {
         peer_catalogs: &BTreeMap<SimId, OdysseyClipCatalog>,
         now_ms: u64,
     ) -> Option<SelectedOdysseyClip> {
+        // Own active cast, item use, grenade throw, or Force leap must not be
+        // cut short by an incoming enemy attack's defender reaction while alive.
+        let own_action = state
+            .alive
+            .then(|| {
+                exchanges
+                    .iter()
+                    .rev()
+                    .filter(|ex| {
+                        ex.is_active_at(now_ms)
+                            && ex.attacker == state.entity_id
+                            && matches!(
+                                ex.kind,
+                                CombatExchangeKind::GrenadeThrow
+                                    | CombatExchangeKind::ItemUse
+                                    | CombatExchangeKind::ForceCast
+                                    | CombatExchangeKind::ForceLeap
+                                    | CombatExchangeKind::MeleeStrike
+                                    | CombatExchangeKind::SaberClash
+                                    | CombatExchangeKind::Flurry
+                                    | CombatExchangeKind::PowerAttack
+                                    | CombatExchangeKind::CriticalStrike
+                                    | CombatExchangeKind::BlasterFire
+                            )
+                    })
+                    .find_map(|ex| {
+                        let def_cat = ex.defender.and_then(|d| peer_catalogs.get(&d));
+                        select_paired_exchange_clips(ex, catalog, def_cat).attacker_clip
+                    })
+            })
+            .flatten();
         // Check active paired combat exchanges (newest first) involving this actor.
-        let paired = exchanges
-            .iter()
-            .rev()
-            .filter(|ex| ex.is_active_at(now_ms))
-            .find_map(|ex| {
-                if ex.attacker == state.entity_id {
-                    let def_cat = ex.defender.and_then(|d| peer_catalogs.get(&d));
-                    select_paired_exchange_clips(ex, catalog, def_cat).attacker_clip
-                } else if ex.defender == Some(state.entity_id) {
-                    // A defender that walks or runs keeps its walk or run
-                    // clip (`OdysseyActorState::reacts_to_blows`).
-                    if !state.reacts_to_blows() {
-                        return None;
+        let paired = own_action.or_else(|| {
+            exchanges
+                .iter()
+                .rev()
+                .filter(|ex| ex.is_active_at(now_ms))
+                .find_map(|ex| {
+                    if ex.attacker == state.entity_id {
+                        let def_cat = ex.defender.and_then(|d| peer_catalogs.get(&d));
+                        select_paired_exchange_clips(ex, catalog, def_cat).attacker_clip
+                    } else if ex.defender == Some(state.entity_id) {
+                        // A defender that walks or runs keeps its walk or run
+                        // clip (`OdysseyActorState::reacts_to_blows`).
+                        if !state.reacts_to_blows() {
+                            return None;
+                        }
+                        let att_cat = peer_catalogs.get(&ex.attacker).unwrap_or(catalog);
+                        select_paired_exchange_clips(ex, att_cat, Some(catalog)).defender_clip
+                    } else {
+                        None
                     }
-                    let att_cat = peer_catalogs.get(&ex.attacker).unwrap_or(catalog);
-                    select_paired_exchange_clips(ex, att_cat, Some(catalog)).defender_clip
-                } else {
-                    None
-                }
-            });
+                })
+        });
+
+        // A knockdown breaks off a character's own attack or cast, and one that
+        // is down shows no reaction to a blow. KOTOR's knocked-down clips take
+        // the place of both.
+        let down = state.status == OdysseyStatusLoop::Knockdown;
 
         let chosen = if state.alive {
-            paired.or_else(|| select_base_clip(state, catalog))
+            paired
+                .filter(|_| !down)
+                .or_else(|| select_base_clip(state, catalog))
         } else {
             // Dead actors play death/corpse clips (or Death exchange).
             paired
@@ -1882,15 +2030,16 @@ impl OdysseyAnimRuntime {
     pub fn synthetic_clip(name: &str, length: f32, node: &str, rot_z_rad: f32) -> Arc<AnimationIr> {
         let q0 = QUAT_IDENTITY;
         let q1 = quat_from_rotation_z(rot_z_rad);
+        let len = sim::math::fmax(length, 0.1);
         Arc::new(AnimationIr {
             name: name.to_string(),
-            length: length.max(0.1),
+            length: len,
             transition: CROSS_FADE_DURATION_S,
             root: None,
             tracks: vec![NodeTrack {
                 node: node.to_string(),
-                positions: vec![(0.0, [0.0, 0.0, 0.0]), (length.max(0.1), [0.0, 0.0, 0.0])],
-                orientations: vec![(0.0, q0), (length.max(0.1), q1)],
+                positions: vec![(0.0, [0.0, 0.0, 0.0]), (len, [0.0, 0.0, 0.0])],
+                orientations: vec![(0.0, q0), (len, q1)],
             }],
             settings: Vec::new(),
             events: Vec::new(),

@@ -165,7 +165,15 @@ fn show(
         Option<ResMut<IncomingModFloatingFeedback>>,
     ),
     mut facts: ResMut<console::DumpFacts>,
+    session_gen: Option<Res<crate::session_flow::SessionGen>>,
+    origin: Option<Res<crate::scene::RenderOrigin>>,
+    mut seen_gen: Local<u64>,
 ) {
+    let generation = session_gen.map_or(0, |session| session.0);
+    if *seen_gen != generation {
+        *seen_gen = generation;
+        *damages = Damages::default();
+    }
     let snapshot = presented.0.current();
     // What the sim floats (over whom, the strref) and what was drawn.
     if facts.wanted() {
@@ -310,6 +318,7 @@ fn show(
                     hitboxes.as_deref(),
                     &places,
                     camera,
+                    origin.as_deref(),
                 )?;
                 Some(ui::vm::FloatyView {
                     text: words.clone(),
@@ -331,6 +340,7 @@ fn floor_labels(
     presented: Res<PresentedSnapshot>,
     (swap, seat): (Option<Res<SceneSwap>>, Option<Res<OwnSeat>>),
     cameras: Query<(&GlobalTransform, &Camera), SceneCamera>,
+    origin: Option<Res<crate::scene::RenderOrigin>>,
     mut ui: ResMut<Ui>,
 ) {
     if swap.is_none_or(|swap| swap.level.name() != crate::floor_arena::NAME) {
@@ -346,7 +356,7 @@ fn floor_labels(
         return;
     };
     for (middle, words) in crate::floor_arena::labels(me.position) {
-        let at = crate::scene::game_to_bevy() * Vec3::from_array(middle);
+        let at = crate::scene::to_bevy_world(Vec3::from_array(middle), origin.as_deref());
         let Some(share) = camera
             .world_to_viewport(place, at)
             .ok()

@@ -27,8 +27,10 @@ pub(super) fn checks() -> sim::probe::Checks {
         ("ADS follows the zoom", ads_follows_zoom()),
         ("aim the same in every camera", aim_same_in_every_camera()),
         ("stick turn while aiming", stick_turn_while_aiming()),
+        ("triggers turn on screens", triggers_turn_on_screens()),
         ("parked axis", parked_axis()),
         ("stick step", stick_step()),
+        ("stick full at any angle", stick_any_angle()),
         ("keys over stick", keys_over_stick()),
         ("stick directed", stick_directed()),
         ("stick strafes", stick_strafes()),
@@ -42,6 +44,7 @@ pub(super) fn checks() -> sim::probe::Checks {
         ("feat attack chord", feat_chord()),
         ("remapped modifier", remapped_modifier()),
         ("stick after the wheel", stick_after_wheel()),
+        ("saber style on the orbit chord", style_on_orbit_chord()),
         ("control tokens", control_tokens()),
         ("keys held through a screen", held_through_screen()),
         ("D-pad repeats in menus", dpad_repeats()),
@@ -147,7 +150,10 @@ fn wheel_bumpers() -> Result<String, String> {
     use GamepadButton::South;
     let (mut world, pad) = PadWorld::sampling();
     world.button(pad, RB, true);
-    world.0.insert_resource(crate::wheel_view::Wheel::opened());
+    world.0.insert_resource(crate::hud_api::ActionWheelState {
+        open: true,
+        ..Default::default()
+    });
     world.button(pad, SHIFT, true);
     let stepped = world.actions();
     let step = (
@@ -244,13 +250,59 @@ fn feat_chord() -> Result<String, String> {
     )
 }
 
+/// Through bevy's own pad messages and play's reading of them (`sample`): LB
+/// with the D-pad's left is shared by the saber style and the camera's orbit
+/// (`TAP_ON_ORBIT`). The official layout moved both there from the right
+/// stick's click, which locks the camera on now. While the chord is down,
+/// the saber style is held, so that a blade's style cycles in the sim
+/// (`sim_host::player_command`). When the chord is let go and the right
+/// stick did not turn the camera meanwhile, the saber style is pressed on
+/// that frame, so that the pistol grip key switches the grip (`grip_view`).
+/// When the stick turned the camera while the chord was down, letting go
+/// presses nothing.
+fn style_on_orbit_chord() -> Result<String, String> {
+    use GamepadButton::DPadLeft;
+    let (mut world, pad) = PadWorld::sampling();
+    world.button(pad, SHIFT, true);
+    world.button(pad, DPadLeft, true);
+    let down = world.actions();
+    world.button(pad, DPadLeft, false);
+    let tapped = world.actions();
+    world.button(pad, DPadLeft, true);
+    // A stick's first change is small, so that it does not read as parked.
+    world.across(pad, 0.1);
+    world.across(pad, 0.9);
+    world.0.update();
+    world.across(pad, 0.0);
+    world.0.update();
+    world.button(pad, DPadLeft, false);
+    let turned = world.actions();
+    world.button(pad, SHIFT, false);
+    let seen = [
+        down.held(Action::SaberStyle),
+        down.pressed(Action::SaberStyle),
+        tapped.pressed(Action::SaberStyle),
+        turned.pressed(Action::SaberStyle),
+    ];
+    check(
+        seen == [true, false, true, false],
+        format!(
+            "held and pressed with LB and the D-pad's left down, pressed as the D-pad is let go, \
+             pressed as it is let go after turning the camera: {seen:?}"
+        ),
+    )
+}
+
 /// Through bevy's own pad messages: the right stick pushed to the side
 /// while the power wheel is open moves the wheel's pointer. When the wheel
 /// closes with the stick still pushed, the stick turns nothing. The stick
 /// turns the camera again once it has been back in its middle.
 fn stick_after_wheel() -> Result<String, String> {
     let (mut world, pad) = PadWorld::sampling();
-    world.0.insert_resource(crate::wheel_view::Wheel::opened());
+    world.0.insert_resource(crate::hud_api::ActionWheelState {
+        open: true,
+        ..Default::default()
+    });
     let look = |world: &mut PadWorld, x: f32| {
         world.across(pad, x);
         // Play reads the stick on the frame after it moved.
@@ -260,7 +312,9 @@ fn stick_after_wheel() -> Result<String, String> {
     // A stick's first change is small, so that it does not read as parked.
     look(&mut world, 0.1);
     let open = look(&mut world, 0.9);
-    world.0.insert_resource(crate::wheel_view::Wheel::default());
+    world
+        .0
+        .insert_resource(crate::hud_api::ActionWheelState::default());
     let closed = [0.9, 0.5].map(|x| look(&mut world, x));
     let rested = look(&mut world, 0.0);
     let again = look(&mut world, 0.9);
@@ -281,9 +335,10 @@ fn item_step() -> Result<String, String> {
     use GamepadButton::{DPadLeft, DPadRight, South};
     let (mut world, pad) = PadWorld::sampling();
     let slot = crate::settings::BAR[0];
-    world
-        .0
-        .insert_resource(crate::pick_view::Picking::choosing_medpacs(slot));
+    world.0.insert_resource(crate::hud_api::ActionPickState {
+        holding: true,
+        choosing: Some(slot),
+    });
     world.button(pad, SHIFT, true);
     world.button(pad, South, true);
     world.button(pad, SHIFT, false);
@@ -383,6 +438,21 @@ impl PadWorld {
         self.0.update();
     }
 
+    /// Pulls `button` of `pad` (a trigger) to `value`, from 0 to 1, for a
+    /// frame.
+    fn pull(&mut self, pad: Entity, button: GamepadButton, value: f32) {
+        use bevy::input::gamepad::{RawGamepadButtonChangedEvent, RawGamepadEvent};
+        self.0.world_mut().write_message(RawGamepadEvent::Button(
+            RawGamepadButtonChangedEvent::new(pad, button, value),
+        ));
+        self.0.update();
+    }
+
+    /// The turn the screens were sent on the last frame.
+    fn screen_turn(&self) -> f32 {
+        self.0.world().resource::<ScreenKeys>().2
+    }
+
     /// Moves `axis` of `pad` to `value` for a frame.
     fn axis(&mut self, pad: Entity, axis: GamepadAxis, value: f32) {
         use bevy::input::gamepad::{RawGamepadAxisChangedEvent, RawGamepadEvent};
@@ -428,9 +498,11 @@ impl PadWorld {
                 SCREEN_FRAME,
                 &mut held,
                 &mut None,
+                crate::input_devices::Reading::ALL,
             );
             seen.0.extend(input.keys);
             seen.1.extend(input.raw);
+            seen.2 = input.turn;
         }
         let mut world = PadWorld::new();
         world
@@ -461,9 +533,10 @@ impl PadWorld {
     }
 }
 
-/// The moves and raw input names the screens were sent (`PadWorld::screens`).
+/// The moves and raw input names the screens were sent, and the turn they
+/// were last sent (`PadWorld::screens`).
 #[derive(Resource, Default)]
-struct ScreenKeys(Vec<ui::input::Key>, Vec<String>);
+struct ScreenKeys(Vec<ui::input::Key>, Vec<String>, f32);
 
 /// How long each frame of `PadWorld::screens` lasts (seconds).
 const SCREEN_FRAME: f32 = 1.0 / 60.0;
@@ -548,6 +621,42 @@ fn stick_step() -> Result<String, String> {
     check(
         (light, half, full, back) == (26, 76, 127, (-127, 0)) && walks(light, 0) && !walks(full, 0),
         format!("light {light}, half {half}, full {full}, back {back:?}"),
+    )
+}
+
+/// A stick pushed all the way asks for a full run at any angle. Its longer
+/// axis is 127, and the two axes keep the stick's angle to within 1°. A
+/// stick pushed half way asks for the same speed along a diagonal as
+/// straight ahead.
+fn stick_any_angle() -> Result<String, String> {
+    let read = |degrees: f32, push: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        step(
+            &Actions {
+                stick: Vec2::new(sin * push, cos * push),
+                ..Actions::default()
+            },
+            false,
+            || false,
+        )
+    };
+    let longest = |(forward, right): (i8, i8)| forward.unsigned_abs().max(right.unsigned_abs());
+    let mut wrong = Vec::new();
+    for degrees in (0..=90).step_by(5).map(|d| d as f32) {
+        let axes = read(degrees, 1.0);
+        let angle = f32::from(axes.1).atan2(f32::from(axes.0)).to_degrees();
+        if longest(axes) != 127 || (angle - degrees).abs() > 1.0 {
+            wrong.push(format!("{degrees}°: {axes:?}"));
+        }
+    }
+    let (half_ahead, half_diagonal) = (read(0.0, 0.5), read(45.0, 0.5));
+    check(
+        wrong.is_empty() && longest(half_ahead) == longest(half_diagonal),
+        format!(
+            "a full push at 45° gives {:?}; wrong angles: {wrong:?}; a half push gives \
+             {half_ahead:?} ahead and {half_diagonal:?} along a diagonal",
+            read(45.0, 1.0)
+        ),
     )
 }
 
@@ -843,6 +952,7 @@ fn remapped_modifier() -> Result<String, String> {
             SCREEN_FRAME,
             &mut held,
             &mut None,
+            crate::input_devices::Reading::ALL,
         );
         seen.0.extend(input.keys);
         seen.1.extend(input.raw);
@@ -1373,6 +1483,47 @@ fn emulated_controller_camera_triggers_start() -> Result<String, String> {
             "turn_x={turn_x:?}, turn_y={turn_y:?}, rt_attack={}, rt_turn={:?}, other_axis_turn={other_axis_turn:?}, start_in_play={start_in_play}, start_on_screen={start_on_screen}",
             rt_actions.held(Action::Attack),
             rt_actions.turn
+        ),
+    )
+}
+
+/// On a screen, the triggers turn as the right stick does (the character
+/// page's figure): the right trigger as a push to the right, the left as a
+/// push to the left, as far as each is pulled. A light pull inside the dead
+/// zone, or both pulled alike, turns nothing, and the stick pushed further
+/// than the triggers are pulled wins.
+fn triggers_turn_on_screens() -> Result<String, String> {
+    use GamepadButton::{LeftTrigger2, RightTrigger2};
+    let (mut world, pad) = PadWorld::screens();
+    let mut turned = Vec::new();
+    let mut turn = |world: &mut PadWorld, button: GamepadButton, value: f32| {
+        world.pull(pad, button, value);
+        turned.push(world.screen_turn());
+    };
+    turn(&mut world, RightTrigger2, 1.0);
+    turn(&mut world, RightTrigger2, 0.5);
+    turn(&mut world, RightTrigger2, 0.1);
+    turn(&mut world, RightTrigger2, 0.0);
+    turn(&mut world, LeftTrigger2, 1.0);
+    turn(&mut world, RightTrigger2, 1.0);
+    turn(&mut world, RightTrigger2, 0.0);
+    // The stick swept from rest, so that it counts (`Settle`), then pushed
+    // to the left further than the left trigger is pulled (0.5).
+    world.pull(pad, LeftTrigger2, 0.5);
+    world.axis(pad, GamepadAxis::RightStickX, 0.1);
+    world.axis(pad, GamepadAxis::RightStickX, -0.9);
+    let stick = world.screen_turn();
+    let near = |found: f32, wanted: f32| (found - wanted).abs() < 1e-3;
+    let wanted = [1.0, 0.5, 0.0, 0.0, -1.0, 0.0, -1.0];
+    let ok = turned
+        .iter()
+        .zip(wanted)
+        .all(|(found, wanted)| near(*found, wanted))
+        && stick < -0.8;
+    check(
+        ok,
+        format!(
+            "trigger turns {turned:?} (wanted {wanted:?}), stick over the left trigger {stick}"
         ),
     )
 }

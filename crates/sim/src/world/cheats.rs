@@ -103,27 +103,7 @@ impl Cheats {
     }
 }
 
-/// What became of a cheat order (`Notice::Cheat`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    /// The order was carried out.
-    Done,
-    /// The cheat rule is Off.
-    Off,
-    /// The cheat rule lets only the host cheat.
-    HostOnly,
-    /// The order names another player's character, or a companion that
-    /// another player leads.
-    NotYours,
-    /// The order names a template, a script, a tag or an object that does
-    /// not exist here.
-    Unknown,
-    /// The order would kill a party member or a creature the story needs.
-    Protected,
-    /// The order works only on the Debug Mode map and the other combat
-    /// test levels.
-    ArenaOnly,
-}
+pub use sim_world::notice::CheatOutcome as Outcome;
 
 /// Tells the player of `own` what became of an order.
 pub(super) fn tell(out: &mut Out, own: ObjectId, outcome: Outcome) {
@@ -307,7 +287,7 @@ fn carry(
                     string: fmt_odyssey::code_page_bytes(&params.text),
                 })
             });
-            state.pending.push(pending);
+            state.pending.push_back(pending);
             Outcome::Done
         }
     }
@@ -342,8 +322,9 @@ fn kill(view: &View, state: &mut State, acting: ObjectId, who: &Mark) -> Outcome
     if character.party || character.sheet.flags & (flags::PLOT | flags::IMMORTAL) != 0 {
         return Outcome::Protected;
     }
-    let id = state.next_effect;
-    state.next_effect = state.next_effect.wrapping_add(1);
+    let Some(id) = state.next_effect.take() else {
+        return Outcome::Unknown;
+    };
     state.applied.push(script::effects::Applied {
         target: thing.id,
         by: acting,

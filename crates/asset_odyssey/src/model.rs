@@ -1,6 +1,9 @@
 //! A model as the renderer needs it: a flat node list with world
 //! transforms, and drawable meshes with their own vertex and index buffers.
 
+use fmt_odyssey::DetFloat as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use fmt_odyssey::mdl::{self, Model, Node};
 use mdl::{
     CONTROLLER_ALPHA as ALPHA, CONTROLLER_LIGHT_COLOR as LIGHT_COLOR,
@@ -18,8 +21,16 @@ pub const IDENTITY: Matrix = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct ModelIr {
+    /// Unique non-zero identity assigned when a model is converted from a parsed
+    /// Odyssey `.mdl` (`ModelIr::from_model`). Clones keep the same identity so
+    /// derived clip and rigid-node caches stay bound to the exact source model
+    /// across campaigns, mod profiles, and module overrides. Zero marks a
+    /// synthetic model that does not share global caches.
+    pub id: u64,
     pub name: String,
     pub supermodel: Option<String>,
     pub nodes: Vec<NodeIr>,
@@ -81,10 +92,11 @@ pub struct NodeIr {
 pub enum Refusal {
     /// The mesh is marked not to render (walkmeshes, shadow volumes).
     NotRendered,
-    /// A lightsaber's blade (the node's saber flag), built from its own
-    /// vertex data (not read), drawn with its texture (reone draws a saber
-    /// mesh with its own); a hilt's flat planes share that texture. Its box
-    /// in the node's space (min x, y, z, max), as its header has it.
+    /// A lightsaber's blade (the node's saber flag), drawn with its texture
+    /// (reone draws a saber mesh with its own); a hilt's flat planes share
+    /// that texture. Its box in the node's space (min x, y, z, max), as its
+    /// header has it. The model does not draw it: the blade is drawn on its
+    /// own while the lightsaber is lit (`weapons::kotor_blades`).
     ///
     /// `node` is the index of the blade's node in the model. A blade is
     /// placed by that node, never by its name: the games draw each blade
@@ -94,6 +106,9 @@ pub enum Refusal {
         node: usize,
         texture: Option<String>,
         bounds: [f32; 6],
+        /// The blade as the games draw it, in the node's space at the size
+        /// the model's clips grow it to. `None` when the file lacks it.
+        shape: Option<BladeShape>,
     },
     NoVertices,
     NoFaces,
@@ -104,7 +119,18 @@ pub enum Refusal {
     FaceOutsideVertices,
 }
 
-#[derive(Debug, Clone)]
+/// The mesh of a lightsaber's blade (`Refusal::SaberBlade`).
+#[derive(Clone, PartialEq)]
+pub struct BladeShape(pub Box<MeshIr>);
+
+impl std::fmt::Debug for BladeShape {
+    /// Only its size, because reports print each refusal.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} vertices", self.0.positions.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MeshIr {
     pub node: usize,
     pub positions: Vec<[f32; 3]>,
@@ -140,7 +166,7 @@ pub struct MeshIr {
 
 /// A danglymesh as its header has it: per vertex a constraint (0 to 255)
 /// and a rest place in the node's space, and the spring's three numbers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DanglyIr {
     pub displacement: f32,
     pub tightness: f32,
@@ -165,7 +191,7 @@ impl MeshIr {
 /// A skinned mesh's bones. `joints[slot]` is the node driving bone slot
 /// `slot`; `inverse_binds[slot]` takes the mesh's rest-pose vertices into
 /// that bone's space. Per vertex, four slots and their weights.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SkinIr {
     pub joints: Vec<usize>,
     /// From the file's `qbones`/`tbones` (reone: translate × rotate).
@@ -459,8 +485,8 @@ impl ModelIr {
     pub fn bounds(&self, worlds: &[Matrix]) -> Option<[f32; 6]> {
         self.mesh_bounds(worlds).into_iter().reduce(|mut all, b| {
             for axis in 0..3 {
-                all[axis] = all[axis].min(b[axis]);
-                all[axis + 3] = all[axis + 3].max(b[axis + 3]);
+                all[axis] = all[axis].fmin(b[axis]);
+                all[axis + 3] = all[axis + 3].fmax(b[axis + 3]);
             }
             all
         })
@@ -482,8 +508,8 @@ impl ModelIr {
             let mut take = |at: [f32; 3]| {
                 let b = bounds.get_or_insert([at[0], at[1], at[2], at[0], at[1], at[2]]);
                 for axis in 0..3 {
-                    b[axis] = b[axis].min(at[axis]);
-                    b[axis + 3] = b[axis + 3].max(at[axis]);
+                    b[axis] = b[axis].fmin(at[axis]);
+                    b[axis + 3] = b[axis + 3].fmax(at[axis]);
                 }
             };
             match &mesh.skin {
@@ -540,6 +566,7 @@ impl ModelIr {
 
     pub fn from_model(model: &Model) -> ModelIr {
         let mut ir = ModelIr {
+            id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
             name: model.name.clone(),
             supermodel: model.supermodel.clone(),
             nodes: Vec::new(),
@@ -558,9 +585,6 @@ impl ModelIr {
         };
         let mut built = Built::default();
         ir.add(&model.root, None, &IDENTITY, 1.0, (0, &mut built));
-        for animation in &mut ir.animations {
-            animation.strip_rest_orientations(&ir.nodes);
-        }
         for (mesh, source, owner) in built.skins {
             let node = ir.meshes[mesh].node;
             ir.meshes[mesh].skin = skin(&ir.nodes, &built.models[owner], node, source);
@@ -649,7 +673,19 @@ impl ModelIr {
                     }
                     self.meshes.push(drawable);
                 }
-                Err(refusal) => self.refusals.push((node.name.clone(), refusal)),
+                Err(mut refusal) => {
+                    if let Refusal::SaberBlade {
+                        shape: Some(BladeShape(shape)),
+                        ..
+                    } = &mut refusal
+                    {
+                        let grown = if scale == 0.0 { parent_scale } else { scale };
+                        if grown != 1.0 && grown != 0.0 {
+                            shape.scale(grown);
+                        }
+                    }
+                    self.refusals.push((node.name.clone(), refusal));
+                }
             }
         }
         let hangs = node.reference.as_ref().is_some_and(|reference| {
@@ -668,6 +704,8 @@ impl ModelIr {
                 node,
                 texture: texture_name(&mesh.textures[0]),
                 bounds: mesh.bounds,
+                shape: (!mesh.positions.is_empty())
+                    .then(|| BladeShape(Box::new(Self::drawable(node, source, mesh)))),
             });
         }
         if !mesh.render {
@@ -690,6 +728,13 @@ impl ModelIr {
         {
             return Err(Refusal::FaceOutsideVertices);
         }
+        Ok(Self::drawable(node, source, mesh))
+    }
+
+    /// `mesh` of the model's node `node` (`source`), whose faces all name
+    /// vertices that it has.
+    fn drawable(node: usize, source: &Node, mesh: &mdl::Mesh) -> MeshIr {
+        let vertices = mesh.positions.len();
         // A mesh naming no texture is kept: a creature's body texture can
         // supply one (both references apply it to such meshes), and the
         // scene hides any mesh whose textures all fail to load.
@@ -697,7 +742,7 @@ impl ModelIr {
             texture_name(&mesh.textures[0]),
             texture_name(&mesh.textures[1]),
         );
-        Ok(MeshIr {
+        MeshIr {
             node,
             positions: mesh.positions.clone(),
             normals: repair_zero_normals(&mesh.positions, &mesh.normals, &mesh.faces),
@@ -742,6 +787,6 @@ impl ModelIr {
                     rest: dangly.positions.clone(),
                 }),
             referenced: false,
-        })
+        }
     }
 }

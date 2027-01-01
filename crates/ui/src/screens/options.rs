@@ -1,8 +1,7 @@
 //! The options pages (`optionsmain`, `optgameplay`, `optmouse`,
-//! `optsound`, `optfeedback`), each a
+//! `optsound`, `optsoundadv`, `optfeedback`), each a
 //! table of what its controls do: a check box, slider or stepped button
-//! bound to a setting, a button that opens another page, or greyed where
-//! the game has nothing behind it yet. A page can also be a
+//! bound to a setting, or a button that opens another page. A page can also be a
 //! list of option rows (`Line`). The feedback page is such a list. The
 //! graphics menu is a screen of its own (`screens::graphics`). The
 //! controller's page is ours, on KOTOR 2's graphics page's layout, opened
@@ -68,8 +67,6 @@ enum Role {
     /// A button labelled ours that starts the combat sandbox
     /// (`SessionIntent::Sandbox`).
     Sandbox(&'static str),
-    /// Shown, not usable yet.
-    Greyed,
     /// The role given, drawn grayed and not usable while the setting
     /// named first is on (reading its default when unset).
     Unless(&'static str, bool, &'static Role),
@@ -341,8 +338,8 @@ pub struct Page {
 
 use Help::{Ours, Told};
 use Role::{
-    Back, Cycle, Defaults, Dial, Greyed, Hidden, List, Open, OpenAs, Sandbox, Slider, Stepped,
-    Text, Toggle, ToggleAs, Unless,
+    Back, Cycle, Defaults, Dial, Hidden, List, Open, OpenAs, Sandbox, Slider, Stepped, Text,
+    Toggle, ToggleAs, Unless,
 };
 
 /// The combat rules (`sim::combat::saber::SaberRules::name`), as the
@@ -377,6 +374,25 @@ const STAFFS: &[(&str, &str)] = &[
     ("inquisitor", strings::STAFF_INQUISITOR),
     ("cal_staff", strings::STAFF_CAL),
 ];
+
+/// The settings that only apply when Jedi Academy is installed (real-time
+/// combat rules, duel UI, JA hilts, stance sets, blaster aiming, low-ready).
+const NEEDS_JA: &[&str] = &[
+    SABER_RULES_KEY,
+    "game.duel_bars",
+    "game.duel_warning",
+    "game.duel_slow_motion",
+    "saber.hilt.single",
+    "saber.hilt.double",
+    "game.stance_sets",
+    AIM_SIGHTS,
+    LOW_READY_AUTO,
+];
+
+/// Whether `key` requires Jedi Academy and it is not installed.
+fn without_ja(vm: &ViewModel, key: &str) -> bool {
+    vm.combat.ja_missing && NEEDS_JA.contains(&key)
+}
 
 /// The settings with choices of Movie Duels' own (its stances and hilts),
 /// and the choices offered without it installed beside Jedi Academy
@@ -423,6 +439,9 @@ pub(crate) const ANTIALIAS: &str = "display.msaa";
 /// The shadows setting, and its value that needs a card that traces rays.
 pub(crate) const SHADOWS_KEY: &str = "display.shadows";
 pub(crate) const ULTRA: &str = "ultra";
+/// The volumetrics setting, whose Ultra needs a card that traces rays and an
+/// area with a fog grid.
+pub(crate) const VOLUMETRICS_KEY: &str = "display.volumetrics";
 
 /// The lighting setting, its value that needs the lighting download.
 pub(crate) const LIGHTING_KEY: &str = "display.lighting";
@@ -449,7 +468,9 @@ fn movie_duels_offers(vm: &ViewModel, key: &str, value: &str) -> bool {
 
 /// Whether a step comes to `value` of `key`. An anti-aliasing choice is
 /// offered when this machine has it (DLSS needs its card). Shadows at Ultra
-/// is offered when the card traces rays (`ViewModel::ultra_shadows`).
+/// is offered when the card traces rays (`ViewModel::ultra_shadows`), and
+/// Volumetrics at Ultra when it does in an area with a fog grid
+/// (`ViewModel::ultra_volumetrics`).
 /// Lighting at Enhanced Lightmaps is offered when the lighting download is
 /// installed for the game (`ViewModel::baked_lighting`). A
 /// choice of Movie Duels' own is offered with Movie Duels installed
@@ -460,6 +481,9 @@ pub(crate) fn offered(vm: &ViewModel, key: &str, value: &str) -> bool {
     }
     if key == SHADOWS_KEY && value == ULTRA {
         return vm.ultra_shadows;
+    }
+    if key == VOLUMETRICS_KEY && value == ULTRA {
+        return vm.ultra_volumetrics;
     }
     if key == LIGHTING_KEY && value == BAKED {
         return vm.baked_lighting;
@@ -673,6 +697,30 @@ const ADS_SPEEDS: &[(&str, &str)] = &[
     ("1.5", "ADS Look Speed: 150%"),
 ];
 
+/// The setting of how loud a room's echo is (`game::sound::RoomEcho`): `off`,
+/// `low` (the default), `medium` or `high`.
+pub const ROOM_ECHO: &str = "sound.room_echo";
+
+/// The echoes the Advanced Sound page offers (`ROOM_ECHO`).
+const ROOM_ECHOES: &[(&str, &str)] = &[
+    ("off", strings::ROOM_ECHO_OFF),
+    ("low", strings::ROOM_ECHO_LOW),
+    ("medium", strings::ROOM_ECHO_MEDIUM),
+    ("high", strings::ROOM_ECHO_HIGH),
+];
+
+/// The setting of whether sounds are placed for headphones
+/// (`game::sound::Headphones`): `off` (the default), `on`, or `auto` for
+/// while the sound device says that it is headphones.
+pub const HEADPHONES: &str = "sound.headphones";
+
+/// What the Advanced Sound page offers for `HEADPHONES`.
+const HEADPHONE_MODES: &[(&str, &str)] = &[
+    ("off", strings::HEADPHONES_OFF),
+    ("on", strings::HEADPHONES_ON),
+    ("auto", strings::HEADPHONES_AUTO),
+];
+
 /// The setting of the controller's look curve (`game::pad::LookCurve`):
 /// `linear`, `nonlinear` (the default) or `exponential`.
 pub const LOOK_CURVE: &str = "pad.curve";
@@ -682,6 +730,17 @@ const LOOK_CURVES: &[(&str, &str)] = &[
     ("nonlinear", strings::LOOK_CURVE_NONLINEAR),
     ("linear", strings::LOOK_CURVE_LINEAR),
     ("exponential", strings::LOOK_CURVE_EXPONENTIAL),
+];
+
+/// The setting of the devices the game reads (`game::input_devices`):
+/// `auto` (the default), `pad` or `keys`.
+pub const INPUT_DEVICES: &str = "input.devices";
+
+/// The input devices the controller page offers (`INPUT_DEVICES`).
+const INPUT_DEVICE_CHOICES: &[(&str, &str)] = &[
+    ("auto", strings::INPUT_DEVICES_AUTO),
+    ("pad", strings::INPUT_DEVICES_PAD),
+    ("keys", strings::INPUT_DEVICES_KEYS),
 ];
 
 /// The stick dead zones offered (a share of the stick's travel round its
@@ -801,10 +860,12 @@ const CAMERA_PRESETS: &[(&str, &str)] = &[
 ];
 
 /// How closely the camera follows: JA's damping, a stiffer one, none.
+/// Tight first, since the first choice shows while unset. Pressed, it
+/// cycles Tight, Locked, Loose.
 const CAMERA_FOLLOW: &[(&str, &str)] = &[
-    ("ja", strings::CAMERA_LAG_JA),
     ("tight", strings::CAMERA_LAG_TIGHT),
     ("off", strings::CAMERA_LAG_OFF),
+    ("ja", strings::CAMERA_LAG_JA),
 ];
 
 /// The setting of Collision (`session::Collision`), on the gameplay page.
@@ -840,9 +901,11 @@ const ON_OFF: &[(&str, &str)] = &[
     ("false", strings::BODY_FADE_OFF),
 ];
 
-/// Whether the camera glides between the default, melee and guns cameras
-/// (`camera_tune::GLIDE`).
+/// How the camera moves between the default, melee and guns cameras
+/// (`camera_tune::Glide`), Steady while unset. Pressed, it cycles Steady,
+/// On, Off.
 const CAMERA_GLIDE: &[(&str, &str)] = &[
+    ("steady", strings::CAMERA_GLIDE_STEADY),
     ("true", strings::CAMERA_GLIDE_ON),
     ("false", strings::CAMERA_GLIDE_OFF),
 ];
@@ -855,12 +918,12 @@ const CAMERA_SWAY: &[(&str, &str)] = &[
 ];
 
 /// Whether the character always faces where the camera looks with its
-/// weapons put away (`camera_tune::FACE_FORWARD`), or stands still while
-/// the camera turns around it until it moves.
+/// weapons put away (`camera_tune::FACE_FORWARD`), on while unset, or
+/// stands still while the camera turns around it until it moves.
 const FACE_FORWARD: &str = "camera.face_forward";
 const FACE_FORWARD_CHOICES: &[(&str, &str)] = &[
-    ("false", strings::FACE_FORWARD_OFF),
     ("true", strings::FACE_FORWARD_ON),
+    ("false", strings::FACE_FORWARD_OFF),
 ];
 
 /// Whether the melee or guns camera uses the default camera's settings.
@@ -984,8 +1047,13 @@ enum Reshape {
 /// boxes. Its Invert camera box is hidden (the Mouse Settings page has it),
 /// and its Controller Settings button stands outside the box, under Mouse
 /// Settings.
-const RESHAPED: [(&str, Reshape); 40] = [
+const RESHAPED: [(&str, Reshape); 44] = [
     ("options", Reshape::Below("BTN_SOUND", INTERFACE_BUTTON)),
+    (
+        "options_sound_advanced",
+        Reshape::Like("CB_FORCESOFTWARE", "BTN_EAX"),
+    ),
+    ("options_sound_advanced", Reshape::Unlinked),
     (
         "options_camera",
         Reshape::Stack(("BTN_ADVANCED", "SLI_MOVIE"), CAMERA_BUTTONS),
@@ -1122,7 +1190,15 @@ const RESHAPED: [(&str, Reshape); 40] = [
     ),
     (
         "options_controller",
+        Reshape::Shorter("LBL_BAR4", "BTN_RESOLUTION"),
+    ),
+    (
+        "options_controller",
         Reshape::Stack(("BTN_RESOLUTION", "LBL_BAR4"), &["BTN_CURVE"]),
+    ),
+    (
+        "options_controller",
+        Reshape::Stack(("BTN_RESOLUTION", "BTN_CURVE"), &["BTN_INPUT"]),
     ),
     ("options_controller", Reshape::Unlinked),
 ];
@@ -1144,8 +1220,8 @@ const GAMEPLAY_ROWS: &[&str] = &[
 ];
 
 /// The controller page's check boxes, moved down under the ADS Look Speed
-/// button added under Look Speed. The Look Curve button is added under
-/// them.
+/// button added under Look Speed. The box round them is two buttons
+/// shorter, and the Look Curve and Input Device buttons are added under it.
 const CONTROLLER_BOXES: &[&str] = &["CB_SHADOWS", "CB_GRASS", "CB_FORCESPEED"];
 /// The controller page's own check box, "Toggle crouch", a copy of the
 /// layout's under Aim Assist.
@@ -1158,7 +1234,7 @@ pub const INTERFACE_BUTTON: &str = "BTN_INTERFACE";
 /// The gap between a moved or added control and the one above it (pixels).
 const RESHAPE_GAP: i32 = 5;
 
-const PAGES: [Spec; 17] = [
+const PAGES: [Spec; 18] = [
     Spec {
         name: "options",
         layout: "optionsmain",
@@ -1256,6 +1332,7 @@ const PAGES: [Spec; 17] = [
             ("BTN_ADS", Dial(ADS_SENSITIVITY, ADS_SPEEDS, "1")),
             ("BTN_RESOLUTION", Dial("pad.deadzone", DEAD_ZONES, "0.13")),
             ("BTN_CURVE", Cycle(LOOK_CURVE, LOOK_CURVES)),
+            ("BTN_INPUT", Cycle(INPUT_DEVICES, INPUT_DEVICE_CHOICES)),
             ("CB_SHADOWS", ToggleAs("pad.invert", strings::INVERT_LOOK)),
             ("CB_GRASS", ToggleAs("pad.rumble", strings::VIBRATION)),
             ("CB_FORCESPEED", ToggleAs(AIM_ASSIST, strings::AIM_ASSIST)),
@@ -1273,6 +1350,7 @@ const PAGES: [Spec; 17] = [
             ("BTN_ADS", Ours(strings::ADS_LOOK_SPEED_HELP)),
             ("BTN_RESOLUTION", Ours(strings::DEAD_ZONE_HELP)),
             ("BTN_CURVE", Ours(strings::LOOK_CURVE_HELP)),
+            ("BTN_INPUT", Ours(strings::INPUT_DEVICES_HELP)),
             ("CB_SHADOWS", Told(42453)),
             ("CB_GRASS", Told(42290)),
             ("CB_FORCESPEED", Ours(strings::AIM_ASSIST_HELP)),
@@ -1386,7 +1464,7 @@ const PAGES: [Spec; 17] = [
             ("SLI_VO", Slider("sound.voice")),
             ("SLI_FX", Slider("sound.effects")),
             ("SLI_MOVIE", Slider("sound.movie")),
-            ("BTN_ADVANCED", Greyed),
+            ("BTN_ADVANCED", Open("options_sound_advanced")),
             ("BTN_DEFAULT", Defaults),
             ("BTN_BACK", Back),
         ],
@@ -1396,6 +1474,27 @@ const PAGES: [Spec; 17] = [
             ("SLI_VO", Told(42312)),
             ("SLI_FX", Told(42313)),
             ("SLI_MOVIE", Told(47921)),
+        ],
+    },
+    // The games' own page. Its echo was the sound card's (EAX), and ours
+    // takes the same row. Its check box chose software mixing, which kjk
+    // always does, and the headphones' row stands in its place.
+    Spec {
+        name: "options_sound_advanced",
+        layout: "optsoundadv",
+        roles: &[
+            ("CB_FORCESOFTWARE", Dial(HEADPHONES, HEADPHONE_MODES, "off")),
+            ("BTN_EAX", Dial(ROOM_ECHO, ROOM_ECHOES, "low")),
+            ("BTN_EAXLEFT", Hidden),
+            ("BTN_EAXRIGHT", Hidden),
+            ("BTN_CANCEL", Hidden),
+            ("BTN_DEFAULT", Defaults),
+            ("BTN_BACK", Back),
+        ],
+        first: "BTN_EAX",
+        help: &[
+            ("BTN_EAX", Ours(strings::ROOM_ECHO_HELP)),
+            ("CB_FORCESOFTWARE", Ours(strings::HEADPHONES_HELP)),
         ],
     },
     // Ours, on the sound page's layout: the ways to the default, melee and
@@ -2096,24 +2195,52 @@ pub const CHEAT_RULES: &[(&str, &str)] = &[
 /// or `false`, true while unset.
 pub const SHOW_REPLIES: &str = "game.show_replies";
 
+/// The key of "Aim down the sights" (`game::fp_hands::sights_on`): `true`
+/// or `false`, true while unset.
+pub const AIM_SIGHTS: &str = "game.aim_sights";
+
+/// The persisted setting key for first-person single-pistol grip
+/// (`game::fp_hands::pistol_grip`): `two` or `one`, one while unset.
+/// Toggled in play via the Saber style / pistol grip key (`game::grip_view`).
+pub const PISTOL_GRIP: &str = "game.pistol_hip_hands";
+
+/// The key of "Automatic low ready" (`game::fp_hands::low_ready_after_ms`):
+/// how many seconds a player's own gun waits, out of a fight, before it goes
+/// to the low ready by itself, or `off` (`LOW_READY_TIMES`). It is 4 while
+/// unset.
+pub const LOW_READY_AUTO: &str = "game.low_ready_after";
+/// The values of that row, in the order the row steps through them.
+pub const LOW_READY_TIMES: &[(&str, &str)] = &[
+    ("4", strings::LOW_READY_4),
+    ("6", strings::LOW_READY_6),
+    ("8", strings::LOW_READY_8),
+    ("10", strings::LOW_READY_10),
+    ("off", strings::LOW_READY_OFF),
+];
+
 /// The combat page's rows: the saber rules a session played here plays by,
 /// the three duel options, the hilts KOTOR's single- and double-bladed
-/// lightsabers are drawn with, whether characters use Movie Duels'
-/// stances, the damage the party and the enemies take, and whether the player
-/// joins nearby conversations in co-op. Each one is off or at its first
-/// value while its setting is unset, the damage rows at 100%, and joining
-/// nearby conversations on. All ten are kjk's own. KOTOR 2 has no such options.
-/// The rows with choices of Movie Duels' own are greyed or offer fewer values
-/// without it installed (`JA_OWN`). The combat rules' row is greyed while a
-/// session runs (`FIXED_IN_SESSION`). Targeted blocks are switched off, so
-/// the page has no row for them (`Settings::targeted_blocks`).
+/// lightsabers are drawn with, whether characters use Movie Duels' stances,
+/// the damage the party and the enemies take, whether the player joins
+/// nearby conversations in co-op, how often lightsaber kills dismember,
+/// whether heavy dismemberments freeze the action for a moment, whether
+/// perfect blocks and dismemberments shake the camera, whether Aim raises a
+/// gun to the eye in first person, and how long a gun waits before it goes to
+/// the low ready by itself. Each one is off or at its first value while its
+/// setting is unset, the damage rows at 100%. Joining nearby conversations,
+/// the stances, the dismemberment hit-stop, the camera shake and aiming down
+/// the sights are on. All fifteen are kjk's own. KOTOR 2 has no such options. The rows with choices of Movie
+/// Duels' own are greyed or offer fewer values without it installed
+/// (`JA_OWN`). The combat rules' row is greyed while a session runs
+/// (`FIXED_IN_SESSION`). Targeted blocks are switched off, so the page has
+/// no row for them (`Settings::targeted_blocks`).
 const DISMEMBERMENT_VALUES: &[(&str, &str)] = &[
     ("full", strings::DISMEMBERMENT_FULL),
     ("classic", strings::DISMEMBERMENT_CLASSIC),
     ("off", strings::DISMEMBERMENT_OFF),
 ];
 
-const SABERS: [Line; 13] = [
+const SABERS: [Line; 15] = [
     stepped(
         strings::SABER_RULES,
         strings::SABER_RULES_HELP,
@@ -2180,6 +2307,13 @@ const SABERS: [Line; 13] = [
         "game.camera_shake",
         strings::CAMERA_SHAKE,
         strings::CAMERA_SHAKE_HELP,
+    ),
+    ticked_on_by(AIM_SIGHTS, strings::AIM_SIGHTS, strings::AIM_SIGHTS_HELP),
+    stepped(
+        strings::LOW_READY_AUTO,
+        strings::LOW_READY_AUTO_HELP,
+        LOW_READY_AUTO,
+        Values::Named(LOW_READY_TIMES),
     ),
 ];
 
@@ -2268,7 +2402,6 @@ const fn feedback_row(choice: &Choice) -> Line {
 /// table yet. Its rows are KOTOR 2's "Tutorial Popups" check box, a
 /// stepped row under KOTOR 2's "Mini Map" words, and a row that opens the
 /// sound page.
-#[cfg(feature = "probes")]
 const SAMPLE: Spec = Spec {
     name: "options_list_sample",
     layout: "optfeedback",
@@ -2300,8 +2433,7 @@ const SAMPLE: Spec = Spec {
 };
 
 /// The probes' list page (`SAMPLE`).
-#[cfg(feature = "probes")]
-pub(crate) fn sample_list(vm: &ViewModel) -> Box<dyn Screen> {
+pub fn sample_list(vm: &ViewModel) -> Box<dyn Screen> {
     opened(&SAMPLE, vm)
 }
 
@@ -2310,7 +2442,6 @@ pub(crate) fn sample_list(vm: &ViewModel) -> Box<dyn Screen> {
 /// game's own settings: its key, the values the row offers, and the value
 /// it shows while the setting is unset (none for a check box). A page
 /// with no list gives none.
-#[cfg(feature = "probes")]
 pub fn page_rows(name: &str) -> Vec<(&'static str, Vec<&'static str>, Option<&'static str>)> {
     let Some(spec) = PAGES.iter().find(|spec| spec.name == name) else {
         return Vec::new();
@@ -2361,7 +2492,11 @@ fn row_greyed(vm: &ViewModel, line: &Line) -> bool {
     match line.kind {
         LineKind::Open(_) => false,
         LineKind::Check { live: false, .. } => true,
-        _ => line.kind.needs_movie_duels(vm) || line.kind.fixed(vm),
+        _ => {
+            line.kind.key().is_some_and(|key| without_ja(vm, key))
+                || line.kind.needs_movie_duels(vm)
+                || line.kind.fixed(vm)
+        }
     }
 }
 
@@ -2405,11 +2540,16 @@ impl Page {
         if let Some(line) = self.list().and_then(|(_, lines)| lines.get(self.row)) {
             // The hilts keep KOTOR's and JA's own: only Movie Duels' need it.
             let needs = (line.kind.key())
-                .filter(|key| without_movie_duels(vm, key))
-                .map(|key| match key.starts_with("saber.hilt.") {
-                    _ if vm.movie_duels_incomplete => strings::MOVIE_DUELS_INCOMPLETE,
-                    true => strings::MOVIE_DUELS_HILTS,
-                    false => strings::NEEDS_MOVIE_DUELS,
+                .filter(|key| without_ja(vm, key))
+                .map(|_| "Requires Jedi Academy. Classic KOTOR combat does not use this option.")
+                .or_else(|| {
+                    (line.kind.key())
+                        .filter(|key| without_movie_duels(vm, key))
+                        .map(|key| match key.starts_with("saber.hilt.") {
+                            _ if vm.movie_duels_incomplete => strings::MOVIE_DUELS_INCOMPLETE,
+                            true => strings::MOVIE_DUELS_HILTS,
+                            false => strings::NEEDS_MOVIE_DUELS,
+                        })
                 });
             let needs = (line.kind.key())
                 .and_then(|key| session_note(vm, key))
@@ -2686,10 +2826,6 @@ impl Page {
             },
             Some(List(lines)) => ControlState {
                 list: Some(list_rows(vm, lines)),
-                ..ControlState::default()
-            },
-            Some(Greyed) => ControlState {
-                disabled: true,
                 ..ControlState::default()
             },
             Some(Hidden) => ControlState {

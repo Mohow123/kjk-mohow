@@ -11,7 +11,7 @@ use bevy::camera::visibility::VisibilitySystems;
 use bevy::prelude::*;
 use bevy::transform::{TransformPlugin, TransformSystems};
 
-use super::{Culling, FlyCamera, RoomOf, SceneContent, add_cut_culling, game_to_bevy};
+use super::{Culling, FlyCamera, RoomOf, add_cut_culling, game_to_bevy, set_primary_scene_world};
 use crate::probe_kit::{Checks, check};
 use crate::room_queries::is_cut;
 use crate::viewer::{LoadedScene, RoomView};
@@ -24,6 +24,7 @@ pub fn probes() -> Checks {
         ("inside_a_sky_only", inside_a_sky_only()),
         ("outside_every_room", outside_every_room()),
         ("controlled_in_another_room", controlled_in_another_room()),
+        ("every_room_in_a_minigame", every_room_in_a_minigame()),
     ]
 }
 
@@ -187,6 +188,31 @@ fn controlled_in_another_room() -> Result<String, String> {
     )
 }
 
+/// A minigame's camera is over room a's floor, and the controlled character
+/// is parked in room a. Rooms a, b and the sky d show without the minigame.
+/// All four show while it plays, and the first three again after it.
+fn every_room_in_a_minigame() -> Result<String, String> {
+    let (rooms, mut culling) = rooms();
+    culling.see_controlled(Some(0), rooms.len());
+    let eye = Vec3::new(5.0, 5.0, 1.6);
+    let mut seen = Vec::new();
+    for playing in [false, true, true, false] {
+        let changed = culling.show_every_room(playing);
+        seen.push((changed, shown(&rooms, &culling, eye)));
+    }
+    let (picked, all) = (vec![0, 1, 3], vec![0, 1, 2, 3]);
+    let want = [
+        (false, picked.clone()),
+        (true, all.clone()),
+        (false, all),
+        (true, picked),
+    ];
+    check(
+        seen == want,
+        format!("whether it changed and the rooms shown: {seen:?}; wanted {want:?}"),
+    )
+}
+
 /// Where the stand-in for a conversation's camera puts the camera's eye in
 /// `PostUpdate`, in game space. `None` leaves the camera where it is.
 #[derive(Resource, Default)]
@@ -267,8 +293,11 @@ fn cut_app(start: Vec3) -> App {
         },
         camera,
     ));
-    app.insert_resource(SceneContent(Box::new(LoadedScene { rooms, ..default() })))
-        .insert_resource(culling);
+    set_primary_scene_world(
+        app.world_mut(),
+        Box::new(LoadedScene { rooms, ..default() }),
+    );
+    app.insert_resource(culling);
     app
 }
 

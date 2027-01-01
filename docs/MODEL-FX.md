@@ -1,4 +1,4 @@
-# Models' own effects (`game::model_fx`, `game::own_fx`)
+# Models' own effects (`game::model_fx`, `game_render::own_fx`)
 
 What a model's clips key beyond places and turns, read from its own MDL
 (`ModelFx::read`): its meshes' alpha and self-illumination, and its
@@ -30,6 +30,29 @@ lightning and how to see them).
   multiplier its clips key (`own_fx::BodyLights`, beside the scene's
   candidates): the welding droid's `auroralight01`, dark at rest, flickers
   under `weld`.
+- A creature body's meshes take the self-illumination its clips key, each
+  body with a material of its own. Where a clip keys none, the glow stays
+  as the last clip left it, as in the executable: a body that lies dead
+  keeps its eyes dark. A mesh with a decal texture always glows at full
+  light, whatever a clip keys. A spoken line keys it over the body's clips
+  (`scene::Spoken`). Each mouth shape of its LIP file is a moment of the
+  `talk` clip, shape n at (n + 1) / 16 of its length
+  (`Lip::clip_share`). The glow is blended between the two shapes the
+  line is between. The glow stays where the line left it, also when the
+  player skips the line (QUIRKS.md, "A droid's glow is never put back").
+  KOTOR's LIP files all end on shape 0, whose value is 0.51 for HK-47.
+  KOTOR has seven such models: HK-47, the jawless Malak, T3-M4 and the
+  astromech, Mark II, Mark IV and spyder droids. TSL has eight: the
+  same without an astromech of its own, and G0-T0 and the tank droid.
+  HK-47, Malak and the spyder change as they talk. T3-M4, the
+  astromech, the spyder and G0-T0 change as they stand, walk or listen.
+  All but Malak change as they die. Clips laid over each other blend
+  their glow by their weights. The executable also blends a body's new
+  clip in over that clip's transition time; kjk takes its glow at once.
+  In co-op, a player sees the flicker of a conversation that their own
+  screen shows, as with the lips. A hung head's own glow is not keyed
+  (no head in either game has one). The alpha a body's clips key (the
+  sentry droid's head as it dies, a turret's barrel) is not shown.
 - `kjk clips k1|tsl` counts them: every placeable's look clip (its own,
   through its supermodel, or missing), every body emitter, and every
   animation a creature's own scripts play and whether its body has the
@@ -179,7 +202,19 @@ lightning and how to see them).
   later, as the executables remove it). Each look loops its
   clip; a change plays its way there once first: to on `off2on`, to off
   `on2off`, to open `close2open`, to closed `open2close` (from open only),
-  to dead `die`, back to default the way it came; none to a loop. A look
+  to dead `die`, back to default the way it came; none to a loop. The
+  loop a change starts plays from its first key once the way there has
+  played, as the executable starts every new animation. Its time is
+  counted from the sim snapshot the change came in. A look the placeable
+  already had when the scene was built, after a load too, starts its loop
+  at its first key from the first snapshot the view sees, as the
+  executable starts the loop of every placeable it adds to an area. Only
+  a placeable placed where no sim runs (`kjk module`) loops on the
+  animations' clock, which `anim` holds, as the rooms' loops do.
+  Korriban's last Star Map depends on this (issue 1167). Its script closes the map 60 s after it
+  opens, which is when its 46.67 s reveal (`animloop06`) ends. Its
+  `on2off` does not key the reveal's parts, so a reveal cut short stays
+  on the closed map. A look
   its model has no clip for is not taken up (the executable drops it);
   where the scene is built `default` stands in. A blow while it is closed
   plays `damage` once. Each change sounds as the executable's do

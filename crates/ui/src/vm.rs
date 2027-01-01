@@ -2,6 +2,8 @@
 //! its settings. Screens read it and nothing else. A capture of play
 //! (docs/UI-CATALOGUE.md, "UI catalogue") is a view model written as JSON.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Words kjk keeps in its code, such as a tag of the HUD's status icons.
@@ -201,8 +203,11 @@ pub struct CharacterView {
     /// level offers them with the level's own.
     pub unspent: u8,
     /// What the party carries: each item's id, how it shows, where it may
-    /// be worn and whether this member may use it.
-    pub owned: Vec<Owned>,
+    /// be worn and whether this member may use it. The list is shared with
+    /// the game, which keeps it from frame to frame, so a view made each
+    /// frame does not copy the items.
+    #[serde(with = "arc_slice")]
+    pub owned: Arc<[Owned]>,
     /// What it wears, by `INVENTORY_SLOT_*`.
     pub worn: Vec<(u8, Owned)>,
     /// The slots its body has locked (`sim::inventory::slots::locked`'s
@@ -450,8 +455,9 @@ pub struct WorkbenchView {
 
 /// An item the workbench may make: its table's row, the item, its tab
 /// (the table's `group`: armour, ranged, melee, lightsaber, other), its
-/// price, whether the maker's skill reaches it, the skill and the maker's
-/// total in it ("Repair: 5"), how many the party carries.
+/// price, whether the maker's skill reaches it, the skill with both the
+/// maker's rank and the required rank ("Repair: 5 / 12"), how many the party
+/// carries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecipeView {
@@ -561,8 +567,34 @@ pub struct UpgradeItem {
     pub kind: UpgradeKind,
     pub slots: Vec<UpgradeSlot>,
     /// The parts of its description, from which the bench writes it again
-    /// with the visit's changes.
+    /// with the visit's changes. Its requirements are the item's own,
+    /// without those of the upgrades in its slots.
     pub text: ItemText,
+    /// The headings of requirements in the order this game lists them
+    /// (`assets::with_fitted_requirements`).
+    pub headings: Vec<Vec<u8>>,
+    /// The name of the party member who has it equipped, as the party
+    /// screens show that member. It is `None` for an item that nobody has
+    /// equipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worn_by: Option<Vec<u8>>,
+}
+
+impl UpgradeItem {
+    /// The item's name as the bench shows it. When a party member has the
+    /// item equipped, the member's name follows in parentheses, as in
+    /// "Lightsaber (Visas Marr)". This is kjk's own addition, which a player
+    /// asked for. An empty name adds nothing.
+    pub fn label(&self) -> Vec<u8> {
+        let mut label = self.item.name.clone();
+        let wearer = self.worn_by.as_deref().map(<[u8]>::trim_ascii);
+        if let Some(wearer) = wearer.filter(|wearer| !wearer.is_empty()) {
+            label.extend_from_slice(b" (");
+            label.extend_from_slice(wearer);
+            label.push(b')');
+        }
+        label
+    }
 }
 
 /// An item's description in parts, as KOTOR 2's upgrade bench writes it
@@ -620,8 +652,18 @@ impl ItemText {
         more: impl Iterator<Item = &'a [u8]>,
         added: &[crate::assets::Edge],
     ) -> Vec<u8> {
-        let mut out: Vec<u8> = self
-            .requirements
+        self.written_under(&self.requirements, fitted, more, added)
+    }
+
+    /// The same, with `requirements` listed in place of its own.
+    pub fn written_under<'a>(
+        &'a self,
+        requirements: &[crate::assets::Requirements],
+        fitted: u32,
+        more: impl Iterator<Item = &'a [u8]>,
+        added: &[crate::assets::Edge],
+    ) -> Vec<u8> {
+        let mut out: Vec<u8> = requirements
             .iter()
             .flat_map(|requirements| requirements.written(fitted))
             .collect();
@@ -686,6 +728,9 @@ pub struct UpgradePart {
     /// threat of the weapon it is fitted to.
     pub edges: Vec<crate::assets::Edge>,
     pub row: Option<u8>,
+    /// What a character needs to use the item it is fitted to, besides the
+    /// item's own requirements (KOTOR 2's upgrade items).
+    pub requirements: Vec<crate::assets::Requirements>,
 }
 
 /// An upgrade the party carries that a slot lists: its object id, how it
@@ -695,7 +740,9 @@ pub struct UpgradePart {
 #[serde(default)]
 pub struct UpgradeChoice {
     pub id: u32,
-    pub part: UpgradePart,
+    /// Shared by every slot that lists the upgrade.
+    #[serde(with = "arc_value")]
+    pub part: Arc<UpgradePart>,
     pub fits: bool,
 }
 
@@ -1114,6 +1161,12 @@ pub struct TargetAction {
 pub struct ComputerView {
     pub message: Vec<u8>,
     pub replies: Vec<Vec<u8>>,
+    /// Replies that only the host may take directly (story replies, R5):
+    /// shown dimmed to a guest, matching `DialogView::host_only`.
+    pub host_only: Vec<bool>,
+    /// True while a guest has clicked a host-only reply and is waiting for
+    /// the host to approve or decline the request (R5).
+    pub asking: bool,
     pub computer_use: i32,
     pub spikes: u32,
     pub repair: i32,
@@ -1161,6 +1214,35 @@ pub struct SaveView {
     /// A console command changed the game before this save
     /// (`saves::Meta::cheats`).
     pub cheats: bool,
+    /// The character it is of, as the save screens group the saves
+    /// (`saves::character_key`). None for a save that recorded no
+    /// character: those are grouped together. In play, `here` holds the
+    /// character played.
+    pub character: Option<String>,
+    /// The character's name, shown over the save's picture.
+    pub pc: String,
+    /// The player bookmarked it (`saves::Meta::bookmarked`).
+    pub bookmarked: bool,
+    /// The portraits of the party members when it was saved, the leader's
+    /// first (`saves::Meta::party`). Empty for a save made before saves
+    /// recorded their party.
+    pub party: Vec<String>,
+    /// How long the game had been played when it was saved, in seconds
+    /// (`saves::Meta::played`). None for a save made before saves recorded
+    /// it.
+    pub played: Option<u64>,
+    /// The texture of its screenshot (`assets::SHOT_PREFIX`), taken as it
+    /// was saved. None for an autosave, and for a save made before saves
+    /// kept screenshots: those show their area's loading picture.
+    pub shot: Option<String>,
+    /// The save's raw name from `meta.json` before display prefixes or
+    /// suffixes (such as `"Autosave: "` or `" (damaged)"`). Used when
+    /// renaming so prefixes are not duplicated on reload.
+    #[serde(default)]
+    pub raw_name: Option<String>,
+    /// Whether the save failed integrity verification and cannot be loaded.
+    #[serde(default)]
+    pub damaged: bool,
 }
 
 /// One screen module of the UI catalogue as its list shows it: its status
@@ -1236,6 +1318,17 @@ pub struct LobbyView {
     pub save: Option<LobbySaveView>,
     /// The saber rules and the collision, by their settings values.
     pub saber_rules: String,
+    /// Whether this lobby's session requires Jedi Academy (`true`: Real-Time +
+    /// Classic; `false`: Classic KOTOR only, JA-free).
+    pub ja_assets: bool,
+    /// Whether the host has Jedi Academy installed (allows switching away from
+    /// Classic-only).
+    pub host_has_ja: bool,
+    /// Names of lobby players who do not have Jedi Academy installed.
+    pub missing_ja: Vec<String>,
+    /// Names of the guests who have other mods than the host in the session
+    /// that the lobby is set to. Only the host's lobby knows them.
+    pub other_mods: Vec<String>,
     pub collision: String,
     /// Whether a reply a player takes is shown to the other players in a
     /// conversation before it runs ("Show chosen replies").
@@ -1250,8 +1343,10 @@ pub struct LobbyView {
     pub companions: Vec<LobbyCompanionView>,
     /// The three player slots, the host's first.
     pub slots: [Option<LobbySlotView>; 3],
-    /// Where friends join ("192.168.1.20 : 7777"), shown to the host.
+    /// Where friends join ("192.168.1.20:7777"), shown to the host.
     pub address: String,
+    /// Optional STUN join code ("K4P-9TX"), shown to the host beside `address`.
+    pub join_code: Option<String>,
     /// Steam is running, so Invite Friends is offered.
     pub steam: bool,
 }
@@ -1556,6 +1651,10 @@ pub fn parse_reply_tag(text: &str) -> (Option<String>, String) {
 #[serde(default)]
 pub struct RequestsView {
     pub asks: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Which of `asks` come from a computer's screen, in the same order (one
+    /// missing does not). Accepting such a request lets the guest's choice
+    /// run and brings the host nowhere, so the card says so.
+    pub computers: Vec<bool>,
     pub accept: Vec<u8>,
     pub end: Vec<u8>,
     #[serde(with = "answer_wait")]
@@ -1729,6 +1828,15 @@ pub struct CombatOptionsView {
     /// Jedi Academy's files are not mounted. The Jedi Academy and Advanced
     /// combat modes are greyed, and the first mod mode is the default.
     pub ja_missing: bool,
+    /// Jedi Academy is installed, and the player turned it off for the
+    /// active profile or for this run. `ja_missing` is true then too.
+    pub ja_off: bool,
+    /// Real-time combat (`combat-action`) is not compiled into this build, so
+    /// Jedi Academy and Advanced are omitted from the combat mode choices.
+    pub action_combat_missing: bool,
+    /// A non-switchable combat mode is permanently active and no switchable
+    /// mode is available, so the Options page hides the Combat Mode row.
+    pub combat_mode_fixed: bool,
     /// Each switchable `[sim]` mode of the active profile, in load order.
     pub modes: Vec<CombatModeView>,
     /// The `[settings.<key>]` options of each mod that declares any.
@@ -1855,6 +1963,10 @@ pub struct ViewModel {
     /// Shadows at Ultra is offered: the graphics card can trace rays
     /// (`display.shadows`).
     pub ultra_shadows: bool,
+    /// Volumetrics at Ultra is offered: the graphics card can trace rays,
+    /// and the area has a fog grid from its look file, which is the only
+    /// thing Ultra draws differently (`display.volumetrics`).
+    pub ultra_volumetrics: bool,
     /// Lighting at Enhanced Lightmaps is offered: a lighting download is
     /// installed for the game being played (`display.lighting`).
     pub baked_lighting: bool,
@@ -1887,6 +1999,10 @@ pub struct ViewModel {
     pub catalogue: Vec<CatalogueScreen>,
     /// A new game's row: the module it starts in and that area's name.
     pub new_game: SaveView,
+    /// The screenshot taken as the screens opened in play, as a texture
+    /// (`assets::PICTURE_PREFIX`): what a save made now keeps. None while
+    /// no screen is open, or when none was taken.
+    pub shot_now: Option<String>,
     /// The campaigns a new game may begin: the games installed, K1's first
     /// (both: the menu asks which, `screens::campaign`).
     #[serde(with = "games")]
@@ -1901,7 +2017,10 @@ pub struct ViewModel {
     /// The journal's quests, the latest updated first.
     pub journal: Vec<QuestView>,
     pub store: Option<StoreView>,
-    pub upgrades: Vec<UpgradeItem>,
+    /// The items the upgrade bench lists, shared with the game as
+    /// `CharacterView::owned` is. The game fills them while a bench is open.
+    #[serde(with = "arc_slice")]
+    pub upgrades: Arc<[UpgradeItem]>,
     /// TSL's workbench a script opened, while it is open.
     pub workbench: Option<WorkbenchView>,
     pub levelup: Option<LevelUpView>,
@@ -2009,6 +2128,23 @@ pub struct ViewModel {
     /// (View ABI v2, projected in `PostUpdate` before `ui_view::Floated`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub world_markers: Vec<WorldMarkerView>,
+    /// The in-game screens, by name, that a game built on kjk leaves out
+    /// (`kjk_game::ui_view::InGameScreens`). No screen's button, tab or key
+    /// opens or switches to one of them (`ViewModel::shut`), and the bar
+    /// at the top of the in-game screens and the HUD show no button for
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shut_screens: Vec<String>,
+}
+
+impl ViewModel {
+    /// Whether the screen `name` is one that a game built on kjk leaves
+    /// out (`shut_screens`). A name with words after a colon
+    /// (`inventory:7`) counts as the screen before the colon.
+    pub fn shut(&self, name: &str) -> bool {
+        let name = name.split(':').next().unwrap_or(name);
+        self.shut_screens.iter().any(|shut| shut == name)
+    }
 }
 
 /// One projected screen-space marker emitted by a `[view_wasm]` mod.
@@ -2179,5 +2315,45 @@ mod games {
         (Vec::<String>::deserialize(from)?.iter())
             .map(|key| game(key))
             .collect()
+    }
+}
+
+/// Serializes an `Arc<T>` by value so `serde` needs no `rc` feature.
+mod arc_value {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Arc<T>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(to)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(from).map(Arc::new)
+    }
+}
+
+/// Serializes an `Arc<[T]>` as a sequence so `serde` needs no `rc` feature.
+mod arc_slice {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        values: &Arc<[T]>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        values.as_ref().serialize(to)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Arc<[T]>, D::Error> {
+        Vec::<T>::deserialize(from).map(Arc::from)
     }
 }

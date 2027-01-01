@@ -16,12 +16,21 @@ use crate::screens::filter::{self, Filter};
 use crate::screens::tab::{Page, disabled, enabled, hidden, image, rows, signed, skin_line, text};
 use crate::vm::{CharacterView, Entry, Owned, Preview, SceneView, ViewModel};
 
-fn character(vm: &ViewModel) -> CharacterView {
-    vm.character.clone().unwrap_or(CharacterView::default())
+/// The member a page shows, or an empty one while none is shown.
+///
+/// It is lent, not copied. A copy of the member holds every item the party
+/// carries, with each item's name and description and its numbers on the
+/// equip page. A page has a few dozen controls, and each of them reads the
+/// member every frame. The debug arena's player carries one of every item,
+/// so copying the member for each control made the menus stutter there.
+fn character(vm: &ViewModel) -> &CharacterView {
+    static NONE: std::sync::LazyLock<CharacterView> =
+        std::sync::LazyLock::new(CharacterView::default);
+    vm.character.as_ref().unwrap_or(&NONE)
 }
 
 /// A description shown as the rows of a list fitted to it.
-pub(crate) fn description(words: &[u8]) -> ControlState {
+pub fn description(words: &[u8]) -> ControlState {
     ControlState {
         list: Some(ListView {
             rows: vec![Row {
@@ -118,17 +127,25 @@ fn why_red(me: &CharacterView, slot: u8, owned: &Owned) -> Option<Vec<u8>> {
     if let Some(refused) = &owned.refused {
         return Some(refused.clone());
     }
-    let set = HANDS.iter().position(|[_, off]| *off == slot)?;
-    if !owned.unpaired[set] {
-        return None;
-    }
-    let main = HANDS[set][0];
+    let [main, _] = unpaired(slot, owned)?;
     let line: &[u8] = if me.worn.iter().any(|(at, _)| *at == main) {
         b"Off hand: only a one-handed weapon of the right hand's kind (melee or ranged)"
     } else {
         b"Off hand: equip a weapon in the right hand first"
     };
     Some(line.to_vec())
+}
+
+/// Whether `owned` is red in `slot`'s list (`why_red`), without the words.
+fn red(slot: u8, owned: &Owned) -> bool {
+    owned.refused.is_some() || unpaired(slot, owned).is_some()
+}
+
+/// The hands of the weapon set whose off hand is `slot`, when `owned` does
+/// not go there with its main hand's weapon (`Owned::unpaired`).
+fn unpaired(slot: u8, owned: &Owned) -> Option<[u8; 2]> {
+    let set = HANDS.iter().position(|[_, off]| *off == slot)?;
+    owned.unpaired[set].then_some(HANDS[set])
 }
 
 fn vitality(me: &CharacterView) -> String {
@@ -210,6 +227,16 @@ const SLOTS: [(&str, &str, &str, u32, u32, u8); 11] = [
     ),
 ];
 
+/// The tag of the button for the first slot in `slots`, which has one bit for
+/// each slot. An item for either hand is in the right one.
+pub fn slot_button(slots: u32) -> Option<&'static str> {
+    let fits = |slot: &&(_, _, _, _, _, u8)| slots & (1 << slot.5) != 0;
+    SLOTS.iter().rev().find(fits).map(|slot| slot.1)
+}
+
+/// KOTOR's slashed circle, the icon of a slot's "None" row.
+const NONE_ICON: &str = "inone";
+
 /// The icon an empty slot shows for `me`: `i` and the slot's name, with a
 /// `d` between them for a droid.
 fn empty_icon(me: &CharacterView, name: &str) -> String {
@@ -267,6 +294,12 @@ pub struct Equip {
     /// The slot looked at (its button and number), and the row chosen.
     slot: Option<(&'static str, u8)>,
     chosen: Option<usize>,
+    /// The slot whose button last had the focus (under the pointer or the
+    /// pad's cursor): while no slot is chosen, its name shows in the bar
+    /// above the list and the list shows what it can equip, as KOTOR 2's
+    /// equip screen does. It stays when the focus leaves the slots, so the
+    /// list can be scrolled.
+    looked: Option<(&'static str, u8)>,
     /// The row the list's cursor is on: described while none is chosen.
     pointed: usize,
     /// The headgear eye has the focus: its tip shows.
@@ -322,15 +355,18 @@ fn under_desc_box(control: &Control) -> bool {
     (left..left + width).contains(&x) && (top..top + height).contains(&y)
 }
 
-/// A row of a slot's list (`Equip::listed`).
-#[derive(Clone, PartialEq)]
-enum Listed {
+/// A row of a slot's list (`Equip::listed`). It lends the item of the
+/// member shown (`CharacterView::owned`, `CharacterView::worn`). The list's
+/// controls ask for the rows several times a frame, and a copy of an item
+/// holds its description and its previews.
+#[derive(Clone, Copy)]
+enum Listed<'a> {
     /// "None": takes off what the slot holds.
     Off,
     /// What the slot holds, "(Equipped)": choosing it changes nothing.
-    Worn(Owned),
+    Worn(&'a Owned),
     /// What the party carries that may go in the slot.
-    Carried(Owned),
+    Carried(&'a Owned),
 }
 
 /// What a worn row's name ends with.
@@ -346,30 +382,46 @@ impl Equip {
     ///
     /// With KOTOR 2's feedback option "Hide Unequippable" on, the items the
     /// member may not wear are left out instead of drawn red.
-    fn listed(&self, me: &CharacterView, vm: &ViewModel) -> Vec<Listed> {
-        let Some((_, slot)) = self.slot else {
-            return Vec::new();
-        };
+    fn listed<'a>(
+        &self,
+        me: &'a CharacterView,
+        vm: &ViewModel,
+    ) -> impl Iterator<Item = Listed<'a>> + use<'a> {
+        self.slot
+            .map(|(_, slot)| Equip::fits(slot, me, vm))
+            .into_iter()
+            .flatten()
+    }
+
+    /// The slot whose list and name show: the one chosen, else the one
+    /// last looked at.
+    fn shown(&self) -> Option<(&'static str, u8)> {
+        self.slot.or(self.looked)
+    }
+
+    /// `slot`'s list (`listed`).
+    fn fits<'a>(
+        slot: u8,
+        me: &'a CharacterView,
+        vm: &ViewModel,
+    ) -> impl Iterator<Item = Listed<'a>> + use<'a> {
         let hide = crate::feedback::on(&vm.settings, crate::feedback::HIDE_UNEQUIPPABLE);
         let worn = me.worn.iter().find(|(at, _)| *at == slot);
-        let fitting = me.owned.iter().filter(|owned| {
-            owned.slots & 1 << rules(slot) != 0
-                && !owned.unfit
-                && !(hide && why_red(me, slot, owned).is_some())
+        let fitting = me.owned.iter().filter(move |owned| {
+            owned.slots & 1 << rules(slot) != 0 && !owned.unfit && !(hide && red(slot, owned))
         });
         worn.into_iter()
-            .flat_map(|(_, owned)| [Listed::Off, Listed::Worn(owned.clone())])
-            .chain(fitting.cloned().map(Listed::Carried))
-            .collect()
+            .flat_map(|(_, owned)| [Listed::Off, Listed::Worn(owned)])
+            .chain(fitting.map(Listed::Carried))
     }
 
     /// The chosen row, when choosing it changes something: `Some(None)` for
     /// the "None" row, else the item to wear.
-    fn choice(&self, me: &CharacterView, vm: &ViewModel) -> Option<Option<Owned>> {
-        match self.listed(me, vm).get(self.chosen?)? {
+    fn choice<'a>(&self, me: &'a CharacterView, vm: &ViewModel) -> Option<Option<&'a Owned>> {
+        match self.listed(me, vm).nth(self.chosen?)? {
             Listed::Off => Some(None),
             Listed::Worn(_) => None,
-            Listed::Carried(owned) => Some(Some(owned.clone())),
+            Listed::Carried(owned) => Some(Some(owned)),
         }
     }
 }
@@ -377,6 +429,7 @@ impl Equip {
 impl Page for Equip {
     const NAME: &'static str = "equip";
     const LAYOUT: &'static str = "equip";
+    const ITEM_LISTS: &'static [&'static str] = &["LB_ITEMS"];
 
     /// Escape (a pad's B) with a slot's list open goes back to the slots, as
     /// the page's Back button does, and does not close the menu.
@@ -397,31 +450,30 @@ impl Page for Equip {
                 // The "None" row tells what it would take off.
                 let row = self.chosen.unwrap_or(self.pointed);
                 let worn = |slot| me.worn.iter().find(|(at, _)| *at == slot);
-                let listed = self.listed(&me, vm).into_iter().nth(row);
-                let item = match &listed {
-                    Some(Listed::Carried(owned) | Listed::Worn(owned)) => Some(owned.clone()),
+                let listed = self.listed(me, vm).nth(row);
+                let item = match listed {
+                    Some(Listed::Carried(owned) | Listed::Worn(owned)) => Some(owned),
                     Some(Listed::Off) => self
                         .slot
                         .and_then(|(_, slot)| worn(slot))
-                        .map(|(_, owned)| owned.clone()),
+                        .map(|(_, owned)| owned),
                     None => None,
                 };
                 // What it would change: none for what is worn already.
                 let lead = item
-                    .as_ref()
                     .filter(|_| !matches!(listed, Some(Listed::Worn(_))))
                     .zip(self.slot)
                     .and_then(|(owned, (_, slot))| {
                         owned.previews.iter().find(|preview| preview.slot == slot)
                     })
-                    .map_or(Vec::new(), |then| preview_lines(&me, then));
+                    .map_or(Vec::new(), |then| preview_lines(me, then));
                 // Why only for a row that would put it on.
-                let refused = match (&listed, self.slot) {
-                    (Some(Listed::Carried(owned)), Some((_, slot))) => why_red(&me, slot, owned),
-                    _ => item.as_ref().and_then(|owned| owned.refused.clone()),
+                let refused = match (listed, self.slot) {
+                    (Some(Listed::Carried(owned)), Some((_, slot))) => why_red(me, slot, owned),
+                    _ => item.and_then(|owned| owned.refused.clone()),
                 };
                 return described_refused(
-                    item.as_ref().map(|owned| &owned.entry),
+                    item.map(|owned| &owned.entry),
                     &lead,
                     refused.as_deref(),
                 );
@@ -448,7 +500,7 @@ impl Page for Equip {
             return image(Some(
                 worn.or(hand)
                     .and_then(|entry| entry.icon.clone())
-                    .unwrap_or_else(|| empty_icon(&me, empty)),
+                    .unwrap_or_else(|| empty_icon(me, empty)),
             ));
         }
         // A locked slot's button in red, as TSL's equip screen draws it.
@@ -466,51 +518,56 @@ impl Page for Equip {
                 Some((_, hidden)) => image(Some(crate::icons::eye_texture(!hidden))),
                 None => hidden(),
             },
+            // The slot chosen or looked at, as KOTOR 2 names the slot under
+            // the pointer.
             "LBL_SLOTNAME" => ControlState {
-                strref: self.slot.and_then(|(slot, _)| slot_name(&me, slot)),
+                strref: self.shown().and_then(|(slot, _)| slot_name(me, slot)),
                 skin_strref: true,
-                text: self.slot.is_none().then(Vec::new),
+                text: self.shown().is_none().then(Vec::new),
                 ..ControlState::default()
             },
-            "LB_ITEMS" if self.slot.is_some() => {
+            // The slot's list, also while it is only looked at (none
+            // chosen): KOTOR 2 lists what the slot under the pointer can
+            // equip, never the whole inventory.
+            "LB_ITEMS" => {
+                let Some((_, slot)) = self.shown() else {
+                    return rows(&[], None);
+                };
+                // KOTOR's slashed circle beside "None".
                 let none = Entry {
                     name: b"None".to_vec(),
+                    icon: Some(NONE_ICON.into()),
                     ..Entry::default()
                 };
-                let slot = self.slot.map_or(u8::MAX, |(_, slot)| slot);
-                // In red, as both games' `CSWGuiInGameItemEntry::SetCanUse`
-                // draws one the member may not wear, or (K1's) an off hand's
-                // that does not go with its main hand's weapon.
-                let refused = |owned: &Owned| why_red(&me, slot, owned).is_some();
-                let (entries, red): (Vec<Entry>, Vec<bool>) = self
-                    .listed(&me, vm)
-                    .into_iter()
-                    .map(|row| match row {
-                        Listed::Carried(owned) => (owned.entry.clone(), refused(&owned)),
-                        Listed::Worn(owned) => {
-                            let mut entry = owned.entry.clone();
-                            entry.name.extend_from_slice(EQUIPPED);
-                            (entry, false)
-                        }
-                        Listed::Off => (none.clone(), false),
-                    })
-                    .unzip();
-                let mut state = rows(&entries, self.chosen);
+                // The worn item's row, its name marked.
+                let worn = me.worn.iter().find(|(at, _)| *at == slot);
+                let worn = worn.map_or(Entry::default(), |(_, owned)| Entry {
+                    name: [&owned.entry.name, EQUIPPED].concat(),
+                    icon: owned.entry.icon.clone(),
+                    count: owned.entry.count,
+                    ..Entry::default()
+                });
+                let chosen = self.slot.and(self.chosen);
+                let entries = Equip::fits(slot, me, vm).map(|row| match row {
+                    Listed::Carried(owned) => &owned.entry,
+                    Listed::Worn(_) => &worn,
+                    Listed::Off => &none,
+                });
+                let mut state = rows(entries, chosen);
                 if let Some(list) = state.list.as_mut() {
                     // The worn row's mark goes on a line of its own; the
                     // rows are still chosen.
                     list.fit = true;
                     list.pick = true;
-                    for (row, red) in list.rows.iter_mut().zip(red) {
-                        row.look.refused = red;
+                    // In red, as both games' `CSWGuiInGameItemEntry::SetCanUse`
+                    // draws one the member may not wear, or (K1's) an off
+                    // hand's that does not go with its main hand's weapon.
+                    for (row, listed) in list.rows.iter_mut().zip(Equip::fits(slot, me, vm)) {
+                        row.look.refused =
+                            matches!(listed, Listed::Carried(owned) if red(slot, owned));
                     }
                 }
                 state
-            }
-            "LB_ITEMS" => {
-                let entries: Vec<Entry> =
-                    me.owned.iter().map(|owned| owned.entry.clone()).collect();
-                rows(&entries, None)
             }
             "LB_DESC" | "LBL_CANTEQUIP" | "BTN_PREVNPC" | "BTN_NEXTNPC" => hidden(),
             "BTN_SWAPWEAPONS" => enabled(dresses(vm)),
@@ -519,7 +576,7 @@ impl Page for Equip {
             "LBL_ATKL" => text(&me.damage[1]),
             "LBL_TOHITR" => text(shown(me.attack[0])),
             "LBL_TOHITL" => text(shown(me.attack[1])),
-            "BTN_EQUIP" => enabled(dresses(vm) && self.choice(&me, vm).is_some()),
+            "BTN_EQUIP" => enabled(dresses(vm) && self.choice(me, vm).is_some()),
             _ => ControlState::default(),
         }
     }
@@ -546,7 +603,7 @@ impl Page for Equip {
             self.chosen = None;
         } else if tag == "BTN_EQUIP" && dresses(vm) {
             let me = character(vm);
-            if let (Some((_, slot)), Some(choice)) = (self.slot, self.choice(&me, vm)) {
+            if let (Some((_, slot)), Some(choice)) = (self.slot, self.choice(me, vm)) {
                 // K1's equip screen: an item worn, `Inventory_Select`; one
                 // taken off, `Inventory_Drop`.
                 out.push(Intent::Sound(if choice.is_some() {
@@ -602,7 +659,7 @@ impl Page for Equip {
     fn double(&mut self, tag: &str, vm: &ViewModel, out: &mut Vec<Intent>) {
         let me = character(vm);
         if SLOTS.iter().any(|(_, button, ..)| *button == tag)
-            && self.listed(&me, vm).first() == Some(&Listed::Off)
+            && matches!(self.listed(me, vm).next(), Some(Listed::Off))
         {
             self.chosen = Some(0);
             self.press("BTN_EQUIP", vm, out);
@@ -613,8 +670,20 @@ impl Page for Equip {
         (list == "LB_ITEMS").then_some("BTN_EQUIP")
     }
 
+    /// In a slot's list, a pad's A wears the item it is on, as X does.
+    fn activates_primary(&self, list: &str) -> bool {
+        list == "LB_ITEMS" && self.slot.is_some()
+    }
+
+    /// On the slots, with no slot's list open, a pad's X switches weapons
+    /// (`BTN_SWAPWEAPONS`). In a slot's list X wears the item, as A does.
+    fn pad_x(&self) -> Option<&str> {
+        self.slot.is_none().then_some("BTN_SWAPWEAPONS")
+    }
+
+    /// Each slot's list opens at its top, whether chosen or looked at.
     fn lists_anew(&mut self) -> bool {
-        let slot = self.slot.map(|(_, slot)| slot);
+        let slot = self.shown().map(|(_, slot)| slot);
         std::mem::replace(&mut self.cursor_in, slot) != slot
     }
 
@@ -629,6 +698,9 @@ impl Page for Equip {
 
     fn focused(&mut self, tag: &str, _: &ViewModel) {
         self.eye_focused = tag == EYE;
+        if let Some((_, button, .., slot)) = SLOTS.iter().find(|(_, button, ..)| *button == tag) {
+            self.looked = Some((button, *slot));
+        }
     }
 
     fn left(&mut self, tag: &str) {
@@ -749,17 +821,20 @@ impl Inventory {
     fn chosen(&self, me: &CharacterView) -> Option<usize> {
         self.selected.or_else(|| {
             let wanted = self.wanted?;
-            self.filter
-                .shown(&me.owned, |owned| &owned.entry)
-                .iter()
-                .position(|owned| owned.item == wanted)
+            self.listed(me).position(|owned| owned.item == wanted)
         })
+    }
+
+    /// The items the chosen filter shows, in the list's order. They are
+    /// lent, not copied, because the page's controls ask for them several
+    /// times a frame.
+    fn listed<'a>(&self, me: &'a CharacterView) -> impl Iterator<Item = &'a Owned> {
+        self.filter.showing(&me.owned, |owned| &owned.entry)
     }
 
     /// The chosen item, when this player may use it on the member shown.
     fn usable(&self, vm: &ViewModel, me: &CharacterView) -> Option<u32> {
-        let listed = self.filter.shown(&me.owned, |owned| &owned.entry);
-        let owned = listed.get(self.chosen(me)?)?;
+        let owned = self.listed(me).nth(self.chosen(me)?)?;
         (owned.usable && dresses(vm)).then_some(owned.item)
     }
 }
@@ -771,6 +846,7 @@ impl Page for Inventory {
 
     const NAME: &'static str = "inventory";
     const LAYOUT: &'static str = "inventory";
+    const ITEM_LISTS: &'static [&'static str] = &["LB_ITEMS"];
 
     fn state(&self, control: &Control, vm: &ViewModel) -> ControlState {
         let me = character(vm);
@@ -778,17 +854,17 @@ impl Page for Inventory {
         if let Some(state) = self.filter.state(tag) {
             return state;
         }
-        let items: Vec<Entry> = self
-            .filter
-            .shown(&me.owned, |owned| &owned.entry)
-            .into_iter()
-            .map(|owned| owned.entry.clone())
-            .collect();
+        // Only the list, the description and the Use Item button read the
+        // items, so only they go through them, not every control of the
+        // page.
         match tag {
-            "LB_ITEMS" => rows(&items, self.chosen(&me)),
-            "LB_DESCRIPTION" => described(items.get(self.chosen(&me).unwrap_or(self.pointed)), &[]),
+            "LB_ITEMS" => rows(self.listed(me).map(|owned| &owned.entry), self.chosen(me)),
+            "LB_DESCRIPTION" => {
+                let at = self.chosen(me).unwrap_or(self.pointed);
+                described(self.listed(me).nth(at).map(|owned| &owned.entry), &[])
+            }
             "LBL_CREDITS_VALUE" => text(me.credits),
-            "BTN_USEITEM" => enabled(self.usable(vm, &me).is_some()),
+            "BTN_USEITEM" => enabled(self.usable(vm, me).is_some()),
             _ => ControlState::default(),
         }
     }
@@ -801,7 +877,7 @@ impl Page for Inventory {
             self.anew = true;
         } else if tag == "BTN_USEITEM" {
             let me = character(vm);
-            if let Some(item) = self.usable(vm, &me) {
+            if let Some(item) = self.usable(vm, me) {
                 out.push(Intent::Game(GameAction::UseItem { who: me.id, item }));
             }
         }
@@ -828,7 +904,7 @@ impl Page for Inventory {
         if self.placed || self.wanted.is_none() {
             return None;
         }
-        let row = self.chosen(&character(vm))?;
+        let row = self.chosen(character(vm))?;
         self.placed = true;
         Some(("LB_ITEMS", row))
     }
@@ -849,7 +925,34 @@ impl Page for Inventory {
 pub struct Character {
     /// The one of Stance and AI Style that has the focus.
     focused: Option<&'static str>,
+    /// How far the member's figure is turned from facing the camera, in
+    /// radians, and which member (`ViewModel::viewed`) it is turned for.
+    /// Another member shown starts facing the camera again.
+    turn: (f32, usize),
+    /// AI Style is shown (a companion's page): Stance has half the row,
+    /// and AI Style the other half. Without it Stance has the whole row,
+    /// where its words fit (`shape`). As the member shown changes between
+    /// the two, the layout is shaped again (`reshapes`).
+    style_shown: bool,
+    /// `style_shown` as the layout was last shaped with it (`shape`): 0
+    /// before it is shaped, 1 without AI Style and 2 with it.
+    shaped: std::sync::atomic::AtomicU8,
+    /// A drag that turns the figure: the button held down after a press on
+    /// the figure's view, and where the pointer was across the view last
+    /// frame (none while it is off the view).
+    dragging: Option<Option<f32>>,
+    /// The figure's view (`LBL_3DCHAR`) as drawn, in the layout's pixels.
+    view: Option<fmt_odyssey::gui::Rect>,
 }
+
+/// How fast the right stick pushed all the way turns the character page's
+/// figure: half a turn a second.
+const STICK_TURN: f32 = std::f32::consts::PI;
+
+/// How far a drag across the character page's figure turns it, for each
+/// pixel of the layout: a whole turn across 480 pixels, about the view's
+/// width twice over.
+const DRAG_TURN: f32 = std::f32::consts::TAU / 480.0;
 
 /// The character page's Stance: the stance set the member stands in or
 /// waits for (`CharacterView::stance`). A press steps the member's saved
@@ -862,6 +965,8 @@ const STANCE: &str = "BTN_STANCE";
 /// The gap between Close and Stance, and between Stance and AI Style.
 /// The two share the row from Close to the member's view's right edge.
 const STANCE_GAP: i32 = 10;
+/// The widest line of Stance's and AI Style's tips, in layout pixels.
+const TIP_WIDEST: f32 = 360.0;
 
 /// The character page's AI Style: how a companion fights while no player
 /// controls it (`CharacterView::ai_style`). A press steps the companion
@@ -883,6 +988,21 @@ pub const AI_STYLES: [(u8, &str); 5] = [
 ];
 
 impl Character {
+    /// Turns the figure by `by` radians, after facing it to the camera if
+    /// another member is shown now.
+    fn turn_by(&mut self, by: f32, vm: &ViewModel) {
+        self.follow(vm);
+        self.turn.0 = (self.turn.0 + by).rem_euclid(std::f32::consts::TAU);
+    }
+
+    /// Faces the figure to the camera again once another member is shown,
+    /// so that a member shown again, after another, faces the camera too.
+    fn follow(&mut self, vm: &ViewModel) {
+        if self.turn.1 != vm.viewed {
+            self.turn = (0.0, vm.viewed);
+        }
+    }
+
     /// Whether stances may be picked: the session plays by the Advanced rules, and its
     /// level offers stance sets.
     fn stances_on(vm: &ViewModel) -> bool {
@@ -906,8 +1026,13 @@ impl Character {
     /// Stance's words: the name of the set the member stands in or waits
     /// for, or `STANCE_OWN` while it stands in none.
     fn stance(me: &CharacterView) -> String {
-        let name = me.stance.as_deref().unwrap_or(crate::strings::STANCE_OWN);
-        format!("{}: {name}", crate::strings::STANCE)
+        format!("{}: {}", crate::strings::STANCE, Character::stance_name(me))
+    }
+
+    /// The name of the stance set the member stands in or waits for, or
+    /// `STANCE_OWN` while it stands in none.
+    fn stance_name(me: &CharacterView) -> &str {
+        me.stance.as_deref().unwrap_or(crate::strings::STANCE_OWN)
     }
 
     /// Where `style` is among `AI_STYLES`. A style the list does not offer
@@ -922,11 +1047,20 @@ impl Character {
     /// AI Style's words: the name of the style the companion fights in. A
     /// style the list does not offer shows its number.
     fn ai_style(style: u8) -> String {
-        let name = AI_STYLES
+        format!(
+            "{}: {}",
+            crate::strings::AI_STYLE,
+            Character::ai_style_name(style)
+        )
+    }
+
+    /// The name of the style the companion fights in, or its number where
+    /// the list does not offer it.
+    fn ai_style_name(style: u8) -> String {
+        AI_STYLES
             .iter()
             .find(|(offered, _)| *offered == style)
-            .map_or_else(|| style.to_string(), |(_, name)| (*name).to_string());
-        format!("{}: {name}", crate::strings::AI_STYLE)
+            .map_or_else(|| style.to_string(), |(_, name)| (*name).to_string())
     }
 }
 
@@ -949,6 +1083,14 @@ const SCORES: [(&str, &str); 6] = [
 impl Page for Character {
     const NAME: &'static str = "character";
     const LAYOUT: &'static str = "character";
+
+    /// Close, which a press of A only does as B does. Stance changes the
+    /// member's stance, so the player steers to it: its tip shows only
+    /// then. Close is also where the focus goes when AI Style it was on
+    /// hides (the player's own character shown).
+    fn first_focuses(&self, _: &ViewModel) -> Vec<String> {
+        vec!["BTN_EXIT".to_string()]
+    }
 
     fn state(&self, control: &Control, vm: &ViewModel) -> ControlState {
         let me = character(vm);
@@ -989,6 +1131,11 @@ impl Page for Character {
                     nth: vm.viewed,
                     alignment: me.alignment,
                 }),
+                scene_turn: Some(if self.turn.1 == vm.viewed {
+                    self.turn.0
+                } else {
+                    0.0
+                }),
                 ..ControlState::default()
             },
             STANCE => match &me.stance_setting {
@@ -997,14 +1144,19 @@ impl Page for Character {
                         greyed: !Character::stances_on(vm),
                         ..Look::default()
                     },
-                    ..text(Character::stance(&me))
+                    // The name alone where "Stance: name" does not fit in
+                    // half the row (beside AI Style).
+                    shorter: vec![Character::stance_name(me).as_bytes().to_vec()],
+                    ..text(Character::stance(me))
                 },
                 None => hidden(),
             },
-            AI_STYLE => me
-                .ai_style
-                .map_or_else(hidden, |style| text(Character::ai_style(style))),
-            "LBL_VITALITY_STAT" => text(vitality(&me)),
+            AI_STYLE => me.ai_style.map_or_else(hidden, |style| ControlState {
+                // The style's name alone where "AI: name" does not fit.
+                shorter: vec![Character::ai_style_name(style).into_bytes()],
+                ..text(Character::ai_style(style))
+            }),
+            "LBL_VITALITY_STAT" => text(vitality(me)),
             "LBL_DEFENSE_STAT" => text(me.defence.to_string()),
             "LBL_FORCE_STAT" => text(format!("{}/{}", me.fp.0, me.fp.1)),
             "LBL_FORTITUDE_STAT" => text(signed(me.saves[0])),
@@ -1021,7 +1173,7 @@ impl Page for Character {
         }
         if tag == STANCE
             && Character::stances_on(vm)
-            && let Some(key) = character(vm).stance_setting
+            && let Some(key) = character(vm).stance_setting.clone()
         {
             let (at, choices) = Character::picks(vm, &key);
             let next = choices[(at + 1) % choices.len()];
@@ -1039,7 +1191,7 @@ impl Page for Character {
         }
         if tag == "BTN_AUTO"
             && let me = character(vm)
-            && let Some(auto) = me.auto_level
+            && let Some(auto) = me.auto_level.clone()
         {
             out.push(Intent::Game(GameAction::LevelUp {
                 who: me.id,
@@ -1054,6 +1206,32 @@ impl Page for Character {
 
     fn focused(&mut self, tag: &str, _: &ViewModel) {
         self.focused = [STANCE, AI_STYLE].into_iter().find(|tip| *tip == tag);
+    }
+
+    /// Notes whether the member shown has AI Style, before the stack
+    /// loads the layout, which is shaped for it (`shape`).
+    fn ahead(&mut self, vm: &ViewModel) {
+        self.style_shown = character(vm).ai_style.is_some();
+    }
+
+    /// Another member shown keeps the focus where it was: the row's
+    /// buttons are where they were.
+    fn reshape_keeps_focus(&self) -> bool {
+        true
+    }
+
+    fn reshapes(&mut self) -> bool {
+        {
+            let shaped = self.shaped.load(std::sync::atomic::Ordering::Relaxed);
+            shaped != 0 && shaped != 1 + u8::from(self.style_shown)
+        }
+    }
+
+    /// The alignment bar only shows the member's alignment: the pad and the
+    /// keys pass it by (it draws no highlight), and the pointer does not
+    /// take it.
+    fn takes_focus(&self, tag: &str, _: &ViewModel) -> bool {
+        tag != "SLD_ALIGN"
     }
 
     fn left(&mut self, tag: &str) {
@@ -1079,9 +1257,61 @@ impl Page for Character {
             return Vec::new();
         };
         let [l, t, w, _] = rect_of(control);
+        let extent = gui.extent;
+        let page = [extent.left, extent.top, extent.width, extent.height].map(|at| at as f32);
         let mut out = DrawList::default();
-        painter.tooltip(words.as_bytes(), [l + w, t], &mut out);
+        // Long words wrap, and the tip stays on the page: AI Style, and
+        // Stance with the whole row, end at the row's right edge.
+        painter.tooltip_within(words.as_bytes(), [l + w, t], TIP_WIDEST, page, &mut out);
         out.quads
+    }
+
+    /// Notes where the figure's view is drawn, for a drag on it.
+    fn fit_drawn(&mut self, gui: &mut Gui) {
+        self.view = gui.find("LBL_3DCHAR").map(|view| view.extent);
+    }
+
+    /// A press on the figure's view, then the pointer moved with the
+    /// button held, turns the figure: a drag to the right turns its front
+    /// to the right. Only a move over the view turns it. The pointer
+    /// dragged out past the view's edge (over the stats) turns it no more,
+    /// and brought back in, still held, turns it from where it came in.
+    fn pointer(
+        &mut self,
+        pointer: crate::screen::Pointer<'_>,
+        vm: &ViewModel,
+        _: &mut Vec<Intent>,
+    ) {
+        let Some([x, y]) = pointer.at else {
+            self.dragging = None;
+            return;
+        };
+        let on_view = self.view.is_some_and(|view| {
+            x >= view.left as f32
+                && x <= (view.left + view.width) as f32
+                && y >= view.top as f32
+                && y <= (view.top + view.height) as f32
+        });
+        self.dragging = match self.dragging {
+            _ if pointer.press && on_view => Some(Some(x)),
+            Some(from) if pointer.held => {
+                if let (Some(from), true) = (from, on_view) {
+                    self.turn_by((x - from) * DRAG_TURN, vm);
+                }
+                Some(on_view.then_some(x))
+            }
+            _ => None,
+        };
+    }
+
+    /// The right stick pushed to the right turns the figure's front to the
+    /// right, as a drag does. Called each frame, it also notices another
+    /// member shown (`follow`), turned or not.
+    fn stick(&mut self, turn: f32, dt: f32, vm: &ViewModel) {
+        self.follow(vm);
+        if turn != 0.0 {
+            self.turn_by(turn * STICK_TURN * dt, vm);
+        }
     }
 
     /// Stance and AI Style: copies of Close beside it, which share the row
@@ -1095,9 +1325,18 @@ impl Page for Character {
         let Some(stance) = copy_beside(gui, "BTN_EXIT", STANCE, STANCE_GAP) else {
             return;
         };
-        stance.extent.width = (right - stance.extent.left - STANCE_GAP) / 2;
+        let shaped = 1 + u8::from(self.style_shown);
+        self.shaped
+            .store(shaped, std::sync::atomic::Ordering::Relaxed);
+        // Half the row beside AI Style, else the whole row.
+        stance.extent.width = if self.style_shown {
+            (right - stance.extent.left - STANCE_GAP) / 2
+        } else {
+            right - stance.extent.left
+        };
         if let Some(style) = copy_beside(gui, STANCE, AI_STYLE, STANCE_GAP) {
-            style.extent.width = right - style.extent.left;
+            // None left of the row where Stance has it all (AI Style hidden).
+            style.extent.width = (right - style.extent.left).max(0);
         }
         let [Some(close), Some(stance), Some(style)] =
             ["BTN_EXIT", STANCE, AI_STYLE].map(|tag| gui.find(tag).map(|control| control.id))
@@ -1131,6 +1370,14 @@ pub struct Abilities {
     kind: Kind,
     selected: Option<usize>,
     anew: bool,
+    /// Another control than the list has the focus (Action bar, where the
+    /// page opens): the chosen row is drawn unlit, so that one control at a
+    /// time is lit. Its description still shows.
+    away: bool,
+    /// The list has had the focus since the page opened. Until it has, the
+    /// right side (the chosen row's name, description and ranks) is empty:
+    /// the page opens on Action bar, with no row chosen by the player yet.
+    shown: bool,
 }
 
 impl Abilities {
@@ -1153,8 +1400,8 @@ impl Page for Abilities {
 
     fn state(&self, control: &Control, vm: &ViewModel) -> ControlState {
         let me = character(vm);
-        let entries = self.entries(&me);
-        let chosen = self.selected.and_then(|at| entries.get(at));
+        let entries = self.entries(me);
+        let chosen = (self.selected.filter(|_| self.shown)).and_then(|at| entries.get(at));
         // The chosen skill's own ranks and its total (the skills list is in
         // `skills.2da` order), as KOTOR 2's skills page shows them with the
         // bonus between (`CSWGuiInGameAbilities::OnEnterSkill`).
@@ -1173,7 +1420,7 @@ impl Page for Abilities {
             ..ControlState::default()
         };
         match control.tag.as_str() {
-            "LB_ABILITY" => rows(&entries, self.selected),
+            "LB_ABILITY" => rows(&entries, self.selected.filter(|_| !self.away)),
             "LBL_NAME" => ControlState {
                 text: Some(chosen.map_or(Vec::new(), |entry| entry.name.clone())),
                 ..ControlState::default()
@@ -1204,6 +1451,9 @@ impl Page for Abilities {
             "BTN_SKILLS" => pick(Kind::Skills),
             "BTN_POWERS" => pick(Kind::Powers),
             "BTN_FEATS" => pick(Kind::Feats),
+            // A game built on kjk that leaves the action bar setup out hides
+            // the button that opens it.
+            BAR_SETUP if vm.shut(<crate::screens::action_bar::ActionBar as Page>::NAME) => hidden(),
             BAR_SETUP => text(BAR_SETUP_WORDS),
             _ => ControlState::default(),
         }
@@ -1237,6 +1487,28 @@ impl Page for Abilities {
         self.select(list, index, vm);
     }
 
+    fn focused(&mut self, tag: &str, _: &ViewModel) {
+        self.away = tag != "LB_ABILITY";
+        self.shown |= !self.away;
+    }
+
+    /// From Action bar, Up goes to the list's last row and Down round to
+    /// its first, whichever row was last chosen.
+    fn list_entry(&self, from: &str, key: crate::input::Key) -> Option<(&'static str, bool)> {
+        use crate::input::Key;
+        match key {
+            Key::Up if from == BAR_SETUP => Some(("LB_ABILITY", true)),
+            Key::Down if from == BAR_SETUP => Some(("LB_ABILITY", false)),
+            _ => None,
+        }
+    }
+
+    fn left(&mut self, tag: &str) {
+        if tag != "LB_ABILITY" {
+            self.away = false;
+        }
+    }
+
     fn select(&mut self, list: &str, index: usize, _: &ViewModel) {
         if list == "LB_ABILITY" {
             self.selected = Some(index);
@@ -1245,6 +1517,11 @@ impl Page for Abilities {
 
     fn first_focus(&self) -> Option<&str> {
         Some("LB_ABILITY")
+    }
+
+    /// Action bar, else the list's first row.
+    fn first_focuses(&self, _: &ViewModel) -> Vec<String> {
+        [BAR_SETUP, "LB_ABILITY"].map(str::to_string).to_vec()
     }
 
     /// A controller's X opens the action bar setup page from any of the

@@ -34,6 +34,7 @@ use bevy::prelude::*;
 use sim::combat::bar::{Bar, Content};
 use sim::combat::items::Shelf;
 
+use crate::input_devices::{Echoes, Reading, Source};
 use crate::settings::{Action, BAR, Input, KeyMap, Mods};
 
 /// LB, the default button held for a chord's second layer, which has the
@@ -192,10 +193,7 @@ pub(crate) fn cycle_badges(
 /// nothing. The configured modifier button steps on (unless the wheel
 /// itself is bound to it). None while the keys play (the mouse wheel has
 /// no hint).
-pub(crate) fn wheel_badges(
-    actions: Option<&Actions>,
-    pad_map: Option<&PadMap>,
-) -> Option<[String; 2]> {
+pub fn wheel_badges(actions: Option<&Actions>, pad_map: Option<&PadMap>) -> Option<[String; 2]> {
     let Device::Pad(kind) = actions?.device else {
         return None;
     };
@@ -615,7 +613,7 @@ pub struct Sticks {
 }
 
 /// The pads with their sticks as play takes them, for the screens.
-pub(crate) type Pads<'w, 's> = Query<'w, 's, (&'static Gamepad, &'static Sticks)>;
+pub(crate) type Pads<'w, 's> = Query<'w, 's, (Entity, &'static Gamepad, &'static Sticks)>;
 
 /// Each pad's `Sticks` for this frame, from the axes' changes heard since
 /// it connected; a parked axis in the run's log, to tell from a report
@@ -710,12 +708,21 @@ const ATTACKS: [Action; 2] = [Action::Attack, Action::AltAttack];
 /// and a stick pushed left is rarely without some forward, which rolled
 /// forward, or pushed forward without some side, which cartwheeled.
 ///
+/// A stick pushed all the way asks for a full run at any angle: the longer
+/// of the two axes carries the push, and the shorter one keeps the angle.
+/// The sim moves a body at the speed its longer axis asks for. If both
+/// axes were the stick's own, a stick pushed all the way along a diagonal
+/// would give each axis 90 out of 127. The body would then run at 71% of
+/// its speed, and a crouch from that run would start no roll, because a
+/// roll needs nearly the full run speed. The roll would work only with the
+/// stick dead on forward, left or right.
+///
 /// The attack buttons (`ATTACKS`) snap the stick the same way, except
 /// while `blaster` says a blaster is in hand. The alternate attack's
 /// button then aims (`Action::Aim`), and a character who aims and fires
 /// walks wherever the stick points. `blaster` is asked only when an attack
 /// button is held and the stick is pushed.
-pub(crate) fn step(actions: &Actions, walk: bool, blaster: impl FnOnce() -> bool) -> (i8, i8) {
+pub fn step(actions: &Actions, walk: bool, blaster: impl FnOnce() -> bool) -> (i8, i8) {
     let speed = if walk {
         rules::movement::keys::WALK_AXIS as i8
     } else {
@@ -753,7 +760,16 @@ pub(crate) fn step(actions: &Actions, walk: bool, blaster: impl FnOnce() -> bool
         stick = Vec2::new(snap(x), snap(y));
     }
     let scale = (LEAST_STEP + (1.0 - LEAST_STEP) * length) / length;
-    let axis = |value: f32| (value * scale * 127.0).round().clamp(-127.0, 127.0) as i8;
+    // The longer axis carries the push, at any angle. The sim moves a body
+    // by its longer axis (`walk::pushed_speed`), so the shorter axis only
+    // says which way.
+    let longest = stick.x.abs().max(stick.y.abs());
+    let square = if longest > 0.0 { length / longest } else { 1.0 };
+    let axis = |value: f32| {
+        (value * scale * square * 127.0)
+            .round()
+            .clamp(-127.0, 127.0) as i8
+    };
     (axis(stick.y), axis(stick.x))
 }
 
@@ -952,9 +968,9 @@ pub struct ModActions {
 
 /// The bits `Actions` keeps its held and pressed actions in, one for each
 /// `settings::Action`. There are more actions than 64.
-pub(crate) type Bits = u128;
+pub type Bits = u128;
 
-pub(crate) const fn bit(action: Action) -> Bits {
+pub const fn bit(action: Action) -> Bits {
     1 << action as u32
 }
 
@@ -969,18 +985,18 @@ impl Actions {
     }
 
     /// Pressed this frame as `pick_view` has it (a run's commands).
-    pub(crate) fn set_pressed(&mut self, action: Action) {
+    pub fn set_pressed(&mut self, action: Action) {
         self.pressed |= bit(action);
     }
 
     /// Clears a pressed edge for `action` (e.g. when Classic KOTOR controls
     /// repurpose `Q`/`E`/`Z`/`C` while a switchable combat mode is active).
-    pub(crate) fn clear_pressed(&mut self, action: Action) {
+    pub fn clear_pressed(&mut self, action: Action) {
         self.pressed &= !bit(action);
     }
 
     /// Held or not as `pick_view` has it, whatever the device says.
-    pub(crate) fn set_held(&mut self, action: Action, on: bool) {
+    pub fn set_held(&mut self, action: Action, on: bool) {
         self.held = if on {
             self.held | bit(action)
         } else {
@@ -992,7 +1008,7 @@ impl Actions {
 /// The bindings as the prompts show them (the HUD's slots, the request
 /// card, a conversation's Leave): the pad's while one plays.
 #[derive(SystemParam)]
-pub(crate) struct Prompts<'w> {
+pub struct Prompts<'w> {
     keys: Option<Res<'w, KeyMap>>,
     pads: Option<Res<'w, PadMap>>,
     actions: Option<Res<'w, Actions>>,
@@ -1040,7 +1056,7 @@ impl Prompts<'_> {
     /// the keys play and bind it to no key (action bar setup, by default).
     /// A prompt then shows no binding at all rather than an empty one or a
     /// key the player is not using.
-    pub(crate) fn bound_label(&self, action: Action) -> Option<ui::vm::KeyLabel> {
+    pub fn bound_label(&self, action: Action) -> Option<ui::vm::KeyLabel> {
         let chord = self.pads.as_ref().and_then(|pads| pads.chord(action));
         let label = self.label(action);
         let shown = label.badge.is_some() || !label.words.is_empty();
@@ -1050,13 +1066,13 @@ impl Prompts<'_> {
     /// The key or mouse button bound to `action`, named as a screen hears a
     /// press of it (`ui::input::UiInput::raw`, `Input::name`). An action
     /// with no key has an empty name.
-    pub(crate) fn raw_key(&self, action: Action) -> String {
+    pub fn raw_key(&self, action: Action) -> String {
         let keys = self.keys.as_deref().unwrap_or(KeyMap::defaults());
         keys.input(action).map_or(String::new(), Input::name)
     }
 
     /// Whether a controller is in use, rather than the keyboard and mouse.
-    pub(crate) fn pad(&self) -> bool {
+    pub fn pad(&self) -> bool {
         self.actions
             .as_ref()
             .is_some_and(|actions| matches!(actions.device, Device::Pad(_)))
@@ -1171,12 +1187,22 @@ fn mouse_number(button: MouseButton) -> u16 {
 #[derive(Resource, Debug, Clone, Default)]
 pub struct PadPresses {
     pressed: Vec<GamepadButton>,
+    shifted_pressed: Vec<GamepadButton>,
+    /// Whether any connected gamepad is currently holding the pad modifier
+    /// button (`LB` by default).
+    pub modifier_held: bool,
     pub flick: IVec2,
 }
 
 impl PadPresses {
     pub fn any(&self, buttons: &[GamepadButton]) -> bool {
         buttons.iter().any(|button| self.pressed.contains(button))
+    }
+
+    pub fn any_shifted(&self, buttons: &[GamepadButton]) -> bool {
+        buttons
+            .iter()
+            .any(|button| self.shifted_pressed.contains(button))
     }
 }
 
@@ -1241,7 +1267,7 @@ const TALK_PAD: [Action; 1] = [Action::PhotoMode];
 
 /// What has the keys this frame instead of play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Taken {
+pub enum Taken {
     Play,
     /// A conversation, with no screen or movie over it.
     Talk,
@@ -1300,7 +1326,7 @@ fn bits<'a>(actions: impl IntoIterator<Item = &'a Action>) -> Bits {
 /// bound to a key the conversation reads itself (`dialogue_view::reads`:
 /// a reply's number, or a key that moves through the replies or the
 /// lines). The conversation's use of that key wins.
-pub(crate) fn open_keys(taken: Taken, keys: &KeyMap) -> Option<Bits> {
+pub fn open_keys(taken: Taken, keys: &KeyMap) -> Option<Bits> {
     let screens = bits(SCREEN_ACTIONS.iter().chain(&SCREEN_KEYS));
     let talk = TALK_KEYS.iter().filter(|action| {
         keys.key(**action)
@@ -1335,12 +1361,7 @@ const MOVEMENT: Bits = {
 /// The key that picked the last reply is often still down as play resumes.
 /// The movement keys are never kept. A player who holds W as a screen
 /// closes goes on moving.
-pub(crate) fn gate_keys(
-    open: Option<Bits>,
-    kept: &mut Bits,
-    held: Bits,
-    down: Bits,
-) -> (Bits, Bits) {
+pub fn gate_keys(open: Option<Bits>, kept: &mut Bits, held: Bits, down: Bits) -> (Bits, Bits) {
     let held_kept = held & !MOVEMENT;
     *kept = if open.is_some() {
         held_kept
@@ -1362,9 +1383,8 @@ pub(crate) struct Desk<'w, 's> {
 /// Stock JA keyboard and gamepad actions suppressed while a switchable combat
 /// mode provides `input.kotor_controls` (such as Classic KOTOR RTwP), so
 /// classic combat controls do not simultaneously jump, crouch, block, open the
-/// power wheel, holster, cycle saber forms/styles, use the JA action bar keys
-/// 1–10, or trigger JA attacks. Every action is restored the instant the mode
-/// turns off.
+/// power wheel, cycle saber forms/styles, use the JA action bar keys 1–10, or
+/// trigger JA attacks. Every action is restored the instant the mode turns off.
 pub fn classic_mode_suppressed(action: Action) -> bool {
     matches!(
         action,
@@ -1372,7 +1392,8 @@ pub fn classic_mode_suppressed(action: Action) -> bool {
             | Action::Crouch
             | Action::Block
             | Action::Wheel
-            | Action::Holster
+            | Action::LockOn
+            | Action::Orbit
             | Action::Attack
             | Action::AltAttack
             | Action::Aim
@@ -1404,7 +1425,8 @@ fn classic_suppressed_mask() -> Bits {
         Action::Crouch,
         Action::Block,
         Action::Wheel,
-        Action::Holster,
+        Action::LockOn,
+        Action::Orbit,
         Action::Attack,
         Action::AltAttack,
         Action::Aim,
@@ -1463,12 +1485,14 @@ type Kept<'s> = (
 /// photo mode, the active switchable combat modes, and what the active
 /// modes provide.
 type Overlays<'w> = (
-    Option<Res<'w, crate::pick_view::Picking>>,
-    Option<Res<'w, crate::wheel_view::Wheel>>,
+    Option<Res<'w, crate::hud_api::ActionPickState>>,
+    Option<Res<'w, crate::scripted_input::ScriptedPlayInput>>,
+    Option<Res<'w, crate::hud_api::ActionWheelState>>,
     Option<Res<'w, crate::photo_mode::PhotoMode>>,
     Option<Res<'w, crate::combat_modes::CombatModeIds>>,
     Option<Res<'w, crate::combat_modes::ActiveCombatModes>>,
     Option<Res<'w, crate::combat_modes::ActiveModeCapabilities>>,
+    Option<Res<'w, crate::sim_host::PresentedSnapshot>>,
 );
 
 /// The layer each held button of each pad went down on. A button keeps that
@@ -1582,7 +1606,7 @@ pub(crate) fn sample(
     mut mod_actions: ResMut<ModActions>,
     mut presses: ResMut<PadPresses>,
     (mut boost, mut was_busy, mut flicked, mut stepping, mut orbited, mut pressed, mut wheeled): Kept,
-    (picking, wheel, photo, mode_ids, active_modes, mode_caps): Overlays,
+    (picking, scripted_play, wheel, photo, mode_ids, active_modes, mode_caps, presented): Overlays,
     scripted: Option<Res<ScriptedPad>>,
     (mut kept_keys, mut kept_mods, mut crouched, mut roll_left): (
         Local<Bits>,
@@ -1591,13 +1615,14 @@ pub(crate) fn sample(
         Local<f32>,
     ),
     aim: Option<Res<crate::play_view::Aim>>,
+    (reading, mut echoes): (Option<Res<Reading>>, Local<Echoes<Press>>),
 ) {
-    if headless.0 && !picking.as_ref().is_some_and(|p| p.keys_scripted()) {
+    if headless.0 && !scripted_play.as_ref().is_some_and(|p| p.keys_scripted()) {
         let pad = scripted.and_then(|scripted| scripted.0);
         // A right stick a run's commands hold (`ui stick`) turns the view as
         // a pad's does, so its speed can be timed.
         let feel = feel.as_deref().copied().unwrap_or_else(PadFeel::default);
-        let look = picking
+        let look = scripted_play
             .and_then(|picking| picking.stick_by_script())
             .map_or(Vec2::ZERO, |stick| rest(stick, feel.dead));
         *actions = Actions {
@@ -1614,6 +1639,8 @@ pub(crate) fn sample(
     let key_map = key_map.as_deref().unwrap_or(KeyMap::defaults());
     let pad_map = pad_map.as_deref().unwrap_or(PadMap::defaults());
     let feel = feel.as_deref().copied().unwrap_or_else(PadFeel::default);
+    let reading = reading.as_deref().copied().unwrap_or(Reading::ALL);
+    echoes.tick(time.delta_secs());
     let taken = Taken::of(taken).with_photo(photo.is_some_and(|photo| photo.is_on()));
     let menus = !matches!(taken, Taken::Play | Taken::Photo);
     // The wheel's state is the frame before's: `wheel_view::steer` runs
@@ -1658,14 +1685,19 @@ pub(crate) fn sample(
     (next.held, next.pressed) = gate_keys(open, &mut kept_keys, held, down);
     mod_actions.held.clear();
     mod_actions.pressed.clear();
-    let classic_active = mode_caps
+    let in_minigame = presented
         .as_deref()
-        .is_some_and(|caps| caps.has(sim::hooks::ModeCaps::KOTOR_CONTROLS));
+        .is_some_and(|p| p.0.current().minigame.is_some());
+    let classic_active = !in_minigame
+        && mode_caps
+            .as_deref()
+            .is_some_and(|caps| caps.has(sim::hooks::ModeCaps::KOTOR_CONTROLS));
     if !menus && classic_active {
         let mask = classic_suppressed_mask();
         next.held &= !mask;
         next.pressed &= !mask;
     }
+    next.pressed = fresh_actions(&mut echoes, next.pressed, Source::Keys);
     let mut active_mod_pad_chords: Vec<Chord> = Vec::new();
     let mut raw_held = Vec::new();
     if let Some(mod_keys) = mod_key_map.as_deref()
@@ -1693,7 +1725,7 @@ pub(crate) fn sample(
                     }
                     mod_actions.held.push(idx);
                 }
-                if went {
+                if went && echoes.fresh(Press::Mod(idx), Source::Keys) {
                     mod_actions.pressed.push(idx);
                 }
             }
@@ -1723,12 +1755,21 @@ pub(crate) fn sample(
             if !active_mod_pad_chords.contains(&chord) {
                 active_mod_pad_chords.push(chord);
             }
-            let on = gamepads
-                .iter()
-                .any(|(_, gp, _)| crate::settings::ModPadMap::chord_held(chord, gp));
+            let pad_modifier = pad_map.modifier();
+            let on = gamepads.iter().any(|(_, gp, _)| {
+                crate::settings::ModPadMap::chord_held_with_modifier(chord, gp, pad_modifier)
+            });
+            // The pad that pressed the chord this frame, if one did.
             let went = gamepads
                 .iter()
-                .any(|(_, gp, _)| crate::settings::ModPadMap::chord_just_pressed(chord, gp));
+                .find(|(_, gp, _)| {
+                    crate::settings::ModPadMap::chord_just_pressed_with_modifier(
+                        chord,
+                        gp,
+                        pad_modifier,
+                    )
+                })
+                .map(|(entity, ..)| entity);
             if on && !raw_held.contains(&idx) {
                 raw_held.push(idx);
             }
@@ -1741,7 +1782,10 @@ pub(crate) fn sample(
                         mod_actions.held.push(idx);
                     }
                 }
-                if went && !mod_actions.pressed.contains(&idx) {
+                if let Some(pad) = went
+                    && echoes.fresh(Press::Mod(idx), Source::Pad(pad))
+                    && !mod_actions.pressed.contains(&idx)
+                {
                     mod_actions.pressed.push(idx);
                 }
             }
@@ -1762,11 +1806,20 @@ pub(crate) fn sample(
         .mouse
         .as_deref()
         .is_some_and(|mouse| mouse.get_just_pressed().next().is_some());
-    if typed || clicked {
+    if typed || clicked || !reading.pads {
         next.device = Device::Keys;
+    }
+    // Controller only: the prompts are a pad's from the start.
+    if !reading.keys
+        && next.device == Device::Keys
+        && let Some((_, pad, _)) = gamepads.iter().next()
+    {
+        next.device = Device::Pad(PadKind::of(pad.vendor_id(), pad.product_id()));
     }
 
     presses.pressed.clear();
+    presses.shifted_pressed.clear();
+    presses.modifier_held = false;
     let mut pushed = IVec2::ZERO;
     let mut look = Vec2::ZERO;
     // The action sharing the orbit's chord, if one does (`TAP_ON_ORBIT`).
@@ -1790,13 +1843,24 @@ pub(crate) fn sample(
         if used {
             next.device = Device::Pad(PadKind::of(pad.vendor_id(), pad.product_id()));
         }
-        let first_layer = !pad.pressed(pad_map.modifier());
-        presses.pressed.extend(
-            pad.digital()
-                .get_just_pressed()
-                .filter(|button| first_layer && is_known(**button))
-                .copied(),
-        );
+        let modifier = pad_map.modifier();
+        let shifted = pad.pressed(modifier);
+        presses.modifier_held |= shifted;
+        if shifted {
+            presses.shifted_pressed.extend(
+                pad.digital()
+                    .get_just_pressed()
+                    .filter(|button| **button != modifier && is_known(**button))
+                    .copied(),
+            );
+        } else {
+            presses.pressed.extend(
+                pad.digital()
+                    .get_just_pressed()
+                    .filter(|button| is_known(**button))
+                    .copied(),
+            );
+        }
         let axis = |value: f32| i32::from(value > FLICK) - i32::from(value < -FLICK);
         if pushed == IVec2::ZERO {
             pushed = IVec2::new(axis(left.x), axis(left.y));
@@ -1804,9 +1868,13 @@ pub(crate) fn sample(
         let choosing = picking
             .as_ref()
             .filter(|_| !menus)
-            .and_then(|picking| picking.choosing());
+            .and_then(|picking| picking.choosing);
+        let source = Source::Pad(entity);
         for (button, step) in PICK_STEPS {
-            if choosing.is_some() && pad.just_pressed(button) {
+            if choosing.is_some()
+                && pad.just_pressed(button)
+                && echoes.fresh(Press::Pick(step), source)
+            {
                 next.pick_step += step;
                 *stepping = true;
             }
@@ -1815,58 +1883,84 @@ pub(crate) fn sample(
         if wheeling
             && pad_map.chord(Action::Wheel) != Some(alone(wheel_step_button))
             && pad.just_pressed(wheel_step_button)
+            && echoes.fresh(Press::WheelStep, source)
         {
             next.wheel_step += 1;
         }
+        // The actions this pad pressed this frame, kept apart from the
+        // other devices' until their echoes are dropped.
+        let mut pad_pressed: Bits = 0;
         pressed.press(entity, pad, wheeling, pad_map);
         let layer = |button| pressed.layer(entity, pad, button, wheeling, pad_map);
         for (action, chord) in &pad_map.bindings {
             // While a switchable combat mode (e.g. Classic KOTOR RTwP) is on
-            // during play, suppress conflicting JA gamepad combat bindings and
-            // any stock chord claimed by an active mod's gamepad binding.
+            // during play, suppress conflicting JA gamepad combat bindings,
+            // LB+D-Pad chords repurposed for the Classic personal action bar,
+            // and any stock chord claimed by an active mod's gamepad binding.
+            // Classic mode also remaps the default bare D-pad Down Holster
+            // binding to `LB+Y` so bare D-pad Down stays dedicated to the
+            // target menu while keeping custom non-D-pad Holster bindings.
+            let effective_chord = if !menus
+                && classic_active
+                && *action == Action::Holster
+                && *chord == alone(GamepadButton::DPadDown)
+            {
+                Chord {
+                    modifier: Some(modifier),
+                    button: GamepadButton::North,
+                }
+            } else {
+                *chord
+            };
             if !menus
-                && ((classic_active && classic_mode_suppressed(*action))
-                    || active_mod_pad_chords.contains(chord))
+                && ((classic_active
+                    && (classic_mode_suppressed(*action)
+                        || matches!(action, Action::SwitchWeapons | Action::Security)))
+                    || active_mod_pad_chords.contains(&effective_chord))
             {
                 continue;
             }
             // A modifier's alone action (Block by default) waits for that
             // modifier to be let go once it has made a chord
             // (`Pressed::chorded`).
-            if chord.modifier.is_none() && pressed.chorded(entity, chord.button) {
+            if effective_chord.modifier.is_none() && pressed.chorded(entity, effective_chord.button)
+            {
                 continue;
             }
-            let on = layer(chord.button);
+            let on = layer(effective_chord.button);
             // The attack's first-layer chord also attacks while the block/modifier
             // button is held, unless another chord uses its button there.
             let under_block = *action == UNDER_BLOCK
-                && chord.modifier.is_none()
+                && effective_chord.modifier.is_none()
                 && matches!(
                     on,
-                    Some(Some(modifier)) if !pad_map.on_modifier(modifier, chord.button)
+                    Some(Some(modifier)) if !pad_map.on_modifier(modifier, effective_chord.button)
                 );
-            let live = on == Some(chord.modifier) || under_block || choosing == Some(*action);
+            let live =
+                on == Some(effective_chord.modifier) || under_block || choosing == Some(*action);
             if !taken.keeps_pad(*action) || !live {
                 continue;
             }
-            if *stepping && steps(chord.button) {
+            if *stepping && steps(effective_chord.button) {
                 continue;
             }
-            if pad_map.under_block_too(*action, *chord) {
-                next.feat_under_block |= pad.pressed(chord.button);
+            if pad_map.under_block_too(*action, effective_chord) {
+                next.feat_under_block |= pad.pressed(effective_chord.button);
                 continue;
             }
             // The tap on the orbit's chord fires as it is let go (below).
-            let on_release = *action == TAP_ON_ORBIT && tap == Some(*chord);
+            let on_release = *action == TAP_ON_ORBIT && tap == Some(effective_chord);
             // With "Toggle crouch" on, the pad's Crouch chord toggles.
             let action = if *action == Action::Crouch && feel.crouch_toggle {
                 Action::CrouchToggle
             } else {
                 *action
             };
-            next.held |= Bits::from(pad.pressed(chord.button)) * bit(action);
-            next.pressed |= Bits::from(pad.just_pressed(chord.button) && !on_release) * bit(action);
+            next.held |= Bits::from(pad.pressed(effective_chord.button)) * bit(action);
+            pad_pressed |=
+                Bits::from(pad.just_pressed(effective_chord.button) && !on_release) * bit(action);
         }
+        next.pressed |= fresh_actions(&mut echoes, pad_pressed, source);
         if menus {
             continue;
         }
@@ -1881,7 +1975,7 @@ pub(crate) fn sample(
                 && pad.just_released(orbit.button)
                 && !*turned
             {
-                next.pressed |= bit(TAP_ON_ORBIT);
+                next.pressed |= fresh_actions(&mut echoes, bit(TAP_ON_ORBIT), source);
             }
         }
         let stick = rest(left, feel.dead);
@@ -1946,6 +2040,53 @@ pub(crate) fn sample(
     }
     *roll_left = (*roll_left - time.delta_secs() * 1000.0).max(0.0);
     *actions = next;
+}
+
+/// What a press did in play, as `Echoes` tells a press from its echo: an
+/// action (by its bit, `bit`), a mod's input (by its index in
+/// `ModKeyMap::entries`), a step of the item picker, or a step of the
+/// power wheel.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Press {
+    Action(u32),
+    Mod(usize),
+    Pick(i8),
+    WheelStep,
+}
+
+impl std::fmt::Debug for Press {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let named = |index: u32| {
+            crate::settings::ACTIONS
+                .iter()
+                .find(|(action, ..)| *action as u32 == index)
+                .map(|(action, ..)| *action)
+        };
+        match self {
+            Press::Action(index) => match named(*index) {
+                Some(action) => write!(f, "{action:?}"),
+                None => write!(f, "action {index}"),
+            },
+            Press::Mod(index) => write!(f, "mod input {index}"),
+            Press::Pick(step) => write!(f, "item picker step {step}"),
+            Press::WheelStep => write!(f, "power wheel step"),
+        }
+    }
+}
+
+/// The actions of `pressed` that `source` pressed anew, without the echoes
+/// of presses another device made a moment before (`Echoes::fresh`).
+pub(crate) fn fresh_actions(echoes: &mut Echoes<Press>, pressed: Bits, source: Source) -> Bits {
+    let mut fresh = 0;
+    let mut left = pressed;
+    while left != 0 {
+        let index = left.trailing_zeros();
+        left &= left - 1;
+        if echoes.fresh(Press::Action(index), source) {
+            fresh |= 1 << index;
+        }
+    }
+    fresh
 }
 
 /// How long a press of Crouch (toggle) while running holds Crouch, so that
@@ -2167,6 +2308,9 @@ fn felt(
     mut shakes: MessageWriter<Rumble>,
 ) {
     let Some(presented) = presented else {
+        if !seen.is_empty() {
+            seen.clear();
+        }
         return;
     };
     let snapshot = presented.0.current();
@@ -2862,7 +3006,7 @@ fn rumble(
 
 /// Where `Actions` is read: play's systems run after it.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Sampled;
+pub struct Sampled;
 
 /// A pad's player coming to an edit box (a save's name, the character's,
 /// an address) gets Steam's keyboard on the screen, where Steam shows one
@@ -2889,81 +3033,16 @@ fn on_screen_keyboard(
     *shown = typing;
 }
 
-/// Drives Classic KOTOR HUD target-menu navigation from the gamepad (D-pad
-/// Left/Right selects the column, D-pad Up/Down cycles the column's entries,
-/// A or keyboard `R` confirms) while `input.kotor_controls` is provided and no
-/// screen, dialogue, movie, or photo mode holds input (`Part 4.4`).
-#[allow(clippy::too_many_arguments)]
-fn navigate_kotor_hud(
-    presses: Res<PadPresses>,
-    keys: Option<Res<ButtonInput<KeyCode>>>,
-    (replies, showing): (
-        Option<Res<crate::dialogue_view::ReplyInput>>,
-        Option<Res<crate::movie_view::Showing>>,
-    ),
-    photo: Option<Res<crate::photo_mode::PhotoMode>>,
-    mode_caps: Option<Res<crate::combat_modes::ActiveModeCapabilities>>,
-    mut hud_model: Option<ResMut<crate::kotor_hud_model::KotorHudModel>>,
-    mut ui: Option<ResMut<crate::ui_view::Ui>>,
-    presented: Option<Res<crate::sim_host::PresentedSnapshot>>,
-    mod_inputs: Option<Res<crate::settings::ActiveModInputs>>,
-    mut outgoing: Option<ResMut<crate::loot::Outgoing>>,
-    mut acted: Option<ResMut<crate::target_view::Acted>>,
-) {
-    let kotor_controls = mode_caps
-        .as_deref()
-        .is_some_and(|caps| caps.has(sim::hooks::ModeCaps::KOTOR_CONTROLS));
-    if !kotor_controls {
-        return;
+/// Clears per-session action / input buffers when returning to the main menu.
+pub(crate) fn reset_session(world: &mut World) {
+    if let Some(mut r) = world.get_resource_mut::<Actions>() {
+        *r = Actions::default();
     }
-    let busy = ui.as_deref().is_some_and(|ui| ui.stack.is_open())
-        || showing.is_some_and(|s| s.0)
-        || replies.is_some_and(|r| r.active)
-        || photo.is_some_and(|p| p.is_on());
-    if busy {
-        return;
+    if let Some(mut r) = world.get_resource_mut::<ModActions>() {
+        *r = ModActions::default();
     }
-    let left = presses.any(&[GamepadButton::DPadLeft]);
-    let right = presses.any(&[GamepadButton::DPadRight]);
-    let up = presses.any(&[GamepadButton::DPadUp]);
-    let down = presses.any(&[GamepadButton::DPadDown]);
-    let confirm = presses.any(&[GamepadButton::South])
-        || keys
-            .as_deref()
-            .is_some_and(|k| k.just_pressed(KeyCode::KeyR));
-    if !(left || right || up || down || confirm) {
-        return;
-    }
-    let Some(model) = hud_model.as_deref_mut() else {
-        return;
-    };
-    let hud_mod = mode_caps
-        .as_deref()
-        .and_then(|caps| caps.provider(sim::hooks::ModeCaps::KOTOR_HUD))
-        .map(str::to_owned)
-        .or_else(|| ui.as_deref().and_then(|u| u.vm.bus.hud_mod()));
-    let paused = presented.is_some_and(|p| p.0.current().paused_by.is_some());
-    model.handle_gamepad_nav(left, right, up, down, confirm, |name, payload| {
-        if let (Some(inputs), Some(out), Some(mod_id)) = (
-            mod_inputs.as_deref(),
-            outgoing.as_deref_mut(),
-            hud_mod.as_deref(),
-        ) && let Some(resolved) = inputs.0.resolve_action(mod_id, name)
-        {
-            out.0.extend(session::mod_hooks::mod_input_actions(
-                resolved, payload, paused,
-            ));
-        }
-    });
-    if confirm
-        && let Some(menu_idx) = model.selected_engine_choice(model.selected_target_col.min(2))
-        && let Some(acted) = acted.as_deref_mut()
-    {
-        acted.0 = true;
-        acted.1 = Some(menu_idx);
-    }
-    if let (Some(ui), Some(mod_id)) = (ui.as_deref_mut(), hud_mod.as_deref()) {
-        model.publish_to_bus(&mut ui.vm.bus, mod_id);
+    if let Some(mut r) = world.get_resource_mut::<PadPresses>() {
+        *r = PadPresses::default();
     }
 }
 
@@ -2976,10 +3055,20 @@ impl Plugin for PadPlugin {
             .init_resource::<ModActions>()
             .init_resource::<ScriptedPad>()
             .init_resource::<PadPresses>()
+            .init_resource::<crate::input_devices::Reading>()
             .add_message::<Rumble>()
             // Bevy's, which a run without its gamepad plugin (headless)
             // lacks.
             .add_message::<GamepadRumbleRequest>()
+            // The devices the player chose are the only ones any reader
+            // hears (`input_devices`).
+            .add_systems(
+                PreUpdate,
+                crate::input_devices::lock
+                    .after(bevy::input::InputSystems)
+                    .before(Settled)
+                    .before(crate::swallow::hold_up),
+            )
             .add_systems(
                 PreUpdate,
                 // Photo mode keeps the actions for itself and leaves play
@@ -2997,7 +3086,6 @@ impl Plugin for PadPlugin {
                     pad_names,
                     connected,
                     heard,
-                    navigate_kotor_hud.after(crate::ui_view::Stepped),
                 ),
             );
         #[cfg(feature = "steam")]

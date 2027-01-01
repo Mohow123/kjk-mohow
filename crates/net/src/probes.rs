@@ -20,11 +20,14 @@
 //! - `link_rules`: keepalive, timeout, packet numbers far ahead, the
 //!   reliable limits and hostile
 //!   peers that break them;
+//! - `rate`: the reliable channel's rate over slow, lossy and changing links;
 //! - `loopback`: two links over `io::Loopback`;
 //! - `determinism`: the same seed gives the same bytes;
 //! - `mutation`: a million seeded corruptions of recorded packets through
 //!   every decoder and both state machines, counting panics (must be 0)
 //!   and limits broken (must be 0).
+
+mod rate;
 
 use crate::handshake::{
     self, Client, Credentials, Dropped, Event, GameFingerprint, JoinKey, Refusal,
@@ -34,8 +37,8 @@ use crate::link::{self, Config, Link, LinkError, MAX_IN_FLIGHT, MAX_WINDOW_BYTES
 use crate::netem::{Conditions, Shaper, ShaperStats};
 use crate::session::msg::Message;
 use crate::wire::{
-    self, Frames, HEADER_LEN, Handshake, MAX_GAMES, MAX_GROUPS, MAX_MESSAGE, MAX_PARTS, MAX_TEXT,
-    PROOF_LEN, PROTOCOL_VERSION, Reader, SLICE, Slice, frame,
+    self, Frames, HEADER_LEN, Handshake, MAX_GAME_NAME, MAX_GAMES, MAX_GROUPS, MAX_MESSAGE,
+    MAX_PARTS, MAX_TEXT, PROOF_LEN, PROTOCOL_VERSION, Reader, SLICE, Slice, frame,
 };
 use crate::{MAX_DATAGRAM, NetTime, Peer, Transport};
 use sim::SimRng;
@@ -63,6 +66,29 @@ pub struct Measure {
     pub name: String,
     pub value: f64,
     pub unit: &'static str,
+}
+
+/// The time that this thread has worked so far, in microseconds. The time in
+/// which it waited for another thread or for a free core does not count, except
+/// on Windows.
+pub fn worked_us() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid timespec for the call to fill.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(read, 0, "every thread has this clock");
+        now.tv_sec as f64 * 1e6 + now.tv_nsec as f64 / 1e3
+    }
+    #[cfg(not(unix))]
+    {
+        static BEGUN: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        BEGUN.elapsed().as_secs_f64() * 1e6
+    }
 }
 
 /// Checks and measures in the order they ran.
@@ -109,13 +135,14 @@ pub type Group = (&'static str, fn() -> Probes);
 
 /// Every group, in the order `all` runs them.
 pub fn groups() -> Vec<Group> {
-    vec![
+    let list: Vec<Group> = vec![
         ("wire", wire_probes),
         ("reliable", || reliable(RELIABLE_SECONDS)),
         ("rtt", rtt),
         ("handshake", handshake),
         ("netem", netem),
         ("link rules", link_rules),
+        ("rate", rate::probe_rate_adapts),
         ("loopback", loopback),
         ("determinism", determinism),
         ("mutation", || mutation(MUTATIONS)),
@@ -126,7 +153,15 @@ pub fn groups() -> Vec<Group> {
             crate::session::probes::transport_fix_probes,
         ),
         ("rewinds", crate::session::rewind_probes::probes),
-    ]
+        ("cells", crate::session::cells_probes::probes),
+        ("rows", crate::codec::rows_probes::probes),
+    ];
+    #[cfg(feature = "relay")]
+    let list = {
+        let relay: Group = ("relay", crate::relay_probes::probes);
+        list.into_iter().chain([relay]).collect()
+    };
+    list
 }
 
 /// Every probe.
@@ -165,6 +200,9 @@ struct Duo {
     /// Times a link's deadline was already past after it had sent all it
     /// would (a busy loop in a real driver).
     stalls: u64,
+    /// The program of link 1 stands still: it reads and sends nothing, and
+    /// what arrives waits.
+    still: bool,
 }
 
 const SESSION: u64 = 0x6b6a_6b5f_6e65_7431;
@@ -189,6 +227,7 @@ impl Duo {
             tap: Vec::new(),
             tap_limit: 0,
             stalls: 0,
+            still: false,
         }
     }
 
@@ -196,9 +235,14 @@ impl Duo {
         self.net.now()
     }
 
+    /// The links whose programs run.
+    fn awake(&self) -> std::ops::Range<usize> {
+        0..if self.still { 1 } else { 2 }
+    }
+
     /// Hands every datagram that arrived to its link.
     fn receive_all(&mut self) {
-        for side in 0..2 {
+        for side in self.awake() {
             while let Some(datagram) = self.net.recv(self.peers[side]) {
                 let seen = &mut self.seen[side];
                 match self.links[side].receive(datagram.at, &datagram.bytes) {
@@ -214,7 +258,7 @@ impl Duo {
     /// Sends everything both links have to send now.
     fn transmit(&mut self) {
         let now = self.now();
-        for side in 0..2 {
+        for side in self.awake() {
             while self.links[side].poll_transmit_into(now, &mut self.buf) {
                 self.digest.update(&self.buf);
                 if self.tap.len() < self.tap_limit {
@@ -234,7 +278,7 @@ impl Duo {
         if let Some(arrival) = self.net.next_arrival() {
             next = next.min(arrival);
         }
-        for link in &self.links {
+        for link in &self.links[self.awake()] {
             match link.next_deadline() {
                 Some(deadline) if deadline <= now => self.stalls += 1,
                 Some(deadline) => next = next.min(deadline),
@@ -458,6 +502,13 @@ pub fn wire_probes() -> Probes {
         Handshake::Deny {
             nonce: 11,
             refusal: Refusal::InUse,
+        },
+        Handshake::Deny {
+            nonce: 11,
+            refusal: Refusal::CombatModes {
+                host: vec![("test.mode".to_string(), "0.2.0".to_string())],
+                here: Vec::new(),
+            },
         },
     ];
     let sizes: Vec<(usize, bool)> = packets
@@ -833,6 +884,7 @@ fn host_credentials() -> Credentials {
     Credentials {
         build: "0192afa".to_string(),
         rules_edition: 0,
+        combat_modes: Vec::new(),
         sync_capable: false,
         games: vec![GameFingerprint {
             game: "k1".to_string(),
@@ -846,6 +898,7 @@ fn host_credentials() -> Credentials {
         name: "host".to_string(),
         reconnect: None,
         client_mods: crate::wire::ClientModsSummary::default(),
+        target: Default::default(),
     }
 }
 
@@ -1073,25 +1126,93 @@ pub fn handshake() -> Probes {
         format!("{outcome:?}"),
     );
 
-    // Timeout: nobody answers.
-    let mut lonely = Client::new(NetTime(0), Peer::Local(0), 1, client.clone(), None).ok();
-    let mut sends = 0;
-    let mut now = NetTime(0);
-    while let Some(client) = lonely.as_mut() {
-        sends += u32::from(client.poll_transmit(now).is_some());
-        match client.next_deadline() {
-            Some(at) => now = at.max(now.plus(1)),
-            None => break,
+    // Timeout: nobody answers, with the usual wait and with the longer
+    // wait of a join by code (`give_up_after`).
+    for (name, expect, give_up_us) in [
+        (
+            "handshake: refusal timeout",
+            "with no answer the client sends every 250 ms (20 times) and gives up after 5 s with Timeout",
+            handshake::GIVE_UP_US,
+        ),
+        (
+            "handshake: refusal timeout after a longer wait",
+            "a client told to wait 20 s sends every 250 ms (80 times) and gives up after 20 s with Timeout",
+            20_000_000,
+        ),
+    ] {
+        let mut lonely = Client::new(NetTime(0), Peer::Local(0), 1, client.clone(), None).ok();
+        if let Some(lonely) = lonely.as_mut() {
+            lonely.give_up_after(give_up_us);
+        }
+        let mut sends = 0;
+        let mut now = NetTime(0);
+        while let Some(client) = lonely.as_mut() {
+            sends += u32::from(client.poll_transmit(now).is_some());
+            match client.next_deadline() {
+                Some(at) => now = at.max(now.plus(1)),
+                None => break,
+            }
+        }
+        let outcome = lonely.as_ref().and_then(|client| client.outcome().cloned());
+        probes.check(
+            name,
+            expect,
+            outcome == Some(Err(Refusal::Timeout))
+                && u64::from(sends) == give_up_us / handshake::RETRY_US
+                && now.0 == give_up_us,
+            format!("{outcome:?} after {sends} sends at {} ms", ms(now.0)),
+        );
+        if give_up_us == handshake::GIVE_UP_US {
+            produced.push(outcome_text(&outcome));
         }
     }
-    let outcome = lonely.as_ref().and_then(|client| client.outcome().cloned());
+    // A cookie whose Connects were all lost: the client asks for a new
+    // cookie once the old one's lifetime has passed since the Challenge, and
+    // the server accepts the new one.
+    let (renewed, hellos, renewed_at) = {
+        let mut server = handshake::Server::new([7; 32], None);
+        let mut joining = Client::new(NetTime(0), Peer::Local(0), 9, client.clone(), None).ok();
+        if let Some(joining) = joining.as_mut() {
+            joining.give_up_after(20_000_000);
+        }
+        let mut hellos = 0u32;
+        let mut now = NetTime(0);
+        while let Some(attempt) = joining.as_mut()
+            && attempt.outcome().is_none()
+        {
+            if let Some(bytes) = attempt.poll_transmit(now) {
+                let hello = matches!(Handshake::decode(&bytes), Ok(Handshake::Hello { .. }));
+                hellos += u32::from(hello);
+                // Every Connect made with the first cookie is lost.
+                if hello || hellos > 1 {
+                    let outcome = server.receive(now, Peer::Local(1), &bytes, |_, _, _| Ok(()));
+                    if let Some(reply) = outcome.reply {
+                        attempt.receive(now, Peer::Local(0), &reply);
+                    }
+                }
+            }
+            match attempt.next_deadline() {
+                Some(at) => now = at.max(now.plus(1)),
+                None => break,
+            }
+        }
+        let outcome = joining
+            .as_ref()
+            .and_then(|attempt| attempt.outcome().cloned());
+        (outcome, hellos, now)
+    };
     probes.check(
-        "handshake: refusal timeout",
-        "with no answer the client sends every 250 ms (20 times) and gives up after 5 s with Timeout",
-        outcome == Some(Err(Refusal::Timeout)) && sends == 20 && now.0 == handshake::GIVE_UP_US,
-        format!("{outcome:?} after {sends} sends at {} ms", ms(now.0)),
+        "handshake: an expired cookie is asked for again",
+        "with every Connect lost, the client sends a second Hello once 5 s have passed since the Challenge, and is accepted with the new cookie",
+        matches!(renewed, Some(Ok(_)))
+            && hellos == 2
+            && renewed_at.0 > handshake::COOKIE_LIFETIME_US
+            && renewed_at.0 <= handshake::COOKIE_LIFETIME_US + 2 * handshake::RETRY_US,
+        format!(
+            "{renewed:?} after {hellos} Hellos at {} ms",
+            ms(renewed_at.0)
+        ),
     );
-    produced.push(outcome_text(&outcome));
     // Whether the host was heard before the join timed out (issue 340): a
     // host nobody reaches, and one that challenges but never accepts.
     let heard = [false, true].map(|challenges| {
@@ -1151,6 +1272,19 @@ pub fn handshake() -> Probes {
         workshop
             == "Your KOTOR 2 files do not match the host's. The override folder, Steam Workshop item 485537937 and later Steam Workshop items differ. Check that you and the host have the same game files, the same mods and the same Steam Workshop items.",
         workshop.clone(),
+    );
+    let lent = Refusal::GameData {
+        game: "k1".into(),
+        groups: vec!["kotor2-lent".into()],
+    }
+    .to_string();
+    probes.check(
+        "handshake: what KOTOR 2 lends in words",
+        "a refusal over the powers and feats that KOTOR 2 lends to KOTOR names KOTOR 2's mods, and no folder",
+        lent.contains("Force powers and feats from KOTOR 2")
+            && lent.contains("active KOTOR 2 mods")
+            && !lent.contains("kotor2-lent"),
+        lent.clone(),
     );
 
     // The join password: with one, only a client that proves it joins.
@@ -1522,18 +1656,20 @@ pub fn handshake() -> Probes {
     // client removes group lists until they fit, and the host still
     // refuses a different digest without naming groups.
     let game = |at: usize| GameFingerprint {
-        game: format!("{at}").repeat(MAX_TEXT),
+        game: format!("{at}").repeat(MAX_GAME_NAME),
         digest: [at as u8; 32],
         groups: vec![("g".repeat(MAX_TEXT), [0; 32]); MAX_GROUPS],
     };
     let largest = Credentials {
         build: "b".repeat(MAX_TEXT),
         rules_edition: 0,
+        combat_modes: Vec::new(),
         sync_capable: false,
         name: "n".repeat(MAX_TEXT),
         reconnect: Some(u64::MAX),
         games: (0..MAX_GAMES).map(game).collect(),
         client_mods: crate::wire::ClientModsSummary::default(),
+        target: Default::default(),
     };
     let trimmed = Credentials {
         games: vec![GameFingerprint {
@@ -1611,6 +1747,7 @@ fn variant(refusal: &Refusal) -> &'static str {
         Refusal::ClientMods { .. } => "client mods",
         Refusal::RulesEdition { .. } => "rules edition",
         Refusal::SyncUnavailable => "sync unavailable",
+        Refusal::CombatModes { .. } => "combat modes",
     }
 }
 
@@ -2379,7 +2516,7 @@ fn corpus() -> Vec<Vec<u8>> {
 const NONCE: u64 = 0x0bad_c0ff_ee00_d00d;
 
 /// One corruption of a corpus packet.
-fn mutate(rng: &mut SimRng, corpus: &[Vec<u8>], out: &mut Vec<u8>) {
+pub fn mutate(rng: &mut SimRng, corpus: &[Vec<u8>], out: &mut Vec<u8>) {
     let pick = |rng: &mut SimRng| &corpus[rng.below(corpus.len() as u32) as usize];
     out.clear();
     out.extend_from_slice(pick(rng));

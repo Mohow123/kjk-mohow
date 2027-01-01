@@ -189,7 +189,7 @@ passing through a neutral Jedi Master leaves the master out of combat, and
 the master's end-of-round script never runs. KOTOR never lets the party
 attack a neutral creature at all. On Dantooine, Zhar's end-of-round script
 moves the Jedi trials to their end, so a few swings near him used to strand
-the story (issue #341). The probe is `sim::strikes::bystander_probes`.
+the story (issue #341). The probe is `sim_probes::strikes::bystander_probes`.
 
 A death KOTOR stages is KOTOR's own instead (`death::in_place`): one in
 a scene (`scene::Held::scene`: a conversation holds the world, or the
@@ -643,7 +643,10 @@ impact script's own `ResistForce`, `ReflexSave` and
 throw's rolls (`script::Cast::rolled`, Q-0734), so no target rolls twice.
 A target that is still knocked down, held by Force Whirlwind, or held by a
 state that one of these powers' scripts applied is skipped by the next
-throw, which the caster still pays for (Q-0735). Force Pull costs what
+throw, which the caster still pays for (Q-0735). All of this is real-time
+combat's. In Classic combat the impact script finds its targets, rolls and
+pushes them back by itself (`docs/SCRIPTS.md`, `EffectForcePushed`). Force
+Pull costs what
 Force Push costs (Q-0732). Cure, Heal and Master Heal need a free hand and
 hold it out for the cast (Q-0731). A character under Force Resistance or
 Force Immunity gains half of what the caster paid for a throw, or for one
@@ -1013,9 +1016,19 @@ texture is a flip-book of 4 frames that plays at 8 frames a second. kjk
 always has the frame copy the first look needs, so it shows the second
 look only when the environment variable `KJK_STEALTH_SHELL=1` is set for
 the run.
-**Laying a mine** (O, `buttons::LAY_MINE`) sets the best trap kit the
-party carries in 2 s, standing still. A hostile trap the party has
-detected (Awareness) is drawn as its `traps.2da` model posed as its own
+**Laying a mine** (O, `buttons::LAY_MINE`) sets a trap kit the party
+carries, in 2 s, standing still. Both games' mine menu lists each kind of
+kit the party carries, and the player lays the one they choose, even one
+the character cannot set. kjk does the same with an arc on the power
+wheel's mines entry, which sends `Action::PickMine` and keeps the choice on
+the character's sheet (`Picks::mine`). The lay sets the chosen kind while
+the party carries a kit of it (`traps::chosen_kit`). With no choice, or
+once the chosen kind is used up, the lay sets the deadliest kit the
+character can set. A character can set a kit when its best possible check
+reaches the kit's `setdc` (`traps::lay_reach`). If it can set none, the
+deadliest kit is tried. A hostile trap the party has
+detected (Awareness), and any trap of the party's faction or a faction
+friendly to it, is drawn as its `traps.2da` model posed as its own
 `detect` clip ends, with the dome over its 1.5 m trigger raised
 (`made::track_mines`). A mine the party laid, on the floor or on a lock,
 is drawn the same way, with the same dome. KOTOR 2 plays the `detect` clip
@@ -1028,7 +1041,9 @@ alike, whichever way the facet faces. In daylight the dome is pale sand. In
 a dim place it is a faint pink, and with no light at all it is red. The model turns the dome blue
 only in its `deactivate` clip, which KOTOR plays for a mine that is
 disarmed or recovered. kjk does not play that clip yet. The mine itself is
-grenade-sized. Disarm and Recover are on the use menu.
+grenade-sized. Recover is on the use menu, and Disarm too for a mine that
+is hostile to the party. A mine of the party's faction or a friendly one
+may only be recovered.
 A mine keeps the Demolitions its setter had as it set it (TSL's
 `OwnerDemolitionsSkill`, the total rank then: `TrapState::owner_demolitions`):
 its trap script reads it (`GetOwnerDemolitionsSkill`), and a mine set on a
@@ -1159,7 +1174,11 @@ either game) goes at any distance: 55° up, charged to land on the target
 (`grenades::lob_strength`), meeting nothing on the way and bursting as it
 lands, as KOTOR's projectile moves to its position on a timer. A mind out of
 a fight keeps a scripted throw's charge (end_m01aa's thrower is out of combat
-by `CancelCombat`). Any other grenade bounces and bursts on its fuse.
+by `CancelCombat`). In a held scene, the thrower throws the talent's grenade
+even if it carries none of that kind, as KOTOR's scene thrower does (the
+Endar Spire's Sith trooper carries none). A grenade that the thrower does not
+carry is not spent (`grenades::pull_unheld`). Any other grenade bounces and
+bursts on its fuse.
 
 A player readies a grenade before throwing it (`world::movement::ready_grenades`,
 `Pack::readied`). The grenades' bar slot or wheel entry sends `Action::Grenade`,
@@ -1182,7 +1201,7 @@ sets `gear::traits::WRIST_LAUNCHER`. The grenade button then fires instead of th
 launched row (`grenades::launched`, the executable's `ConvertGrenadeSpellID`), and the rockets and darts
 (`spells.2da` 185, 190–199), which stay carried without one (`grenades::usable`). What it fires is
 `projtype` `homing` (`grenades::homing`): straight along the aim at the executable's speed for the
-distance (`grenades::homing_speed`, `rules::grenades::launched`), bursting on the first thing it meets;
+distance (`combat_action::fire::homing_speed_with_rules`, `rules::grenades::launched`), bursting on the first thing it meets;
 `k_sup_grenade` is cast there with the body it met as its target. The body plays TSL's `b11a3`
 (Wrist_Launch) where it has it, in place of `throwgren`; droids play their own `throwgren` (HK-47's on
 its upper body, T3-M4's whole). `kjk combat grenades k1`: 20 checks.
@@ -1372,11 +1391,19 @@ is instant.
   sweep is of `NOMINAL` (160 units) and half at least (`LEAST_SHARE`: a
   graze still tells), delivered as one hit when the blade leaves it. A
   move of several swings (the katas, butterflies, spins and two-bladed
-  jump attacks, `sweep::several_swings`) pays each pass at most 1.5
-  blows' worth (`PASS_BLOWS` of 750 ms of its cadence) and 1.5 rolls in
-  all (`SEVERAL_BUDGET`: landed in full it beats plain swinging, for the
-  commitment), so every swing that lands pays; a blade back within
-  150 ms is the same pass. Its
+  jump attacks, `Move::several_swings`) pays each pass at most 2.0
+  blows' worth (`PASS_BLOWS` of 750 ms of its cadence; 1.4 blows' worth
+  via `SPIN_PASS_BLOWS` for the rapid spins `SPINATTACK` and
+  `SPINATTACK_DUAL` so rapid whirls spread across both sides while still
+  flinching) and up to 2.8 rolls in all for katas (`KATA_BUDGET`) or 2.5
+  rolls for butterflies, spins and two-bladed jump attacks
+  (`SEVERAL_BUDGET`), so every swing that lands pays and beats plain
+  swinging for the commitment. A blade counts as having left after 24 ms
+  outside the body (`PASS_EXIT_MS`), and hits on the same target are
+  spaced by at least 100 ms (`PASS_GAP_MS`), delivering on clean exits
+  and periodically during continuous spinning or flailing, with a smooth
+  tail near the budget so extra swings still register damage without
+  exceeding the cap. Its
   cadence is the time since its holder's last attack began, its
   move's hold at least and 750 ms at most (a first attack's; KOTOR's round
   over P), 1200 ms at most in the strong style (`Kit::whole_ms`,
@@ -1887,7 +1914,7 @@ weapons and lit blades (`characters.roster`), `blade_ends` the blades
 drawn.
 
 A blade is drawn as two tubes of glowing haze around the blade's line
-(`game::saber_capsule`): a thin core and a wide glow. For each pixel, the
+(`game_render::saber_capsule`): a thin core and a wide glow. For each pixel, the
 shader steps the eye's ray through each tube and adds up its density. The
 core's density is JA's core texture by the distance from the blade's line,
 and the glow's is JA's glow texture. Seen from the side, this adds up to
@@ -1909,6 +1936,21 @@ the GPU and nothing on the CPU. A blade whose glow or core texture is
 missing is drawn as JA's sprites. `KJK_SABER_BLADE=sprites` draws JA's own
 blade for every hilt (camera-facing glow sprites from the tip to the hilt
 and a core quad), to compare.
+
+Both kinds of blade only add light to the picture, so they cannot show a
+black core. In both games, every blade texture has `blending additive` in its
+TXI. A mod's blade texture without it covers what is behind it by its alpha.
+When a hilt has such a texture, kjk draws the blade as the games do, from the
+hilt's own saber meshes and blade planes with the mod's textures
+(`weapons::blade_planes`, `BladeSpec::planes`). The planes that add light are
+drawn first and the ones that cover are drawn over them. The blade still
+grows to the sim's length and still has a trail and a light. They take the
+colour of the halo, or the texture's own colour when the blade has no halo,
+so a black blade without a halo casts no light. The two rows of a saber
+mesh's vertices that the games draw at rest are read
+(`fmt_odyssey::mdl`). The rows of the swing's smear are not, because the
+trail is drawn in their place. A texture without alpha would show as a solid
+rectangle, so a blade that has only such textures keeps JA's look.
 
 A KOTOR lightsaber can be drawn with a JA hilt instead (the base game's or
 a mod folder's, `docs/VFS.md`; `kjk sabers` lists them; the options offer

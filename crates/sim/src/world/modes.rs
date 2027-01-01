@@ -14,7 +14,9 @@
 //!   changes who runs the combat actions
 //!   (`"combat.action"`), every character's combat moves under way are
 //!   dropped (`drop_combat_moves`). Hit points, Force points, effects,
-//!   items, positions and targets stay as they are.
+//!   items, positions and targets stay as they are. In a universe of several
+//!   cells, the primary cell makes the switch, and the others follow it
+//!   (`follow_switch`). It waits until no cell blocks it.
 //! - **Paused actions** (`paused_actions`, `Stage::ModPausedActions`): in a
 //!   zero-time step (`party::zero_dt`), the first seat's leader and solo
 //!   orders, any seat's equipment and weapon-set swaps, and the mod actions
@@ -25,7 +27,7 @@
 //!   combat runs or a mod replaces it, and the mods' combat stage runs after
 //!   that.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
@@ -39,266 +41,27 @@ use crate::combat::Sheet;
 use crate::hooks::{Hooks, ModeCaps, SimModeSpec};
 use crate::input::{Command, Seat, buttons, holds};
 use crate::module::ObjectData;
+use crate::motion::MotionState;
 use crate::notice::Notice;
 use crate::snapshot::SimId;
 
-/// A mode switch asked for while a blocking state was active (`ActiveSimModes::pending`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingModeSwitch {
-    pub mod_index: u16,
-    pub active: bool,
-}
-
-/// How characters move while the active `[sim]` mods say so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LocomotionMode {
-    /// Jedi Academy movement with jumps, crouches and combat buttons.
-    #[default]
-    JaDefault,
-    /// Ground movement only: no jumps, no crouches, no combat buttons.
-    GroundNav,
-}
-
-impl LocomotionMode {
-    /// The navigation mesh profile that a walk steered for a body moving
-    /// this way plans with.
-    ///
-    /// The ground movement keeps the middle of a body on KOTOR's walkmesh,
-    /// and it keeps the body's box off the level's walls
-    /// (`ground_nav::step_grounded_actor`). Such a body passes only where
-    /// KOTOR's own walker passes. Its walks therefore plan on the walkmesh
-    /// with a creature's size (`NavProfile::Walkmesh`). The Classic mode's
-    /// own click to move plans the same way (`minds::scripted_walk`). K1
-    /// tests each straight line of a creature's path with the creature's
-    /// personal space, so it never plans a path through a gap narrower than
-    /// the creature.
-    ///
-    /// The Jedi Academy movement lets a body's box stand out over floor that
-    /// the walkmesh leaves out. Its walks keep the `JaBox` profile, which has
-    /// no rule against narrow gaps.
-    ///
-    /// In the Unknown World's temple summit area (`unk_m44aa`), a wall ends
-    /// 0.32 m from the corner of a patch of floor that the walkmesh leaves
-    /// out. A `JaBox` route led the player between the two. The ground
-    /// movement held the player at the wall's end for good, because the
-    /// player's box is wider than that gap.
-    pub fn walk_profile(self) -> collision::nav::NavProfile {
-        match self {
-            LocomotionMode::JaDefault => collision::nav::NavProfile::JaBox,
-            LocomotionMode::GroundNav => collision::nav::NavProfile::Walkmesh,
-        }
-    }
-}
-
-/// The switchable `[sim]` mods turned on, and the built-in stages the active
-/// `[sim]` mods replace (see the module documentation).
-#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
-pub struct ActiveSimModes {
-    /// The `sim_mod_index` of each switchable mod turned on, in ascending
-    /// order with no repeats (`Snapshot::active_sim_modes`).
-    pub(super) active: Vec<u16>,
-    /// Monotonic counter raised by 1 on every switch that goes ahead
-    /// (`Snapshot::mode_epoch`).
-    pub(super) epoch: u32,
-    /// A mode switch requested during a blocking state, to run as soon as the
-    /// blocking state clears (`Snapshot::pending_mode_switch`).
-    pub(super) pending: Option<PendingModeSwitch>,
-    /// The capabilities that the active mods replace or provide.
-    caps: ModeCaps,
-    ground_nav: bool,
-    /// `sim_mod_index` values for which `kjk_on_mode_change(is_active = 1)`
-    /// has already been delivered in this world lifetime. Not serialized:
-    /// restored worlds at `tick > 0` seed this to the already-active specs so
-    /// rollback/load never fires spurious transitions, while fresh worlds at
-    /// `tick == 0` start empty so initially-active mods receive their initial
-    /// `kjk_on_mode_change(1)` once.
-    notified_active: BTreeSet<u16>,
-}
-
-impl ActiveSimModes {
-    /// The modes of a world whose snapshot lists `active`, with the
-    /// profile's `[sim]` sections `specs`.
-    pub fn new(active: Vec<u16>, specs: &[SimModeSpec]) -> Self {
-        Self::new_at_tick(active, specs, 0)
-    }
-
-    /// Like [`Self::new`], seeding `notified_active` from already-active specs
-    /// when `tick > 0` (snapshot restore / rollback) so `kjk_on_mode_change`
-    /// only fires on genuine active <-> inactive transitions.
-    pub fn new_at_tick(active: Vec<u16>, specs: &[SimModeSpec], tick: u64) -> Self {
-        Self::from_snapshot(active, 0, None, specs, tick)
-    }
-
-    /// Reconstructs `ActiveSimModes` from snapshot fields (`active_sim_modes`,
-    /// `mode_epoch`, `pending_mode_switch`).
-    pub fn from_snapshot(
-        active: Vec<u16>,
-        epoch: u32,
-        pending: Option<PendingModeSwitch>,
-        specs: &[SimModeSpec],
-        tick: u64,
-    ) -> Self {
-        let mut modes = ActiveSimModes {
-            active,
-            epoch,
-            pending,
-            ..ActiveSimModes::default()
-        };
-        modes.refresh(specs);
-        if tick > 0 {
-            modes.seed_notified(specs);
-        }
-        modes
-    }
-
-    /// The mode switch counter: raised by 1 on every switch that goes ahead.
-    pub fn epoch(&self) -> u32 {
-        self.epoch
-    }
-
-    /// A pending mode switch waiting for a blocking state to end, if any.
-    pub fn pending(&self) -> Option<PendingModeSwitch> {
-        self.pending
-    }
-
-    /// Marks every currently-active spec in `specs` as already notified.
-    pub fn seed_notified(&mut self, specs: &[SimModeSpec]) {
-        self.notified_active.clear();
-        for spec in specs {
-            if !spec.switchable || self.active.binary_search(&spec.mod_index).is_ok() {
-                self.notified_active.insert(spec.mod_index);
-            }
-        }
-    }
-
-    /// Works out again which stages the active mods replace. A listed
-    /// index with no switchable `[sim]` mod (the profile changed) counts
-    /// for nothing, but stays listed.
-    pub fn refresh(&mut self, specs: &[SimModeSpec]) {
-        let (mut caps, mut ground_nav) = (ModeCaps::NONE, false);
-        for spec in specs.iter().filter(|spec| self.spec_active(spec)) {
-            caps |= spec.caps;
-            ground_nav |= spec.ground_nav;
-        }
-        self.caps = caps;
-        self.ground_nav = ground_nav;
-    }
-
-    fn spec_active(&self, spec: &SimModeSpec) -> bool {
-        !spec.switchable || self.active.binary_search(&spec.mod_index).is_ok()
-    }
-
-    /// The switchable mods turned on, by `sim_mod_index`.
-    pub fn active(&self) -> &[u16] {
-        &self.active
-    }
-
-    /// Whether the mod at `mod_index` is a switchable mod turned on. A
-    /// `[sim]` mod that is not switchable is always active, which
-    /// `is_spec_active` answers with the profile's sections.
-    pub fn is_mode_active(&self, mod_index: u16) -> bool {
-        self.active.binary_search(&mod_index).is_ok()
-    }
-
-    /// Whether the `[sim]` mod that `spec` describes is active: always when
-    /// it is not switchable, else while it is turned on.
-    pub fn is_spec_active(&self, spec: &SimModeSpec) -> bool {
-        self.spec_active(spec)
-    }
-
-    /// Whether an active `[sim]` mod replaces the stage `stage`, by its name
-    /// in `[sim].replaces`, such as `"combat.action"`. Any other name is
-    /// never replaced.
-    pub fn stage_replaced(&self, stage: &str) -> bool {
-        ModeCaps::named(stage).is_some_and(|caps| self.caps.contains(caps))
-    }
-
-    /// Whether an active mod replaces or provides `capability`.
-    pub fn replaced(&self, capability: ModeCaps) -> bool {
-        self.caps.contains(capability)
-    }
-
-    /// Whether an active mod replaces `capability` in a step where a
-    /// conversation holds the world (`held`) or does not. A cutscene's
-    /// fight belongs to its script, and KOTOR plays it by its own rounds
-    /// under every rule set (`scene::Held::saber_rules`). The mods' combat
-    /// stage does not run while a conversation holds the world
-    /// (`sim_v7::run_mod_combat_stage`), so the game's own stages run in its
-    /// place. Without this, nobody would fight a duel that a cutscene waits
-    /// on, such as the Jedi and the Sith Apprentice on the Endar Spire, and
-    /// the cutscene would never end.
-    pub fn replaced_now(&self, capability: ModeCaps, held: bool) -> bool {
-        self.replaced(capability) && !held
-    }
-
-    /// Whether an active mod replaces the game's firing, lightsaber,
-    /// strike, grapple and projectile stages.
-    pub fn combat_action_replaced(&self) -> bool {
-        self.replaced(ModeCaps::COMBAT_ACTION)
-    }
-
-    /// Whether an active mod replaces the game's choice of combat targets
-    /// and its combat pacing.
-    pub fn combat_ai_replaced(&self) -> bool {
-        self.replaced(ModeCaps::COMBAT_AI)
-    }
-
-    /// Whether an active mod replaces the game's combat actions in a step
-    /// where a conversation holds the world (`held`) or does not
-    /// (`replaced_now`).
-    pub fn combat_action_replaced_now(&self, held: bool) -> bool {
-        self.replaced_now(ModeCaps::COMBAT_ACTION, held)
-    }
-
-    /// Whether an active mod replaces the game's choice of combat targets
-    /// in a step where a conversation holds the world (`held`) or does not.
-    /// The game's minds pick the targets of a cutscene's fight, for the
-    /// reason given at `replaced_now`.
-    pub fn combat_ai_replaced_now(&self, held: bool) -> bool {
-        self.replaced_now(ModeCaps::COMBAT_AI, held)
-    }
-
-    /// How characters move now.
-    pub fn locomotion_mode(&self) -> LocomotionMode {
-        if self.ground_nav {
-            LocomotionMode::GroundNav
-        } else {
-            LocomotionMode::JaDefault
-        }
-    }
-
-    /// Whether characters move on the ground only now.
-    pub fn ground_nav(&self) -> bool {
-        self.ground_nav
-    }
-
-    /// Turns the switchable mod `spec` on or off. Turning it on turns off
-    /// every other switchable mod in `specs` that replaces or provides one
-    /// of the same capabilities (`SimModeSpec::overlaps`).
-    fn set(&mut self, spec: &SimModeSpec, on: bool, specs: &[SimModeSpec]) {
-        if on {
-            self.active.retain(|&index| {
-                index == spec.mod_index
-                    || !specs.iter().any(|other| {
-                        other.mod_index == index && other.switchable && other.overlaps(spec)
-                    })
-            });
-            if let Err(at) = self.active.binary_search(&spec.mod_index) {
-                self.active.insert(at, spec.mod_index);
-            }
-        } else if let Ok(at) = self.active.binary_search(&spec.mod_index) {
-            self.active.remove(at);
-        }
-    }
-}
+use sim_world::UniversePartyView;
+use sim_world::combat::grab::Grapple;
+pub use sim_world::modes::{ActiveSimModes, LocomotionMode, PendingModeSwitch};
 
 /// Per-capability button and hold masks stripped from every command at the top
 /// of the step (`strip_command`).
-const STRIP_TABLE: [(ModeCaps, u16, u8); 3] = [
+const STRIP_TABLE: [(ModeCaps, u16, u16); 3] = [
     (
         ModeCaps::COMBAT_ACTION,
         buttons::ATTACK | buttons::ALT_ATTACK | buttons::SABER_STYLE,
-        holds::BLOCK | holds::KICK | holds::GRAB | holds::FEAT | holds::AIM,
+        holds::BLOCK
+            | holds::KICK
+            | holds::GRAB
+            | holds::FEAT
+            | holds::AIM
+            | holds::KEEP_OUT
+            | holds::LOWERED,
     ),
     (
         ModeCaps::FORCE_CAST,
@@ -332,6 +95,11 @@ pub(crate) fn strip_command(command: &mut Command, modes: &ActiveSimModes, held:
             command.holds &= !hold_mask;
         }
     }
+    // Classic combat never keeps a weapon manually drawn or held low, even
+    // while a cutscene fight holds the world.
+    if modes.replaced(ModeCaps::COMBAT_ACTION) {
+        command.holds &= !(holds::KEEP_OUT | holds::LOWERED);
+    }
     if modes.replaced_now(ModeCaps::COMBAT_ACTION, held)
         && command.up < 0
         && (command.forward != 0 || command.right != 0)
@@ -349,7 +117,7 @@ pub(crate) fn strip_command(command: &mut Command, modes: &ActiveSimModes, held:
 /// The game's own combat actions run: no active `[sim]` mod replaces
 /// `"combat.action"`, or a conversation holds the world
 /// (`ActiveSimModes::replaced_now`). The firing, lightsaber, strike,
-/// grapple, projectile, stance and feat-style stages run under it.
+/// grapple, stance and feat-style stages run under it.
 pub(super) fn combat_action_live(
     modes: Res<ActiveSimModes>,
     held: Res<super::scene::Held>,
@@ -363,7 +131,7 @@ pub(super) fn combat_action_live(
 /// `Module`, `Scripts`, `Avatar` entities) so the answer is identical in a
 /// running step, a paused step, and right after a snapshot restore (never
 /// reads `scene::Held`).
-fn is_switch_blocked(world: &mut World) -> bool {
+pub(crate) fn is_switch_blocked(world: &mut World) -> bool {
     if world.resource::<super::minigame::Minigame>().0.is_some() {
         return true;
     }
@@ -396,19 +164,29 @@ fn is_switch_blocked(world: &mut World) -> bool {
     false
 }
 
-/// Returns the `mod_index` of the currently active spec that provides
-/// `ModeCaps::COMBAT_ACTION`, if any.
-fn combat_action_provider(modes: &ActiveSimModes, specs: &[SimModeSpec]) -> Option<u16> {
-    specs
-        .iter()
-        .find(|spec| modes.spec_active(spec) && spec.caps.contains(ModeCaps::COMBAT_ACTION))
-        .map(|spec| spec.mod_index)
+/// What a set of active modes means for the characters.
+struct InForce {
+    /// The mode that provides `ModeCaps::COMBAT_ACTION`, if any.
+    combat: Option<u16>,
+    ground_nav: bool,
+}
+
+impl InForce {
+    fn of(specs: &[SimModeSpec], is_active: impl Fn(&SimModeSpec) -> bool) -> InForce {
+        let mut active = specs.iter().filter(|spec| is_active(spec));
+        InForce {
+            ground_nav: active.clone().any(|spec| spec.ground_nav),
+            combat: active
+                .find(|spec| spec.caps.contains(ModeCaps::COMBAT_ACTION))
+                .map(|spec| spec.mod_index),
+        }
+    }
 }
 
 /// Runs one mode switch transaction in exact deterministic order:
 /// 1. Validate request (switchable spec, party not wiped, unblocked, state changes).
 /// 2. Record new active modes, refresh capabilities, raise `epoch`.
-/// 3. Finish all grapples (`grapples::finish_all`, setting `Fighter::finisher` on dead victims).
+/// 3. Run stage plugin mode-switch cleanup (`StagePlugin::on_mode_switch_cleanup`, finishing grapples and setting `Fighter::finisher` on dead victims).
 /// 4. Stop all real-time Force effects, purge deferred Grip code, restore gripped gravity/speed/CARRIED.
 /// 5. Cancel all Force leaps (`ground_nav::cancel_all_force_leaps`).
 /// 6. Break off all item uses (`items::break_off`) and clear `Pack::queued`.
@@ -420,6 +198,8 @@ fn combat_action_provider(modes: &ActiveSimModes, specs: &[SimModeSpec]) -> Opti
 /// 12. (Reserved for Phase G Classic cast cancellation.)
 /// 13. Notify mods via `sim_v7::dispatch_mode_changes`.
 /// 14. Never resume a pause.
+///
+/// Steps 4 to 8 also run for the characters of the modules left (`Ending`).
 pub(super) fn transition(
     world: &mut World,
     specs: &[SimModeSpec],
@@ -444,21 +224,51 @@ pub(super) fn transition(
     }
 
     // 2. Record the new set of active modes and raise the mode counter.
-    let (combat_provider_changed, ground_nav_changed, after_ground_nav, deactivated, transitions) = {
+    let before = {
         let mut modes = world.resource_mut::<ActiveSimModes>();
         if modes.is_mode_active(mod_index) == active {
             return false;
         }
-        let before_combat_provider = combat_action_provider(&modes, specs);
-        let before_ground_nav = modes.ground_nav;
+        let before = InForce::of(specs, |spec| modes.spec_active(spec));
         modes.set(spec, active, specs);
         modes.refresh(specs);
         modes.epoch = modes.epoch.wrapping_add(1);
-        let after_combat_provider = combat_action_provider(&modes, specs);
-        let after_ground_nav = modes.ground_nav;
-        let combat_provider_changed = before_combat_provider != after_combat_provider;
-        let ground_nav_changed = before_ground_nav != after_ground_nav;
+        before
+    };
+    carry_out_switch(world, specs, &before, (now, tick, paused));
+    true
+}
 
+/// Carries out a switch that another cell of the universe made in the tick
+/// before. The campaign has brought the new modes here
+/// (`CampaignState::apply_to_world`), and this cell's characters still do what
+/// the modes `before` allowed.
+fn follow_switch(world: &mut World, specs: &[SimModeSpec], at: (u64, u64, bool)) {
+    if !world.resource::<UniversePartyView>().several_cells {
+        return;
+    }
+    let before = {
+        let modes = world.resource::<ActiveSimModes>();
+        let was_active = |spec: &SimModeSpec| modes.notified_active.contains(&spec.mod_index);
+        if (specs.iter()).all(|spec| modes.spec_active(spec) == was_active(spec)) {
+            return;
+        }
+        InForce::of(specs, was_active)
+    };
+    carry_out_switch(world, specs, &before, at);
+}
+
+/// Steps 3 to 14 of [`transition`]. The new modes are in `ActiveSimModes`
+/// already, and those `before` are what the characters still do.
+fn carry_out_switch(
+    world: &mut World,
+    specs: &[SimModeSpec],
+    before: &InForce,
+    (now, tick, paused): (u64, u64, bool),
+) {
+    let (after, deactivated, transitions) = {
+        let mut modes = world.resource_mut::<ActiveSimModes>();
+        let after = InForce::of(specs, |spec| modes.spec_active(spec));
         let mut deactivated: Vec<u16> = Vec::new();
         let mut transitions: Vec<(u16, bool, bool)> = Vec::new();
         for s in specs {
@@ -478,148 +288,49 @@ pub(super) fn transition(
                 transitions.push((s.mod_index, true, false));
             }
         }
-        (
-            combat_provider_changed,
-            ground_nav_changed,
-            after_ground_nav,
-            deactivated,
-            transitions,
-        )
+        (after, deactivated, transitions)
     };
+    let combat_provider_changed = before.combat != after.combat;
+    let ground_nav_changed = before.ground_nav != after.ground_nav;
 
-    // 3. Finish every grapple (stores pending finisher on dead-marked victims).
-    super::grapples::finish_all(world);
-
-    // 4. End every real-time Force effect, purge Grip deferred code, restore
-    //    gripped gravity & run speed, clear CARRIED, and stop Force jump lift.
-    let (base_gravity, base_speed) = {
-        let book = &world.resource::<super::RuleBookRes>().0;
-        (book.movement.air.gravity, book.movement.ground.base_speed)
-    };
-    let mut grip_let_go: Vec<(ObjectId, u16, ObjectId)> = Vec::new();
-    {
-        let mut actors = world.query::<(&Id, &mut Player, &mut Fighting)>();
-        for (id, mut player, mut fighting) in actors.iter_mut(world) {
-            let fighter = &mut fighting.0;
-            if let Some(ch) = fighter.force.channel
-                && ch.power == crate::combat::force::Power::Grip
-                && let Some(target) = ch.target
-            {
-                grip_let_go.push((ObjectId(id.0.0), ch.row, ObjectId(target.0)));
-            }
-            let was_jumping = fighter.force.jumping;
-            let was_gripped = fighter.force.stop_realtime(now);
-            if was_gripped {
-                player.0.gravity = base_gravity;
-                player.0.run_speed = base_speed;
-            }
-            if was_jumping && player.0.velocity[2] > 0.0 {
-                player.0.velocity[2] = 0.0;
-            }
-            player.0.flags &= !crate::motion::motion_flags::CARRIED;
-        }
-    }
-    if !grip_let_go.is_empty() {
-        let mut scripts = world.resource_mut::<super::scripts::Scripts>();
-        scripts.state.delayed.retain(|delayed| {
-            !delayed
-                .spell
-                .as_ref()
-                .is_some_and(|cast| grip_let_go.contains(&(cast.caster, cast.row, cast.target)))
-        });
+    // 3. Run every registered stage plugin's mode-switch cleanup (finishes
+    //    active grapples and stores pending finishers on dead-marked victims).
+    let stage_plugins = world.resource::<super::Static>().0.stage_plugins();
+    for plugin in stage_plugins.iter() {
+        plugin.on_mode_switch_cleanup(world);
     }
 
-    // 5. Cancel every Force leap in flight (both directions).
-    super::ground_nav::cancel_all_force_leaps(world);
-
-    // 6. Break off every item use under way and clear queued item uses.
-    {
-        let mut fighters = world.query::<&mut Fighting>();
-        for mut fighting in fighters.iter_mut(world) {
-            crate::combat::items::break_off(&mut fighting.0, now);
-            fighting.0.pack.queued = None;
-        }
+    // 4 to 8. End what the old mode does to every character, in the area and
+    //    in the modules left (`Ending`).
+    Ending {
+        now,
+        resets_sheath: combat_provider_changed || ground_nav_changed,
+        into_combat_mode: combat_provider_changed && after.combat.is_some(),
+        loading: false,
+        locomotion: ground_nav_changed.then_some(after.ground_nav),
+        deactivated: &deactivated,
     }
-
-    // 7. Put away every readied grenade, clear GrenadeHolsterKeys, and cancel
-    //    any mine being set (mine stays in inventory).
-    //    When combat or locomotion changes hands, reset manual JA sheath
-    //    overrides (`Drawn` / `Holstered` / `Holstering`) back to `Sheath::Fight`
-    //    before `stow_grenade` so pressing Holster/Draw in Real-Time never
-    //    leaves an actor stuck in combat stance out of combat in Classic RTwP,
-    //    while a readied grenade with `redraw` still restores `Sheath::Drawn`.
-    {
-        let reset_sheath = combat_provider_changed || ground_nav_changed;
-        let mut fighters = world.query::<&mut Fighting>();
-        for mut fighting in fighters.iter_mut(world) {
-            if reset_sheath
-                && matches!(
-                    fighting.0.sheath,
-                    crate::combat::Sheath::Drawn
-                        | crate::combat::Sheath::Holstered
-                        | crate::combat::Sheath::Holstering
-                )
-            {
-                fighting.0.sheath = crate::combat::Sheath::Fight;
-            }
-            super::movement::stow_grenade(
-                &mut fighting.0,
-                crate::combat::items::Readied::Off,
-                false,
-            );
-            fighting.0.pack.charging_from = None;
-            fighting.0.pack.charge_off = false;
-        }
-    }
-    world.resource_mut::<super::GrenadeHolsterKeys>().0.clear();
-    super::traps::cancel_laying(world);
-
-    // 8. End the combat moves of every fighter (keeping scripted/skill/death poses).
-    {
-        let mut fighters = world.query::<&mut Fighting>();
-        for mut fighting in fighters.iter_mut(world) {
-            end_combat_moves(&mut fighting.0);
-        }
-    }
+    .end_all(world);
 
     // 9. If the provider of `combat.action` changed, clear paired choreography
     //    and expire non-grenade bolts in flight (thrown grenades finish their
     //    flight intact).
     if combat_provider_changed {
-        world
-            .resource_mut::<super::ground_nav::ActiveCombatExchanges>()
-            .clear();
-        let mut to_expire: Vec<Entity> = Vec::new();
-        {
-            let mut bolts = world.query::<(Entity, &mut Bolt, Option<&mut Lifetime>)>();
-            for (entity, mut bolt, life) in bolts.iter_mut(world) {
-                if bolt.0.lob.is_some() {
-                    continue;
-                }
-                bolt.0.until_ms = bolt.0.until_ms.min(now);
-                if let Some(mut life) = life {
-                    life.left_ms = life.left_ms.min(1);
-                } else {
-                    to_expire.push(entity);
-                }
-            }
-        }
-        for entity in to_expire {
-            world.entity_mut(entity).insert(Lifetime {
-                left_ms: 1,
-                going: None,
-            });
-        }
+        end_exchanges(world, now);
     }
 
     // 10. Transition locomotion if `ground_nav` changed.
     if ground_nav_changed {
-        super::ground_nav::on_locomotion_mode_switch(world, after_ground_nav);
+        super::ground_nav::on_locomotion_mode_switch(world, after.ground_nav);
     }
 
     // 11. Clean up each deactivated mod's own state.
     for mod_idx in &deactivated {
         super::sim_v7::cleanup_deactivated_mod(world, *mod_idx);
+        world
+            .resource_mut::<ActiveSimModes>()
+            .transitions
+            .retain(|t| !(t.mod_index == *mod_idx && t.is_active));
     }
 
     // 12. Drop any pending Classic split cast so switching modes before the
@@ -633,11 +344,233 @@ pub(super) fn transition(
 
     // 13. Tell the mods about the change.
     if !transitions.is_empty() {
+        {
+            let mut modes = world.resource_mut::<ActiveSimModes>();
+            for &(mod_index, is_active, is_initial) in &transitions {
+                modes.transitions.push(sim_world::ModeTransition {
+                    mod_index,
+                    is_active,
+                    is_initial,
+                    paused,
+                });
+            }
+        }
         super::sim_v7::dispatch_mode_changes(world, &transitions, now, tick, paused);
     }
 
     // 14. Never resume a pause.
-    true
+}
+
+/// What a change of the combat mode ends on a character. The same code runs
+/// for the characters in the area and for the ones in the modules that the
+/// party left. Nothing else changes those until the party comes back, so
+/// without this they would come back in the middle of the old mode's moves.
+struct Ending<'a> {
+    now: u64,
+    /// The combat or the locomotion changes hands. A character that the player
+    /// drew or put away a weapon for goes back to `Sheath::Fight`, so that
+    /// nobody is stuck in or out of the combat stance.
+    resets_sheath: bool,
+    /// A combat mode takes over the game's own combat actions.
+    into_combat_mode: bool,
+    /// The change happens because a save made in real-time combat loads.
+    loading: bool,
+    /// The locomotion that takes over, if it changes: `ground_nav` or not.
+    locomotion: Option<bool>,
+    /// The mods whose mode ends.
+    deactivated: &'a [u16],
+}
+
+/// A Grip that a character lets go: the caster, the power's row, the target.
+type LetGo = (ObjectId, u16, ObjectId);
+
+impl Ending<'_> {
+    /// Ends the old mode's moves on one character, and returns the Grip that
+    /// it casts, if any. `worn` is its sheet, where it is known.
+    fn end(
+        &self,
+        id: SimId,
+        fighter: &mut crate::combat::Fighter,
+        motion: &mut MotionState,
+        book: &rules::RuleBook,
+        party_fights: bool,
+        worn: Option<&Sheet>,
+    ) -> Option<LetGo> {
+        use crate::combat::{Sheath, force::Power, items, sheet::Delivery};
+
+        // Every real-time Force effect ends, and a gripped character gets
+        // its gravity and its run speed back.
+        let grip = fighter
+            .force
+            .channel
+            .filter(|channel| channel.power == Power::Grip)
+            .and_then(|channel| Some((ObjectId(id.0), channel.row, ObjectId(channel.target?.0))));
+        let was_jumping = fighter.force.jumping;
+        if fighter.force.stop_realtime(self.now) {
+            motion.gravity = book.movement.air.gravity;
+            motion.run_speed = book.movement.ground.base_speed;
+        }
+        if was_jumping && motion.velocity[2] > 0.0 {
+            motion.velocity[2] = 0.0;
+        }
+        motion.flags &= !crate::motion::motion_flags::CARRIED;
+
+        // The item use under way and the queued one end, and a readied
+        // grenade is put away. The sheath resets first, because a grenade
+        // with `redraw` then still restores `Sheath::Drawn`.
+        items::break_off(fighter, self.now);
+        fighter.pack.queued = None;
+        if self.resets_sheath
+            && matches!(
+                fighter.sheath,
+                Sheath::Drawn | Sheath::Holstered | Sheath::Holstering
+            )
+        {
+            fighter.sheath = Sheath::Fight;
+        }
+        super::movement::stow_grenade(fighter, items::Readied::Off, false);
+
+        end_combat_moves(fighter);
+        if self.loading {
+            fighter.pain_until = 0;
+        }
+        if !self.into_combat_mode {
+            return grip;
+        }
+
+        // The real-time weapon-out timer goes, and so do attack timers out of
+        // combat. A living character's blade matches its combat state at
+        // once, also while the game is paused.
+        fighter.saber.out_until = 0;
+        if !party_fights && fighter.target.is_none() && !fighter.faking(self.now) {
+            fighter.combat_until = fighter.combat_until.min(self.now);
+        }
+        if fighter.alive() && fighter.sheath != Sheath::Lit {
+            if fighter.weapon_away(self.now) {
+                fighter.saber.on = false;
+            } else if !fighter.covert.stealth && fighter.force.gripped_by.is_none() {
+                let hand = usize::from(fighter.hand.min(1));
+                let wields_saber = worn.is_some_and(|worn| {
+                    matches!(
+                        worn.weapons[hand].as_ref().map(|weapon| weapon.delivery),
+                        Some(Delivery::Saber(_))
+                    )
+                });
+                if wields_saber {
+                    fighter.saber.on = true;
+                }
+            }
+        }
+        grip
+    }
+
+    /// Ends the old mode's moves on every character, in the area and in the
+    /// modules left. It also purges the code that a Grip deferred, and
+    /// cancels the Force leaps, the grenade keys and the mines being laid.
+    fn end_all(&self, world: &mut World) {
+        let book = Arc::clone(&world.resource::<super::RuleBookRes>().0);
+        let party_fights = world.resource::<super::InCombat>().0;
+        let mut let_go: Vec<LetGo> = Vec::new();
+        let mut actors = world.query::<(
+            &Id,
+            &mut Player,
+            &mut Fighting,
+            Option<&PlayerSheet>,
+            Option<&Object>,
+        )>();
+        for (id, mut player, mut fighting, sheet, object) in actors.iter_mut(world) {
+            let worn = super::sheet_of(sheet, object);
+            let_go.extend(self.end(
+                id.0,
+                &mut fighting.0,
+                &mut player.0,
+                &book,
+                party_fights,
+                Some(&worn),
+            ));
+        }
+        world.resource_mut::<super::Module>().change_left(|entity| {
+            let (Some(fighter), Some(motion)) = (&mut entity.fighter, &mut entity.player) else {
+                return;
+            };
+            Grapple::finish(fighter, motion);
+            let_go.extend(self.end(
+                entity.id,
+                fighter,
+                motion,
+                &book,
+                false,
+                entity.sheet.as_ref(),
+            ));
+            if let Some(ground_nav) = self.locomotion {
+                super::ground_nav::clear_old_locomotion(motion, fighter, ground_nav);
+            }
+            for mod_index in self.deactivated {
+                super::sim_v7::end_mod_rounds(fighter, *mod_index);
+            }
+        });
+        if !let_go.is_empty() {
+            let mut scripts = world.resource_mut::<super::scripts::Scripts>();
+            scripts.state.delayed.retain(|delayed| {
+                !delayed
+                    .spell
+                    .as_ref()
+                    .is_some_and(|cast| let_go.contains(&(cast.caster, cast.row, cast.target)))
+            });
+        }
+        super::ground_nav::cancel_all_force_leaps(world);
+        world.resource_mut::<super::GrenadeHolsterKeys>().0.clear();
+        super::traps::cancel_laying(world);
+    }
+}
+
+/// Clears the paired choreography and ends the bolts in flight. A thrown
+/// grenade finishes its flight.
+fn end_exchanges(world: &mut World, now: u64) {
+    world
+        .resource_mut::<super::ground_nav::ActiveCombatExchanges>()
+        .clear();
+    let mut to_expire: Vec<Entity> = Vec::new();
+    let mut bolts = world.query::<(Entity, &mut Bolt, Option<&mut Lifetime>)>();
+    for (entity, mut bolt, life) in bolts.iter_mut(world) {
+        if bolt.0.lob.is_some() {
+            continue;
+        }
+        bolt.0.until_ms = bolt.0.until_ms.min(now);
+        if let Some(mut life) = life {
+            life.left_ms = life.left_ms.min(1);
+        } else {
+            to_expire.push(entity);
+        }
+    }
+    for entity in to_expire {
+        world.entity_mut(entity).insert(Lifetime {
+            left_ms: 1,
+            going: None,
+        });
+    }
+}
+
+/// Ends the moves of real-time combat when a save made in it loads into a
+/// session without Jedi Academy (`odyssey_only`), where Classic KOTOR is
+/// active from the start.
+pub(super) fn reconcile_odyssey_load(world: &mut World, now: u64) {
+    let stage_plugins = world.resource::<super::Static>().0.stage_plugins();
+    for plugin in stage_plugins.iter() {
+        plugin.on_mode_switch_cleanup(world);
+    }
+    Ending {
+        now,
+        resets_sheath: true,
+        into_combat_mode: true,
+        loading: true,
+        locomotion: Some(true),
+        deactivated: &[],
+    }
+    .end_all(world);
+    end_exchanges(world, now);
+    super::ground_nav::on_locomotion_mode_switch(world, true);
+    world.resource_mut::<ActiveSimModes>().pending = None;
 }
 
 /// The switch between `[sim]` modes (`Stage::ModModeSwitch`, see the
@@ -645,6 +578,8 @@ pub(super) fn transition(
 /// zero-time step. A client's predicted step takes no switch: the host's
 /// snapshot brings it.
 pub(super) fn mode_switch(world: &mut World) {
+    world.resource_mut::<ActiveSimModes>().transitions.clear();
+    world.resource_mut::<sim_world::ClassicStepView>().clear();
     let clock_reason = world.resource::<Clock>().reason;
     let now = world.resource::<Clock>().time_ms;
     let tick = world.resource::<Clock>().tick;
@@ -698,34 +633,51 @@ pub(super) fn mode_switch(world: &mut World) {
         }
     }
     if !initial_transitions.is_empty() {
+        {
+            let mut modes = world.resource_mut::<ActiveSimModes>();
+            for &(mod_index, is_active, is_initial) in &initial_transitions {
+                modes.transitions.push(sim_world::ModeTransition {
+                    mod_index,
+                    is_active,
+                    is_initial,
+                    paused,
+                });
+            }
+        }
         super::sim_v7::dispatch_mode_changes(world, &initial_transitions, now, tick, paused);
     }
+    follow_switch(world, &specs, (now, tick, paused));
 
     let lost = world.resource::<super::falls::Lost>().0.is_some();
-    let blocked = is_switch_blocked(world);
+    let blocked =
+        is_switch_blocked(world) || world.resource::<UniversePartyView>().mode_switch_waits;
 
     if lost {
         // Whole party is dead: refuse requests and do not queue pending switches.
+        super::sim_v7::stage_builtin_mode_transitions(world);
         return;
     }
 
     if blocked {
         // Store incoming valid requests as pending: a new request replaces the
         // pending one; a request for the already-active state cancels pending.
-        let mut modes = world.resource_mut::<ActiveSimModes>();
-        for (mod_index, active) in actions {
-            if !specs
-                .iter()
-                .any(|spec| spec.mod_index == mod_index && spec.switchable)
-            {
-                continue;
-            }
-            if modes.is_mode_active(mod_index) == active {
-                modes.pending = None;
-            } else {
-                modes.pending = Some(PendingModeSwitch { mod_index, active });
+        {
+            let mut modes = world.resource_mut::<ActiveSimModes>();
+            for (mod_index, active) in actions {
+                if !specs
+                    .iter()
+                    .any(|spec| spec.mod_index == mod_index && spec.switchable)
+                {
+                    continue;
+                }
+                if modes.is_mode_active(mod_index) == active {
+                    modes.pending = None;
+                } else {
+                    modes.pending = Some(PendingModeSwitch { mod_index, active });
+                }
             }
         }
+        super::sim_v7::stage_builtin_mode_transitions(world);
         return;
     }
 
@@ -760,6 +712,7 @@ pub(super) fn mode_switch(world: &mut World) {
             transition(world, &specs, mod_index, active, now, tick, paused);
         }
     }
+    super::sim_v7::stage_builtin_mode_transitions(world);
 }
 
 /// Ends `fighter`'s combat moves under way when combat actions change hands
@@ -821,6 +774,7 @@ pub(crate) fn end_combat_moves(fighter: &mut crate::combat::Fighter) {
 /// companion without an existing `PlayerSheet` inserts the updated sheet
 /// directly without introducing a deferred-command sync point.
 pub(super) fn paused_actions(world: &mut World) {
+    world.resource_mut::<sim_world::ClassicStepView>().clear();
     let actions = world.resource::<Inputs>().0.actions().to_vec();
     if actions.is_empty() {
         return;
@@ -906,6 +860,10 @@ pub(super) fn paused_actions(world: &mut World) {
                 .or(leader_own);
             (before, after)
         };
+        // Keep the mirrored `PartyLeader` resource in sync with `scripts.state.party`
+        // because zero-dt paused steps do not run `scene::hold`.
+        let lent = super::lent(&world.resource::<super::scripts::Scripts>().state.party);
+        world.resource_mut::<sim_world::PartyLeader>().0 = lent;
         // Hand the first seat's view directly to the new leader so the camera
         // does not snap while paused (in a zero-dt step `scripts::apply` does
         // not run).
@@ -939,11 +897,9 @@ pub(super) fn paused_actions(world: &mut World) {
     }
 
     // 3. Mod actions whose input declares `pause_policy = "run_zero_dt"`,
-    //    plus combat `Action::UseItem` translated into `use_consumable` while
-    //    `items.combat` is replaced (Phase E, Part 4.3).
-    let mut mod_actions = actions;
-    super::sim_v7::translate_combat_use_items(world, &mut mod_actions);
-    super::sim_v7::run_paused_mod_actions(world, &mod_actions, now);
+    //    plus combat `Action::UseItem` forwarded to the active mode replacing
+    //    `items.combat` (Phase E, Part 4.3).
+    super::sim_v7::run_paused_mod_actions(world, &actions, now);
 }
 
 /// One entity as `paused_actions` snapshots it before mutating the world.
@@ -1150,7 +1106,7 @@ fn paused_equip(
                     if let Some(script) = &area_user_defined {
                         let mut pending = crate::script::Pending::new(script, crate::script::AREA);
                         pending.number = crate::script::party::forfeit::EVENT;
-                        state.pending.push(pending);
+                        state.pending.push_back(pending);
                     }
                 }
             };
@@ -1344,16 +1300,61 @@ fn seat_body(rows: &[PausedRow], seat: Seat) -> Option<SimId> {
 /// replaces it, and expires finished replicated combat exchanges.
 pub(super) fn pre_combat_reset(
     clock: Res<Clock>,
+    saber_move_hooks: Res<sim_world::SaberMoveHooks>,
+    mod_components: Res<crate::components::ModComponentTables>,
+    mut move_components: ResMut<sim_world::MoveComponents>,
     mut spent: ResMut<super::scripts::Spent>,
     mut active_exchanges: ResMut<super::ground_nav::ActiveCombatExchanges>,
 ) {
     spent.0.clear();
     active_exchanges.prune_expired(clock.time_ms);
+    if saber_move_hooks.mod_indices.is_empty() {
+        move_components.clear();
+    } else if clock.reason == super::StepReason::Predict {
+        // On every other step `mod_combat` runs next and fills the rows
+        // after the mods' combat stage, so only a predicted step, which
+        // skips that stage, fills them here.
+        mod_components.fill_move_components(&saber_move_hooks.mod_indices, &mut move_components);
+    }
+}
+
+fn refresh_move_components(world: &mut World) {
+    let has_hooks = !world
+        .resource::<sim_world::SaberMoveHooks>()
+        .mod_indices
+        .is_empty();
+    if has_hooks {
+        let mut move_components =
+            std::mem::take(&mut *world.resource_mut::<sim_world::MoveComponents>());
+        let saber_move_hooks = world.resource::<sim_world::SaberMoveHooks>();
+        let mod_components = world.resource::<crate::components::ModComponentTables>();
+        mod_components.fill_move_components(&saber_move_hooks.mod_indices, &mut move_components);
+        *world.resource_mut::<sim_world::MoveComponents>() = move_components;
+    }
 }
 
 /// The `[sim]` mods' combat stage (`Stage::ModCombat`, PR 5.2): dispatches
-/// live `Action::Mod` inputs and invokes `kjk_combat_tick` for active mods
-/// replacing `"combat.action"`.
+/// live WASM `Action::Mod` and `kjk_combat_tick` hooks, and prepares
+/// [`sim_world::ClassicStepView`] for built-in ECS combat mode plugins.
+/// Refreshes `sim_world::MoveComponents` right afterwards when no combat stage
+/// plugin runs in `StageFlushSet(Stage::ModCombat)`.
 pub(super) fn mod_combat(world: &mut World) {
     super::sim_v7::run_mod_combat_stage(world);
+    let has_flush = world
+        .resource::<super::Static>()
+        .0
+        .stage_plugins()
+        .iter()
+        .any(|plugin| plugin.needs_mod_combat_flush());
+    if !has_flush {
+        refresh_move_components(world);
+    }
+}
+
+/// Finishes `Stage::ModCombat` after built-in ECS combat mode plugins run:
+/// refreshes `sim_world::MoveComponents` so `CombatSabers` reads any component
+/// rows changed by plugins, and clears `ClassicStepView`.
+pub(super) fn finish_mod_combat(world: &mut World) {
+    refresh_move_components(world);
+    world.resource_mut::<sim_world::ClassicStepView>().clear();
 }
