@@ -159,7 +159,7 @@ This phase touches only the simulation and can run beside Phases 1, 3 and 4.
 
 1. Add a session rule, "one chooser", set when a splitscreen session begins. It follows the same path as the existing "Show chosen replies" rule.
 2. With the rule on, give each conversation one chooser, as rule 4 says. Accept answers, skips and leaving only from the chooser.
-3. Before a set of replies is offered in a spoken conversation that player 2 started, check every reply in it with `dialogue::story`. If one is a story reply, hand the conversation to player 1 with the existing `hand_to_host`. This brings the main character to the conversation when it is far away.
+3. Before a set of replies is offered in a spoken conversation that player 2 started, check every reply in it with `dialogue::story`. If one is a story reply, hand the conversation to player 1 with the existing `hand_to_host`. This brings the main character to the conversation when it is far away. Player 1's character is moved only when it stands farther away than the co-op rule's distance (`gather_beyond_m` in `data/rules/dialogue.toml`). Today's `gather` looks for a free place behind the character being talked to. At a handover it must look beside player 2's character instead, and turn player 1's character to face the speaker. When there is no free place or no way there, the character stays where it is and player 1 still chooses.
 4. With the rule on, every conversation holds both players, computer terminals included, so the world is calm while it fills the screen. A terminal with "Full-screen terminals" off is the one exception. A handover must therefore never wait, as an online request does when the host is fighting. If the main character is down, player 1 still chooses and the character is not moved.
 5. Turn off the features that no longer apply: marks on replies, showing a chosen reply before it runs, and the request card.
 6. Keep the main character as the character that scripts see as the player. Quests, alignment and gender conditions therefore use the main character. Skill checks use the character who started the conversation, as they already do in co-op. Feat, ability and Force power checks use that character only in a game with players' own characters, as pull request 883 decides.
@@ -219,7 +219,7 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 2. On a change to full, hide both HUDs and menus, start the full-size camera and give the input to the chooser.
 3. On a change back to split, restore both cameras behind their characters and reopen the hidden menus.
 4. Ignore buttons that are still held when the layout changes. A player who was attacking must not pick a reply by accident. Do the same for player 1 at a handover, and show "Player 1 is choosing" clearly.
-5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other.
+5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other. Use the same short fade at a handover that moves player 1's character, so that nobody sees it appear. A handover that moves nobody has no fade.
 6. Let either player skip a movie, and only the chooser skip conversation lines.
 7. Add the "Full-screen terminals" setting, on by default. It applies to both players. Build the terminal in one half after the full-screen terminal works. That player's view draws from the security camera for as long as the line lasts. The room the camera shows may be far from both characters, so it must be added to the visible rooms. The other player is not held.
 
@@ -298,6 +298,7 @@ The first version that two people can try is the end of Phase 5. It has two play
 
 - Every conversation takes the whole screen in the first release, also a short talk with a guard or a shopkeeper (owner, 2027-01-01).
 - Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
+- At a takeover, player 1's character is placed beside player 2's character, and a short fade hides the move (owner, 2027-01-01).
 - The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
 - Everyone is moved to a conversation only for scenes that the game starts. When a player starts one by talking to someone, the other player stays where they are. Player 1's character is moved only when player 1 takes over from player 2 (owner, 2027-01-01).
 - A computer terminal takes the whole screen, with its security cameras and any cutscene that it starts. The player who used it chooses its replies (owner, 2027-01-01). This replaces the earlier decision to keep terminals in one half. A setting, on by default, can turn it off (owner, 2027-01-01).
