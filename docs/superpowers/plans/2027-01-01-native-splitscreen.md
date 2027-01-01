@@ -10,29 +10,31 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 
 - Each player has their own camera, HUD and menus. One player's menu never covers, pauses or takes input from the other player's half.
 - A conversation or a cutscene takes the whole screen. The screen splits again when it ends.
-- The player who entered the conversation chooses every reply. There is no vote, and no reply needs the other player's approval.
+- One player at a time chooses the replies. Player 1 speaks in every important conversation. Player 2 speaks in the conversations they start, until a choice affects the story. There is no vote and no request card.
 
 ## Rules of play
 
 1. Player 1 sits in seat 0 and plays the main character. Player 2 sits in seat 1 and plays their own character, or a companion. In a game without players' own characters, player 2 plays a companion, or flies the remote droid when no companion is free.
 2. Opening a menu does not stop the world. The character of the player in the menu stands still and can be attacked. The Pause key still pauses the game for both players.
 3. Both halves are split during play. The whole screen is used for conversations, cutscenes, movies, loading screens, the main menu and the game over screen.
-4. The chooser of a conversation is decided when it starts:
+4. The chooser is the player who picks the replies:
 
-| How the conversation starts | Who chooses |
+| Conversation | Who chooses |
 |---|---|
-| A player uses a character or an object | That player |
-| A player's character walks into a trigger | That player |
-| The game starts it and no player caused it | Player 1 |
-| One conversation leads straight into another | The chooser of the first one |
+| A cutscene, or a scene the game starts, including one that player 2 walks into | Player 1, from start to finish |
+| Player 1 talks to someone | Player 1 |
+| Player 2 talks to someone | Player 2, until a set of replies includes a story reply. Player 1 then chooses for the rest of the conversation. |
+| A player uses a computer terminal | That player, story replies included |
+| One conversation leads straight into another | The chooser of the first one, unless a row above gives it to player 1 |
 
+   A story reply is one that the game's existing check marks (`dialogue::story`). It can change a quest, a story flag, alignment, influence, the party, the area, who is hostile, items, credits or the main character. The handover happens before anyone picks from that set of replies. A reply that the game takes by itself, with nothing to choose, does not cause a handover.
 5. Only the chooser's device picks replies, skips lines or leaves the conversation. The screen shows the chooser's name beside the replies.
 6. If the chooser disconnects their gamepad, the game pauses and asks for it. If player 2 leaves the game, player 1 becomes the chooser.
 7. A menu that is open when a conversation starts is hidden, and it comes back on the same page afterwards. A store or a container closes instead, because its stock can change during the conversation.
 8. Short lines spoken over play (barks) do not take the whole screen.
 9. A computer terminal opens in the half of the player who uses it, because it works like a menu. Only that player chooses its replies.
 
-10. The character of the chooser also makes the skill checks. When player 2 picks a Persuade reply, the game uses the Persuade skill of player 2's character.
+10. The character who started the conversation makes the skill checks, also after a handover. When player 2 started it, a Persuade reply uses the Persuade skill of player 2's character.
 
 The first version is for two players on one computer. Splitscreen together with online guests, a left and right split, and more than two local players are not included.
 
@@ -53,8 +55,8 @@ Pull request 883 lets up to four players bring their own characters. It changes 
 | Each guest can create, save and keep their own character | Player 2 uses this. Splitscreen adds no second system for player characters. |
 | A player is recognised by a secret id that the install keeps, and owns at most one character | Player 2 needs an id of their own, because both players share one install. See below. |
 | A character's slot and a player's seat are different numbers | Splitscreen code finds a player's character through the seat, and never assumes that slot 1 is seat 1. |
-| `Conversation::initiator` records who started a conversation, and that character makes the skill, feat, ability and Force power checks | Splitscreen uses `initiator` as the chooser and adds no field of its own for it. |
-| A guest still cannot take a story reply without the host | Phase 2 still has to add the splitscreen rule. |
+| `Conversation::initiator` records who started a conversation, and that character makes the skill, feat, ability and Force power checks | Splitscreen keeps this for the checks. Who chooses is a separate matter, because player 1 can take over a conversation that player 2 started. |
+| A guest still cannot take a story reply without the host | Splitscreen keeps the idea but hands the conversation to player 1 at once, with no request card. |
 | The scripts still see one main character | Splitscreen keeps this. Quests and alignment changes work as they do in the pull request. |
 | `SwitchPlayerCharacter` sections and minigames hide the guests' characters | Player 2 plays a companion or the droid in those sections, as an online guest does. |
 | The host seats players through orders that a recording replays | Player 2 joins and leaves through the same orders. |
@@ -63,7 +65,7 @@ Pull request 883 lets up to four players bring their own characters. It changes 
 
 **Player 2's id.** The install's secret id belongs to player 1. Player 2's id is made from that secret and a fixed label, in the way the pull request already makes a separate id for a separate saves folder (`secret_of` in `co_pcs.rs`). Player 2 therefore gets the same character back each time on the same computer. A friend who made a character online from their own computer has a different id. In splitscreen they can borrow that character, but the save still lists it as the friend's.
 
-**What can start before the pull request merges.** Phases 0, 3 and 4 do not need it, but Phase 4 edits some of the same files. Phases 1, 2, 6 and 8 need it. If it changes or is not merged, player 2 plays companions only, and Phase 2 adds `initiator` itself.
+**What can start before the pull request merges.** Phases 0, 3 and 4 do not need it, but Phase 4 edits some of the same files. Phases 1, 2, 6 and 8 need it. If it changes or is not merged, player 2 plays companions only, and Phase 2 must make sure that the skill checks stay with the starter.
 
 Upstream's `main` also has code that lets co-op players stand in different areas, but no game mode turns it on. Splitscreen keeps both players in one area.
 
@@ -73,8 +75,7 @@ Upstream's `main` also has code that lets co-op players stand in different areas
 
 Today's co-op rules do not match rule 4:
 
-- When a guest picks a reply that moves the story, the reply is not taken. The guest's game asks the host to join, and the host then answers (`Step::ask` in `script/dialogue/answers.rs`).
-- A conversation started by the game gives its story replies to the main character's player, even when the guest walked into the trigger.
+- When a guest picks a reply that moves the story, the guest's game asks the host to join (`Step::ask` in `script/dialogue/answers.rs`). Splitscreen must hand over without asking, and before the pick.
 - Every player in a conversation may take the replies that do not move the story. The first answer wins.
 - A conversation that a guest starts leaves the other player playing. That cannot work when the conversation fills the screen.
 
@@ -148,16 +149,16 @@ Each phase can be merged on its own and must leave single player and online co-o
 
 This phase touches only the simulation and can run beside Phases 1, 3 and 4.
 
-1. Add a session rule, "the starter chooses", set when a splitscreen session begins. It follows the same path as the existing "Show chosen replies" rule.
-2. Use `Conversation::initiator` from pull request 883 as the chooser. It already holds the character that used the object. With the rule on, also set it from the character that entered the trigger, or from the parent conversation. When no seat plays the initiator, player 1 chooses.
-3. With the rule on, accept answers, skips and leaving only from the chooser. Accept story replies from the chooser without asking the host in.
-4. With the rule on, every conversation except a computer terminal holds both players, so the world is calm while it fills the screen.
-5. Turn off the features that no longer apply: marks on replies, showing a chosen reply before it runs, and asking the host in.
-6. Keep the main character as the character that scripts see as the player. Quests, alignment and gender conditions therefore use the main character. Skill checks use the chooser's character, as they already do in co-op. Feat, ability and Force power checks use the chooser's character only in a game with players' own characters, as pull request 883 decides.
+1. Add a session rule, "one chooser", set when a splitscreen session begins. It follows the same path as the existing "Show chosen replies" rule.
+2. With the rule on, give each conversation one chooser, as rule 4 says. Accept answers, skips and leaving only from the chooser.
+3. Before a set of replies is offered in a spoken conversation that player 2 started, check every reply in it with `dialogue::story`. If one is a story reply, hand the conversation to player 1 with the existing `hand_to_host`. This brings the main character to the conversation when it is far away.
+4. With the rule on, every conversation except a computer terminal holds both players, so the world is calm while it fills the screen. A handover must therefore never wait, as an online request does when the host is fighting. If the main character is down, player 1 still chooses and the character is not moved.
+5. Turn off the features that no longer apply: marks on replies, showing a chosen reply before it runs, and the request card.
+6. Keep the main character as the character that scripts see as the player. Quests, alignment and gender conditions therefore use the main character. Skill checks use the character who started the conversation, as they already do in co-op. Feat, ability and Force power checks use that character only in a game with players' own characters, as pull request 883 decides.
 7. Hand the conversation to player 1 when the chooser leaves the game.
 8. Add a file in `bumps/` for the new session rule, with the rule for reading old saves. It must come after the bump file of pull request 883. Update `docs/DIALOGUE.md` and `docs/COOP.md`.
 
-**Done when** probes cover every row of the chooser table, a story reply taken by player 2, an answer from the wrong player, a chooser who leaves, and a trigger set off while the other player fights. Run the probes with player 2 as a companion and as their own character. The existing co-op conversation probes and the probes of pull request 883 must pass unchanged.
+**Done when** probes cover every row of the chooser table, a handover with the main character near, far away and down, skill checks after a handover, an answer from the wrong player, a chooser who leaves, and a trigger set off while the other player fights. Run the probes with player 2 as a companion and as their own character. The existing co-op conversation probes and the probes of pull request 883 must pass unchanged.
 
 ### Phase 3. Input for each player
 
@@ -208,11 +209,11 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 1. Add one place that decides the layout of the screen: split or full. It reads the conversation, movie, loading and game over states.
 2. On a change to full, hide both HUDs and menus, start the full-size camera and give the input to the chooser.
 3. On a change back to split, restore both cameras behind their characters and reopen the hidden menus.
-4. Ignore buttons that are still held when the layout changes. A player who was attacking must not pick a reply by accident.
+4. Ignore buttons that are still held when the layout changes. A player who was attacking must not pick a reply by accident. Do the same for player 1 at a handover, and show "Player 1 is choosing" clearly.
 5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other.
 6. Let either player skip a movie, and only the chooser skip conversation lines.
 
-**Done when** both players have started and finished a story conversation, a trigger scene, a cutscene with its own camera, and a conversation that changes the area.
+**Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, and a conversation that changes the area.
 
 ### Phase 8. Sound, joining and minigames
 
@@ -258,7 +259,12 @@ The first version that two people can try is the end of Phase 5. It has two play
 
 Each question has a recommended answer, and the plan assumes it.
 
-1. **Should the other player be moved to a conversation?** Recommended: move them for scenes that the game starts, as co-op does today. For a conversation that a player starts by talking to someone, leave the other player where they are. Player 1's character is moved only when player 2 takes a reply that affects the story, because those scripts can need the main character nearby.
+1. **Should the other player be moved to a conversation?** Recommended: move them for scenes that the game starts, as co-op does today. For a conversation that a player starts by talking to someone, leave the other player where they are. Player 1's character is moved only when player 1 takes over from player 2.
 2. **Should a computer terminal stay in one half?** Recommended: yes, as rule 9 says.
 3. **Should menus leave the world running?** Recommended: yes, because pausing would interrupt the other player.
 4. **Is it acceptable for races and turrets to show only player 1's view at first?** Recommended: yes.
+5. **Is the existing list of story replies right for the handover?** Recommended: start with it. It is broad, and includes a reply that gives or takes a few credits. If player 1 takes over too often in Phase 9, use a shorter list for splitscreen, such as quests, alignment, party members and travel.
+
+## Decisions made
+
+- Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
