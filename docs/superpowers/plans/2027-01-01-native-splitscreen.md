@@ -33,10 +33,9 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 7. A menu that is open when a conversation starts is hidden, and it comes back on the same page afterwards. A store or a container closes instead, because its stock can change during the conversation.
 8. Short lines spoken over play (barks) do not take the whole screen.
 9. A computer terminal opens in the half of the player who uses it, because it works like a menu. Only that player chooses its replies.
-
 10. The character who started the conversation makes the skill checks, also after a handover. When player 2 started it, a Persuade reply uses the Persuade skill of player 2's character.
 
-The first version is for two players on one computer. Splitscreen together with online guests, a left and right split, and more than two local players are not included.
+The first version is for two players on one computer. Phase 10 adds three and four players later. Splitscreen together with online guests, and a left and right split for two players, are not included.
 
 ## What the code already has
 
@@ -63,7 +62,7 @@ Pull request 883 lets up to four players bring their own characters. It changes 
 | The HUD shows four to six portraits, and markers stand over the other players' characters | Each half must fit the wider party bar, and must draw the marker of the other player only. |
 | Guests create characters, pick second classes and open the Your Character screen | These screens open in player 2's half. |
 
-**Player 2's id.** The install's secret id belongs to player 1. Player 2's id is made from that secret and a fixed label, in the way the pull request already makes a separate id for a separate saves folder (`secret_of` in `co_pcs.rs`). Player 2 therefore gets the same character back each time on the same computer. A friend who made a character online from their own computer has a different id. In splitscreen they can borrow that character, but the save still lists it as the friend's.
+**Player 2's id.** The install's secret id belongs to player 1. Player 2's id is made from that secret and a label with the player's number, in the way the pull request already makes a separate id for a separate saves folder (`secret_of` in `co_pcs.rs`). Player 2 therefore gets the same character back each time on the same computer. A friend who made a character online from their own computer has a different id. In splitscreen they can borrow that character, but the save still lists it as the friend's.
 
 **What can start before the pull request merges.** Phases 0, 3 and 4 do not need it, but Phase 4 edits some of the same files. Phases 1, 2, 6 and 8 need it. If it changes or is not merged, player 2 plays companions only, and Phase 2 must make sure that the skill checks stay with the starter.
 
@@ -106,13 +105,22 @@ About 20 places stop working with a second scene camera, and about as many use t
 
 ### Player state becomes components on a player entity
 
-Each local player is an entity with a `LocalPlayer { seat, half }` component. Their `Actions`, aim, target, lock-on, camera rig and `Ui` become components on that entity. Systems loop over the players. A game with one player has one such entity and behaves as it does now.
+Each local player is an entity with a `LocalPlayer { seat, area }` component. Their `Actions`, aim, target, lock-on, camera rig and `Ui` become components on that entity. Systems loop over the players. A game with one player has one such entity and behaves as it does now.
 
 The alternative was to keep the global resources and run the same systems twice, swapping the resources in between. That is quicker to start, but it is not safe here. The game crate has over 160 uses of `Local` system state, which both runs would share, and a message reader would give each message only to the first run.
 
+### Nothing assumes two players
+
+Phases 1 to 7 are built and tested for two players, but the code must work for any number from one to four.
+
+- Seats, clients, devices, cameras, HUDs and menus are lists with one entry for each local player. No code has a "player 2" case.
+- The layout is a list of areas of the window, one for each player. `LocalPlayer` holds the number of its area, not "top" or "bottom".
+- Each system in the renderer table takes a list of cameras, not a pair.
+- The conversation rule is "the main character's player takes over from any other player". It does not name seat 1.
+
 ### Each view draws into its own image
 
-Each player's camera draws into an off-screen image the size of one half. A last camera puts the two images and the menus on the window. Headless runs already draw the scene into an image.
+Each player's camera draws into an off-screen image the size of that player's area. A last camera puts all the images and the menus on the window. Headless runs already draw the scene into an image.
 
 The alternative was two cameras with viewports on the window. Some full-screen passes already respect a viewport, but not all of them have been checked. With separate images, each pass can keep treating its target as the whole screen. The cost is one extra copy for each frame.
 
@@ -120,7 +128,7 @@ A game with one player keeps today's path, with no extra copy.
 
 ### Conversations use one full-size camera
 
-When a conversation takes the screen, both half views stop drawing and one full-size view starts. A conversation therefore costs the same as it does in single player.
+When a conversation takes the screen, all the players' views stop drawing and one full-size view starts. A conversation therefore costs the same as it does in single player.
 
 ## Phases
 
@@ -129,10 +137,10 @@ Each phase can be merged on its own and must leave single player and online co-o
 ### Phase 0. Performance test
 
 1. On a throwaway branch, draw the scene twice into two half-height images, with FSR, DLSS, frame generation and occlusion queries off.
-2. Run `kjk bench` with the same scenes, settings and computer for one full view and for two half views.
-3. Record the frame time of both, separately for the CPU and the GPU.
+2. Run `kjk bench` with the same scenes, settings and computer for one full view, for two half views and for four quarter views. The test needs two and four cameras, but no working players.
+3. Record the frame time of all three, separately for the CPU and the GPU.
 
-**Done when** the owner has seen the numbers and decided which graphics settings splitscreen will support. This phase can stop the project before the expensive work begins.
+**Done when** the owner has seen the numbers and decided which graphics settings splitscreen will support. The numbers for four views decide whether Phase 10 is realistic. This phase can stop the project, or only Phase 10, before the expensive work begins.
 
 ### Phase 1. Second local seat
 
@@ -233,11 +241,26 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 
 **Done when** no problem that blocks progress is open. The splitscreen option is then shown to everyone.
 
+### Phase 10. Three and four players
+
+This phase starts after the two-player version is released, and only if Phase 0 showed that four views are fast enough.
+
+1. Add the layouts. Four players get one quarter of the screen each. Three players get one wide area on top for player 1 and two quarters below.
+2. Let the layout change when a player joins or leaves during play.
+3. Give each view its own light list and shadow casters. Today at most 32 lights and 32 shadow casters are chosen for one camera, and four players in different rooms would compete for them.
+4. Lay out the HUD and every menu for a quarter of the screen. That is 960x540 on a 1080p screen and 640x400 on a Steam Deck. Decide whether a Steam Deck's own screen supports more than two players.
+5. Extend the join screen to four players. Players 3 and 4 get their own ids in the same way as player 2.
+6. Draw the markers of all the other players in each view.
+7. Lower the graphics settings for three and four views, by the amounts that Phase 0 and new benches call for.
+8. Playtest how often conversations stop the other players. With four players, any of them can start one.
+
+**Done when** four people can join, play through two areas, talk, save, load and quit, with frame times inside the limit the owner agreed.
+
 ## Order of work
 
 Start from upstream's `main`, not from this fork's. The fork's `main` is from 2026-12-11, and upstream has since moved files and split crates. For example, the `launcher` crate became `kjk`.
 
-Phase 0 comes first. Phase 3 and the start of Phase 4 can follow at once. Phases 1 and 2 can run beside them once pull request 883 has merged. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 come last.
+Phase 0 comes first. Phase 3 and the start of Phase 4 can follow at once. Phases 1 and 2 can run beside them once pull request 883 has merged. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 finish the two-player version. Phase 10 comes after its release.
 
 The first version that two people can try is the end of Phase 5. It has two playable views, and no finished HUD for player 2.
 
@@ -250,10 +273,11 @@ The first version that two people can try is the end of Phase 5. It has two play
 ## Main risks
 
 1. **Frame rate.** The scene is drawn twice, and nobody has measured the cost. Phase 0 answers this first.
-2. **Phase 4 conflicts with other work.** It touches the files that change most often. Small pull requests, merged quickly, limit this.
-3. **Menus made for 4:3 screens.** KOTOR's menus may be hard to read at 400 or 540 pixels high. Try the inventory and the level-up screen first, because they hold the most text.
-4. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
-5. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. Question 1 below covers this.
+2. **Four views.** The computer prepares and draws the scene four times, even though the number of pixels stays about the same. Phase 10 can be dropped without losing any of the two-player work.
+3. **Phase 4 conflicts with other work.** It touches the files that change most often. Small pull requests, merged quickly, limit this.
+4. **Menus made for 4:3 screens.** KOTOR's menus may be hard to read at 400 or 540 pixels high. Try the inventory and the level-up screen first, because they hold the most text.
+5. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
+6. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. Question 1 below covers this.
 
 ## Questions for the owner
 
@@ -268,3 +292,4 @@ Each question has a recommended answer, and the plan assumes it.
 ## Decisions made
 
 - Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
+- The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
