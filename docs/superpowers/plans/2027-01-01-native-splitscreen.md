@@ -139,8 +139,9 @@ Each phase can be merged on its own and must leave single player and online co-o
 1. On a throwaway branch, draw the scene twice into two half-height images, with FSR, DLSS, frame generation and occlusion queries off.
 2. Run `kjk bench` with the same scenes, settings and computer for one full view, for two half views and for four quarter views. The test needs two and four cameras, but no working players.
 3. Record the frame time of all three, separately for the CPU and the GPU.
+4. Check the menus and the HUD at the size of one half. Run the normal game in windowed mode and enter `ui set display.size 1920x540` in the console. Look at the inventory, the level-up screen, the store, the map and the HUD in a fight, from the distance of a couch. Repeat with `1280x400`, which is one half of a Steam Deck, and with `display.text_scale` raised. Write down each screen that is hard to read. This check needs no new code.
 
-**Done when** the owner has seen the numbers and decided which graphics settings splitscreen will support. The numbers for four views decide whether Phase 10 is realistic. This phase can stop the project, or only Phase 10, before the expensive work begins.
+**Done when** the owner has seen the numbers and decided which graphics settings splitscreen will support. The numbers for four views decide whether Phase 10 is realistic. The list of screens that are hard to read must also be written, because it decides how much layout work Phase 6 has. This phase can stop the project, or only Phase 10, before the expensive work begins.
 
 ### Phase 1. Second local seat
 
@@ -204,8 +205,8 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 ### Phase 6. HUD and menus
 
 1. Draw each player's HUD and menu stack into their own half. Limit the pointer to the half of the player with the mouse.
-2. Lay out the HUD for a short, wide area. Each half is 1920x540 on a 1080p screen and 1280x400 on a Steam Deck.
-3. Check every menu at those sizes. Scale a menu down to fit, and give it scrolling where the text would become too small to read.
+2. Keep today's HUD layout. kjk already sizes the HUD and the menus by the height of the window, and they look the same in every shape from 4:3 to 32:9 (`draw::scale` and `draw::sized_width`). One half of a 16:9 screen is 32:9, so its width needs no work. Give the layout the size of the half in place of the size of the window.
+3. Fix the screens that the window check of Phase 0 found hard to read. Only the height is a problem. Each half is 540 pixels high on a 1080p screen and 400 on a Steam Deck. Use the text scale first, and scrolling where that is not enough.
 4. Define what happens when both players act on shared things. Credits and items belong to the party, so the simulation decides in seat order, and the other player's open menu refreshes.
 5. Keep saving, loading, the galaxy map and party selection with player 1. Player 2 sees them greyed.
 6. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
@@ -284,7 +285,7 @@ The first version that two people can try is the end of Phase 5. It has two play
 1. **Frame rate.** The scene is drawn twice, and nobody has measured the cost. Phase 0 answers this first.
 2. **Four views.** The computer prepares and draws the scene four times, even though the number of pixels stays about the same. Phase 10 can be dropped without losing any of the two-player work.
 3. **Phase 4 conflicts with other work.** It touches the files that change most often. Small pull requests, merged quickly, limit this.
-4. **Menus made for 4:3 screens.** KOTOR's menus may be hard to read at 400 or 540 pixels high. Try the inventory and the level-up screen first, because they hold the most text.
+4. **Low halves.** The width of a half is already supported, but KOTOR's menus are 600 pixels high. They shrink by about 10% in a half of a 1080p screen, and by about a third in a half of a Steam Deck. The window check of Phase 0 shows which screens become hard to read. Halves of 1440p and 4K screens are 720 and 1080 pixels high, and should be fine.
 5. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
 6. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. The character is therefore brought to the conversation when player 1 takes over.
 
