@@ -288,12 +288,15 @@ The first version that two people can try is the end of Phase 5. It has two play
 5. **Changes to pull request 883.** It is still open, so its names and rules can change. Check the table in "Working with Multi-PC co-op" when it merges.
 6. **Scripts that expect the main character nearby.** When player 2 starts a conversation far away, scripts that move or turn the player act on player 1's character. The character is therefore brought to the conversation when player 1 takes over.
 
-## Question for the owner
+## Questions for the owner
 
 **Is the existing list of story replies right for the handover?** Recommended: start with it. It is broad, and includes a reply that gives or takes a few credits. If player 1 takes over too often in Phase 9, use a shorter list for splitscreen, such as quests, alignment, party members and travel.
 
+**Should minor conversations stay in one half later?** Decide this after the playtests of Phase 9. A conversation would count as minor while a player started it, it is not a staged scene, and none of its replies is a story reply. It would go full screen at the first story reply.
+
 ## Decisions made
 
+- Every conversation takes the whole screen in the first release, also a short talk with a guard or a shopkeeper (owner, 2027-01-01).
 - Player 1 takes over from player 2 at the first set of replies that includes a story reply, and chooses for the rest of that conversation (owner, 2027-01-01). This replaces the earlier rule that the player who starts a conversation picks every reply.
 - The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
 - Everyone is moved to a conversation only for scenes that the game starts. When a player starts one by talking to someone, the other player stays where they are. Player 1's character is moved only when player 1 takes over from player 2 (owner, 2027-01-01).
