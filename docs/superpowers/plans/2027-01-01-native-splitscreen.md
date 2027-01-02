@@ -237,6 +237,25 @@ Give each further player's world what the first player's systems have, in this o
 8. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
 9. Show shared messages once, and personal messages only in the half of the player they concern.
 
+10. Give each player a colour, without asking them (owner, 2027-01-02). The colour goes by the player's number and comes from the interface colours of the two games (`data/ui/tokens.json`), which the code reads and does not repeat.
+
+    | Player | In KOTOR 1 | In KOTOR 2 |
+    |---|---|---|
+    | 1 | KOTOR 1's blue (`color.k1.base`) | KOTOR 2's jade (`color.tsl.base`) |
+    | 2 | KOTOR 1's yellow (`color.k1.hilight`) | KOTOR 2's pale gold (`color.tsl.hilight`) |
+    | 3 | KOTOR 2's jade (`color.tsl.base`) | KOTOR 1's blue (`color.k1.base`) |
+    | 4 | KOTOR 2's pale gold (`color.tsl.hilight`) | KOTOR 1's yellow (`color.k1.hilight`) |
+
+    - Use the colour for the player's number on the HUD and on the portraits, the frame of their portrait, their name over their character, their marker on the map and the minimap, and the partner arrow. Leave the other colours of the menus alone. Yellow already marks the chosen row in KOTOR 1's menus.
+    - Show the player's number ("P2") wherever the colour tells players apart, for people who cannot see the difference. Red is left out, because it marks enemies.
+    - Put the table in the tokens file, so that a mod that changes the interface colours changes these too.
+11. Add a partner arrow, which points to another player who is off the screen (owner, 2027-01-02).
+    - Use the code of the arrow that points to a target off the screen. `target_view::offscreen_arrow` finds the direction, `screens::hud::offscreen_arrow` draws the arrow, and `arrow_clear_of` keeps it off the HUD. The first of them reads the only scene camera, so it must take the camera of the player whose view it is for. Each arrow needs its own `ArrowState`.
+    - Draw the arrow in the other player's colour, with their number and the distance in metres beside it. Both arrows can show at once. Keep them from covering each other, and let the target's arrow have its place first.
+    - While the other player is on the screen, show their number in their colour over their character in place of the arrow.
+    - Add a "Partner arrow" row to the Reticle Settings page (`screens::options::RETICLES`), on while unset. It is a personal setting, so add its key to `settings::PERSONAL_ALONE`. Show the row only while more than one player is on this machine.
+12. Show the other player's health on each HUD. The party portraits already show the health of every party member and the number of the player who plays them (`MemberView::hp`, `MemberView::played_by`). Check that they can be read in a half, and add the player's colour. Build a separate health bar only if they cannot.
+
 **Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Computer terminals are checked in Phase 7. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
 ### Phase 7. Full-screen conversations and cutscenes
@@ -257,7 +276,11 @@ Give each further player's world what the first player's systems have, in this o
 1. Play each world sound once, as loud as the nearer player hears it. With the halves side by side, turn it a little toward that player's side of the speakers. With one half above the other, keep the direction the nearer player hears. Play music and conversations once.
    - Give each player's own sounds (a menu, a notification, a level gained) a small difference in pitch, so that the players can tell whose half a sound came from. Side by side, they also come from that player's side. Playing them on the speaker of a controller that has one is a later addition, because the game's input library (gilrs) offers no way to do it.
 2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
+   - Let a further player leave from their own pause menu (owner, 2027-01-02). Their companion goes back to its AI (`Solo::remove_player`, done). When one player is left, the picture, the HUD and the menus take the whole window again, and the game runs as it does for one player, without the extra images. The setting of who has which controller is kept for the next time. A player can join again in the same way without a restart. Today the number of players is set only at the start (`split_views::set_players`), so it must be able to change during play.
 3. Add a Devices screen, which shows players 1 to 4 and every connected device. Each controller, and the keyboard with the mouse, can be given to any player. A device belongs to one player at a time, so giving it to another player takes it from the first. Pressing a button on a device marks it on the screen, so that two controllers of the same kind can be told apart. The screen opens from the join screen and from the pause menu. The assignment is saved. Without one, the second player has the last controller connected, and the first player has the keyboard, the mouse and the remaining controllers.
+   - When a player's controller disconnects during play, pause the world for everybody and name the player in their own half, for example "Player 2, reconnect your controller" (owner, 2027-01-02). This is the one case in splitscreen where one player stops the world for the other.
+   - Play goes on when that controller comes back, or when the player presses a button on another controller that nobody uses. The other player can also choose to go on alone, and the game's own AI then plays the companion of the player who left.
+   - A player who can also use the keyboard keeps playing with it, without a pause. A network game does not pause, and shows only the message.
 4. Pazaak opens in the half of the player who plays it.
 5. Split swoop races. The simulation already gives each seat its own race on the same track.
    - Each half shows its own player's swoop, camera, HUD and speed blur, and the other swoop as a ghost. The same swoop is solid in one half and a ghost in the other, so each view needs its own copy of it.
@@ -268,6 +291,10 @@ Give each further player's world what the first player's systems have, in this o
    - The gun model follows a different aim in each half, so each view needs its own copy of it.
 7. Extend `kjk play --split` to run a race and a turret section with one script for each seat.
 8. Write the player guide, and add splitscreen to the README and the options help.
+9. Let a player jump to another player with "Go to partner" in their pause menu (owner, 2027-01-02). It helps a player who is stuck or far behind.
+   - The simulation moves the character, so that replays and saves agree with it. Use the code that places player 1 beside player 2 at a takeover of a conversation, and hide the move with a short fade in that player's half only.
+   - Refuse it while either player is in a fight, a conversation, a minigame or a scene, while either is down, or while no free place is found beside the partner. Say why in that player's half.
+   - Add probes for the move and for each refusal.
 
 **Done when** two people can start, join, play, save and quit using only the menus. Both games' swoop races and turret sections must also be finished in splitscreen, each player seeing their own swoop or gun.
 
@@ -288,7 +315,7 @@ This phase starts after the two-player version is released, and only if Phase 0 
 3. Give each view its own light list and shadow casters. Today at most 32 lights and 32 shadow casters are chosen for one camera, and four players in different rooms would compete for them.
 4. Lay out the HUD and every menu for a quarter of the screen. That is 960x540 on a 1080p screen and 640x400 on a Steam Deck. Decide whether a Steam Deck's own screen supports more than two players.
 5. Extend the join screen to four players. Players 3 and 4 get their own ids in the same way as player 2.
-6. Draw the markers of all the other players in each view.
+6. Draw the markers and the partner arrows of all the other players in each view, each in that player's colour.
 7. Lower the graphics settings for three and four views, by the amounts that Phase 0 and new benches call for.
 8. Playtest how often conversations stop the other players. With four players, any of them can start one.
 
@@ -342,5 +369,8 @@ The first version that two people can try is the end of Phase 5. It has two play
 - Each player's own sounds can be told apart, and world sounds follow the nearer player (owner, 2027-01-02).
 - The views share the simulation, the shadow maps and the level of detail where they can (owner, 2027-01-02).
 - Each controller, and the keyboard with the mouse, can be given to any player from 1 to 4 (owner, 2027-01-02).
-- Menus leave the world running (owner, 2027-01-01).
+- Six additions (owner, 2027-01-02): a pause when a controller disconnects, a colour for each player, an arrow to a partner off the screen, "Go to partner", the partner's health on the HUD, and one full view when one player is left.
+- The partner arrow reuses the arrow for a target off the screen, and has a row of its own in Reticle Settings (owner, 2027-01-02).
+- Player colours are given out by the game, from the colours of KOTOR 1's and KOTOR 2's interfaces (owner, 2027-01-02).
+- Menus leave the world running (owner, 2027-01-01). Only a disconnected controller pauses it.
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).
