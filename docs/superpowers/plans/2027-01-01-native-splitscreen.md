@@ -240,23 +240,25 @@ Keep in each further player's world what is their own (`player_screens`), and ru
 8. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
 9. Show shared messages once, and personal messages only in the half of the player they concern.
 
-10. Give each player a colour, without asking them (owner, 2027-01-02). The colour goes by the player's number and comes from the interface colours of the two games (`data/ui/tokens.json`), which the code reads and does not repeat.
+10. Give each player a colour, without asking them (owner, 2027-01-02). The colour goes by the player's number and comes from the interface colours of the game that is played (`data/ui/tokens.json`), which the code reads and does not repeat.
 
     | Player | In KOTOR 1 | In KOTOR 2 |
     |---|---|---|
     | 1 | KOTOR 1's blue (`color.k1.base`) | KOTOR 2's jade (`color.tsl.base`) |
-    | 2 | KOTOR 1's yellow (`color.k1.hilight`) | KOTOR 2's pale gold (`color.tsl.hilight`) |
-    | 3 | KOTOR 2's jade (`color.tsl.base`) | KOTOR 1's blue (`color.k1.base`) |
-    | 4 | KOTOR 2's pale gold (`color.tsl.hilight`) | KOTOR 1's yellow (`color.k1.hilight`) |
+    | 2 | Mint green (`color.player.k1-2`) | Light blue (`color.player.tsl-2`) |
+    | 3 | Light steel (`color.player.k1-3`) | Pale gold (`color.player.tsl-3`) |
+    | 4 | Lavender (`color.player.k1-4`) | Lavender (`color.player.tsl-4`) |
+
+    Each game has four colours that go with its own palette (owner, 2027-01-02). The pinks of the gun actions were tried and left out, because they do not match the others. The colours after the first follow the controller menu in the pictures of the controller bindings pull request.
 
     - Use the colour for the player's number on the HUD and on the portraits, the frame of their portrait, their name over their character, their marker on the map and the minimap, and the partner arrow. Leave the other colours of the menus alone. Yellow already marks the chosen row in KOTOR 1's menus.
     - Show the player's number ("P2") on the HUD, on the portraits and beside the partner arrow, for people who cannot see the difference in colour. The minimap shows only the coloured arrows (owner, 2027-01-02). Red is left out, because it marks enemies.
-    - Put the table in the tokens file, so that a mod that changes the interface colours changes these too.
+    - `UiTokens::player` reads the table from the tokens file, so a mod that changes the interface colours changes these too.
 11. Add a partner arrow, which points to another player who is off the screen (owner, 2027-01-02).
     - Use the code of the arrow that points to a target off the screen. `target_view::offscreen_arrow` finds the direction, `screens::hud::offscreen_arrow` draws the arrow, and `arrow_clear_of` keeps it off the HUD. The first of them reads the only scene camera, so it must take the camera of the player whose view it is for. Each arrow needs its own `ArrowState`.
     - Draw the arrow in the other player's colour, with their number and the distance in metres beside it. Both arrows can show at once. Keep them from covering each other, and let the target's arrow have its place first.
     - While the other player is on the screen, show their number in their colour over their character in place of the arrow.
-    - Add a "Partner arrow" row to the Reticle Settings page (`screens::options::RETICLES`), on while unset. It is a personal setting, so add its key to `settings::PERSONAL_ALONE`. Show the row only while more than one player is on this machine.
+    - Add a "Partner arrow" row to the Reticle Settings page (`screens::options::RETICLES`), off while unset, because the minimap already shows the other players and the arrow could be clutter (owner, 2027-01-02). It is a personal setting, so add its key to `settings::PERSONAL_ALONE`. The row is always shown, and its help says that it is for splitscreen, so that it can be set before a game starts.
 12. Show the other players on the minimap (owner, 2027-01-02). Today it shows only an arrow for the player whose HUD it is on.
     - Draw the minimap's own arrow for each other player, in that player's colour and with no number, where their character stands. It turns with the way they face. Another player who is past the edge of the minimap has their arrow at the edge, in their direction. The arrow is left out when the other player is in another area.
     - Add the players to `MinimapView`, which `map_view::minimap` fills, and draw them in `screens::hud::minimap` under the player's own arrow. Use the same arrows on the full map page, in place of the plain circle of a party member that a player controls.
@@ -395,7 +397,7 @@ The first version that two people can try is the end of Phase 5. It has two play
 - The views share the simulation, the shadow maps and the level of detail where they can (owner, 2027-01-02).
 - Each controller, and the keyboard with the mouse, can be given to any player from 1 to 4 (owner, 2027-01-02).
 - Six additions (owner, 2027-01-02): a pause when a controller disconnects, a colour for each player, an arrow to a partner off the screen, "Go to partner", the partner's health on the HUD, and one full view when one player is left.
-- The partner arrow reuses the arrow for a target off the screen, and has a row of its own in Reticle Settings (owner, 2027-01-02).
+- The partner arrow reuses the arrow for a target off the screen, and has a row of its own in Reticle Settings, off by default (owner, 2027-01-02).
 - The minimap and the map show the minimap's own arrow for each other player, in that player's colour and without a number (owner, 2027-01-02).
 - Player colours are given out by the game, from the colours of KOTOR 1's and KOTOR 2's interfaces (owner, 2027-01-02).
 - Menus leave the world running (owner, 2027-01-01). Only a disconnected controller pauses it.

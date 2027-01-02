@@ -54,7 +54,7 @@ fn close(a: [f32; 2], b: [f32; 2]) -> bool {
 }
 
 pub(super) fn all() -> Vec<Check> {
-    vec![points(), arrows(), placed()]
+    vec![points(), arrows(), placed(), players()]
 }
 
 /// m01aa's north is −X (3): world Y runs across the picture, X down; read
@@ -171,6 +171,8 @@ fn placed() -> Check {
             cells: [2, 2],
             explored: vec![true, false, false, false],
         }),
+        own: None,
+        players: Vec::new(),
     };
     let mut textures = Fake::new();
     let shown = minimap(&gui, &view, 1.0, &mut textures, Source::Skin);
@@ -190,6 +192,7 @@ fn placed() -> Check {
              picture,
              fog,
              arrow,
+             ..
          }| {
             (
                 backing.rect,
@@ -253,5 +256,87 @@ fn placed() -> Check {
         ))
         .and(expect("the layout's own map controls hidden", quiet))
         .map(|()| "placed, clipped, fogged, turned; the border with it".into()),
+    )
+}
+
+/// The other players' arrows on the minimap: one in reach at their place, in
+/// their colour, and one past the edge at the edge, in their direction. The
+/// player's own arrow takes their own colour. The white texture that takes a
+/// colour keeps the picture's shades and its alpha.
+fn players() -> Check {
+    use crate::vm::PlayerMark;
+    let arrow = Control {
+        border: Some(Border {
+            fill: "mm_barrow_p".into(),
+            ..Border::default()
+        }),
+        ..button("LBL_ARROW", [58, 58, 20, 20], b"")
+    };
+    let gui: Gui = root(
+        640,
+        480,
+        vec![button("LBL_MAPVIEW", [0, 0, 120, 120], b""), arrow],
+    );
+    let (blue, yellow) = ([0.0, 0.5, 1.0], [1.0, 1.0, 0.0]);
+    let mark = |at| PlayerMark {
+        at,
+        spin: 2.0,
+        color: yellow,
+    };
+    // The picture is 16 square here, so a share of 1 is 16 pixels.
+    let view = MinimapView {
+        picture: "lbl_mapm01aa".into(),
+        at: [0.5, 0.5],
+        used: 1.0,
+        own: Some(blue),
+        players: vec![mark([1.0, 0.5]), mark([0.5, 20.0]), mark([-20.0, 0.5])],
+        ..MinimapView::default()
+    };
+    let shown = minimap(&gui, &view, 1.0, &mut Fake::new(), Source::Skin);
+    let of = |quad: &Quad| {
+        let [x, y, w, h] = quad.rect;
+        let [r, g, b, _] = quad.color;
+        ([x + w / 2.0, y + h / 2.0], quad.spin, [r, g, b])
+    };
+    let found = shown.map(|shown| {
+        let players: Vec<_> = shown.players.iter().map(of).collect();
+        (players, shown.arrow.as_ref().map(of))
+    });
+    let wanted = (
+        vec![
+            ([68.0, 60.0], 2.0, yellow),
+            ([60.0, 110.0], 2.0, yellow),
+            ([10.0, 60.0], 2.0, yellow),
+        ],
+        Some(([60.0, 60.0], 0.0, blue)),
+    );
+    let mut pixels = [0, 50, 100, 255, 0, 100, 200, 128, 255, 255, 255, 0];
+    crate::icons::whiten(&mut pixels);
+    let white = [127, 127, 127, 255, 255, 255, 255, 128, 255, 255, 255, 0];
+    // Four colours for each game that nobody could take for one another.
+    let tokens = crate::tokens::UiTokens::embedded();
+    let close: Vec<_> = [vfs::Game::Kotor1, vfs::Game::Kotor2]
+        .into_iter()
+        .flat_map(|game| (0..4).flat_map(move |a| (0..a).map(move |b| (game, b, a))))
+        .filter(|&(game, a, b)| {
+            let (a, b) = (tokens.player(game, a), tokens.player(game, b));
+            (0..3).map(|i| (a[i] - b[i]).abs()).sum::<f32>() < 0.4
+        })
+        .collect();
+    check(
+        "minimap_players",
+        expect(
+            &format!("where each arrow is, its turn and its colour: {found:?}"),
+            found == Some(wanted),
+        )
+        .and(expect(
+            &format!("the arrow in shades of white: {pixels:?}"),
+            pixels == white,
+        ))
+        .and(expect(
+            &format!("players with nearly the same colour: {close:?}"),
+            close.is_empty(),
+        ))
+        .map(|()| "in reach, and at the edge both ways, each in its colour".into()),
     )
 }

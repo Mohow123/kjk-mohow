@@ -20,9 +20,9 @@ use fmt_odyssey::gui::Control;
 
 use crate::draw::{
     CORNER_NOTICES, ENEMY_RETICLE, ENEMY_RETICLE_STYLE, IMAGE_ASPECT, INTERACT_RETICLE,
-    INTERACT_RETICLE_STYLE, INTERACTION_STEPPING, LOCK_RETICLE_STYLE, MenuWidth, RETICLE_AWAY,
-    RETICLE_BLASTER, RETICLE_BLASTER_ADS, RETICLE_FIRST_PERSON, RETICLE_FORCE, RETICLE_GRENADE,
-    RETICLE_MELEE, SmallFonts, TARGET_TOP, TextScale, Textures,
+    INTERACT_RETICLE_STYLE, INTERACTION_STEPPING, LOCK_RETICLE_STYLE, MenuWidth, PARTNER_ARROW,
+    RETICLE_AWAY, RETICLE_BLASTER, RETICLE_BLASTER_ADS, RETICLE_FIRST_PERSON, RETICLE_FORCE,
+    RETICLE_GRENADE, RETICLE_MELEE, SmallFonts, TARGET_TOP, TextScale, Textures,
 };
 use crate::feedback::{self, Choice};
 use crate::input::Key;
@@ -2169,8 +2169,8 @@ const HEALTH_FX: [Line; 3] = [
 /// last rows say whether the crosshair shows with the weapons away, a melee
 /// weapon, a blaster, a blaster aimed down its sights, a Force power under
 /// way and a grenade (`draw::RETICLES`, whose defaults these rows show
-/// while unset).
-const RETICLES: [Line; 13] = [
+/// while unset). Partner arrow, for splitscreen, is the last (off while unset).
+const RETICLES: [Line; 14] = [
     ticked_on_by(
         INTERACTION_STEPPING,
         strings::INTERACTION_STEPPING,
@@ -2238,6 +2238,11 @@ const RETICLES: [Line; 13] = [
         RETICLE_FIRST_PERSON,
         strings::RETICLE_FIRST_PERSON,
         strings::RETICLE_FIRST_PERSON_HELP,
+    ),
+    ticked_by(
+        PARTNER_ARROW,
+        strings::PARTNER_ARROW,
+        strings::PARTNER_ARROW_HELP,
     ),
 ];
 

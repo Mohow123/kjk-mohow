@@ -5794,19 +5794,20 @@ pub(super) fn assigned_screens() -> Vec<Check> {
 
 /// kjk's Reticle Settings page: the camera page's Reticle Settings button
 /// opens it. It is a list on the Feedback page's layout under its own title.
-/// Its twelve rows are Interaction Stepping, the interaction reticle and its
+/// Its fourteen rows are Interaction Stepping, the interaction reticle and its
 /// style on non-enemies, the reticle, its style and the lock-on style on
 /// enemies, then whether the
 /// crosshair shows with the weapons away, a melee weapon, a
 /// blaster, a blaster aimed down its sights, a Force power and a grenade, and
-/// whether first person shows the crosshair whatever is in hand.
+/// whether first person shows the crosshair whatever is in hand. The last is
+/// Partner arrow.
 /// With nothing set, Interaction Stepping, the non-enemies reticle, both rows of the games' look, the two blaster rows and the grenade's are ticked and the others not (`draw::RETICLES`), and the
 /// game reads them so (`draw::reticle_on`). Activating each row turns its
 /// setting the other way, and Default puts the page back.
 pub(super) fn reticle_options() -> Vec<Check> {
     use crate::draw::{
         ENEMY_RETICLE, ENEMY_RETICLE_STYLE, INTERACT_RETICLE, INTERACT_RETICLE_STYLE,
-        INTERACTION_STEPPING, LOCK_RETICLE_STYLE, RETICLE_AWAY, RETICLE_BLASTER,
+        INTERACTION_STEPPING, LOCK_RETICLE_STYLE, PARTNER_ARROW, RETICLE_AWAY, RETICLE_BLASTER,
         RETICLE_BLASTER_ADS, RETICLE_FIRST_PERSON, RETICLE_FORCE, RETICLE_GRENADE, RETICLE_MELEE,
         RETICLES, interact_reticle, interaction_stepping, kjk_option, reticle_on, vanilla_reticle,
     };
@@ -5835,6 +5836,7 @@ pub(super) fn reticle_options() -> Vec<Check> {
         (crate::strings::RETICLE_FORCE, false),
         (crate::strings::RETICLE_GRENADE, true),
         (crate::strings::RETICLE_FIRST_PERSON, true),
+        (crate::strings::PARTNER_ARROW, false),
     ]
     .map(|(words, checked)| (words.to_string(), checked));
     // The two style rows show their value after their name, Vanilla while
@@ -5888,6 +5890,7 @@ pub(super) fn reticle_options() -> Vec<Check> {
         (RETICLE_FORCE, "true"),
         (RETICLE_GRENADE, "false"),
         (RETICLE_FIRST_PERSON, "false"),
+        (PARTNER_ARROW, "true"),
     ]
     .map(|(key, value)| (key.to_string(), value.to_string()));
     let reset = press(&mut page, &mut assets, &vm, "BTN_DEFAULT");

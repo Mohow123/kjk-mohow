@@ -650,7 +650,7 @@ fn split_input() {
     #[cfg(not(feature = "rig"))]
     println!("split_input skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split input", &kjk_game::split_input::probes(), 16);
+    probed("split input", &kjk_game::split_input::probes(), 19);
 }
 
 /// The parts of the window that several players on one machine have
@@ -681,7 +681,7 @@ fn split_screens() {
     #[cfg(not(feature = "rig"))]
     println!("split_screens skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split screens", &kjk_game::player_screens::probes(), 2);
+    probed("split screens", &kjk_game::player_screens::probes(), 4);
 }
 
 /// The draw or holster key (`kjk_game::holster_view::probes`, also `kjk sim

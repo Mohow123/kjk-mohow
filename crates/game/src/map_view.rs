@@ -7,7 +7,7 @@ use sim::module::{ModuleData, ObjectKind};
 use sim::{EntityState, Kind, Seat, Snapshot};
 use ui::assets::GuiAssets;
 use ui::draw::Textures;
-use ui::vm::{FogView, MapNoteView, MapView, MinimapView};
+use ui::vm::{FogView, MapNoteView, MapView, MinimapView, PlayerMark};
 
 /// The area's picture (`lbl_map<area>`), when the campaign's install has
 /// it.
@@ -32,6 +32,26 @@ fn place(map: &AreaMap, entity: &EntityState) -> [f32; 2] {
 fn spin(map: &AreaMap, body: &EntityState) -> f32 {
     let yaw = body.player.as_ref().map_or(0.0, |player| player.view[1]);
     map.arrow(yaw.to_radians())
+}
+
+/// The colour of seat `own`'s arrow and the arrows of the other players, each
+/// placed by `at`. In a game of one player that player's arrow is as the game
+/// has it.
+fn players(
+    assets: &GuiAssets,
+    map: &AreaMap,
+    (snapshot, own): (&Snapshot, Seat),
+    at: impl Fn([f32; 2]) -> [f32; 2],
+) -> (Option<[f32; 3]>, Vec<PlayerMark>) {
+    let color = |seat: Seat| (assets.tokens()).player(assets.game, usize::from(seat.0));
+    let others: Vec<PlayerMark> = crate::partner_view::others(snapshot, own)
+        .map(|(seat, body)| PlayerMark {
+            at: at(place(map, body)),
+            spin: spin(map, body),
+            color: color(seat),
+        })
+        .collect();
+    ((!others.is_empty()).then(|| color(own)), others)
 }
 
 /// What the party has explored of `module`'s map in `snapshot`, where the
@@ -81,12 +101,17 @@ pub(crate) fn minimap(
     let map = map.filter(|_| !snapshot.screens.map_disabled)?;
     let [across, down] = place(map, body);
     let used = used_width(&module.game);
+    let (own, players) = snapshot.seat_of(body).map_or((None, Vec::new()), |seat| {
+        players(assets, map, (snapshot, seat), |[x, y]| [x * used, y])
+    });
     Some(MinimapView {
         picture: picture(assets, module)?,
         at: [across * used, down],
         spin: spin(map, body),
         used,
         fog: fog(module, snapshot),
+        own,
+        players,
     })
 }
 
@@ -152,17 +177,18 @@ pub(crate) fn page(
             })
         })
         .collect();
+    let (own, players) = players(assets, map, (snapshot, seat), |at| at);
     Some(MapView {
         area,
+        own,
+        players,
         picture: picture(assets, module),
         used: used_width(&module.game),
         player: body.map(|body| (place(map, body), spin(map, body))),
         party: snapshot
             .entities
             .iter()
-            .filter(|entity| {
-                snapshot.in_party(entity) && body.is_none_or(|body| body.id != entity.id)
-            })
+            .filter(|entity| snapshot.in_party(entity) && snapshot.seat_of(entity).is_none())
             .map(|entity| place(map, entity))
             .collect(),
         notes,

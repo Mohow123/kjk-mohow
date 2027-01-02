@@ -2668,6 +2668,11 @@ impl GuiAssets {
 
     /// `name` read from `source`; a font's sheet is a shape (`Pixels`).
     fn decode(&self, source: Source, name: &str, font: bool) -> Option<(Loaded, Txi)> {
+        if let Some(name) = name.strip_prefix(crate::icons::WHITE_PREFIX) {
+            let (mut loaded, txi) = self.decode(source, name, font)?;
+            crate::icons::whiten(&mut loaded.pixels.rgba);
+            return Some((loaded, txi));
+        }
         // A pad's buttons and the headgear eye are drawn here, not read
         // (`icons::MADE`). A mod's own picture of the datapad wins over
         // kjk's.

@@ -222,7 +222,10 @@ pub fn screens<H: RenderHub, O>(app: &mut App, screens: Screens, menu_offers: im
         ),
         crate::use_view::UseViewPlugin,
         (
-            crate::target_view::TargetViewPlugin,
+            (
+                crate::target_view::TargetViewPlugin,
+                crate::partner_view::PartnerViewPlugin,
+            ),
             crate::stim_fx::StimFxPlugin,
         ),
         (

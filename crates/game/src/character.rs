@@ -1341,6 +1341,9 @@ fn members(
                 may_level,
                 busy: seat.and_then(|seat| crate::hud::busy(snapshot, seat)),
                 played_by: seat.filter(|seat| *seat != own).map(|seat| seat.0),
+                played_in: seat.map_or([0.0; 3], |seat| {
+                    assets.tokens().player(assets.game, usize::from(seat.0))
+                }),
                 effects: effect_icons(assets, &fighter, snapshot.time_ms),
                 debilitated: fighter.debilitated(snapshot.time_ms),
                 poisoned: fighter.pack.poison.is_some(),

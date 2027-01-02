@@ -1368,7 +1368,7 @@ const PERSONAL: [&str; 8] = [
 /// effects on their view, the HUD's layout and text, and how their character
 /// holds a weapon. Every other setting is everybody's, since the players
 /// share the window, the speakers and the world.
-const PERSONAL_ALONE: [&str; 29] = [
+const PERSONAL_ALONE: [&str; 30] = [
     ui::draw::SmallFonts::SETTING,
     ui::draw::TextScale::SETTING,
     ui::draw::MenuWidth::SETTING,
@@ -1382,6 +1382,7 @@ const PERSONAL_ALONE: [&str; 29] = [
     ui::draw::RETICLE_FORCE,
     ui::draw::RETICLE_GRENADE,
     ui::draw::RETICLE_FIRST_PERSON,
+    ui::draw::PARTNER_ARROW,
     ui::draw::LOW_HEALTH_VIGNETTE,
     ui::draw::STIM_EFFECT,
     ui::draw::FORCE_VIGNETTE,
@@ -1458,7 +1459,7 @@ const V0_24_0_EFFECTS: [(&str, &str); 5] = [
     ("display.rt_reflections", "true"),
 ];
 
-const DEFAULTS: [(&str, &str); 102] = [
+const DEFAULTS: [(&str, &str); 103] = [
     ("mouse.sensitivity", "0.50"),
     ("pad.sensitivity", "0.50"),
     (ui::screens::options::ADS_SENSITIVITY, "1"),
@@ -1532,6 +1533,7 @@ const DEFAULTS: [(&str, &str); 102] = [
     (ui::draw::RETICLE_FORCE, "false"),
     (ui::draw::RETICLE_GRENADE, "true"),
     (ui::draw::RETICLE_FIRST_PERSON, "true"),
+    (ui::draw::PARTNER_ARROW, "false"),
     (ui::draw::LOW_HEALTH_VIGNETTE, "true"),
     (ui::draw::STIM_EFFECT, "true"),
     (ui::draw::FORCE_VIGNETTE, "true"),
@@ -2023,6 +2025,7 @@ fn page_keys(page: &str) -> &'static [&'static str] {
             ui::draw::RETICLE_FORCE,
             ui::draw::RETICLE_GRENADE,
             ui::draw::RETICLE_FIRST_PERSON,
+            ui::draw::PARTNER_ARROW,
         ],
         "options_splitscreen" => &[
             ui::screens::options::SPLIT_SIDE_BY_SIDE,

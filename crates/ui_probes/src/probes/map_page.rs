@@ -39,6 +39,8 @@ fn layout() -> Gui {
 fn vm(notes: &[([f32; 2], &str)]) -> ViewModel {
     ViewModel {
         map: Some(MapView {
+            own: None,
+            players: Vec::new(),
             area: b"Command Deck".to_vec(),
             picture: Some("lbl_mapm01aa".into()),
             used: 440.0 / 512.0,

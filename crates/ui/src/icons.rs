@@ -40,6 +40,25 @@ pub struct Made {
     pub probe: Option<(&'static str, Probe)>,
 }
 
+/// The start of the name of a game's texture drawn in shades of white, to be
+/// given any colour: `kjkwhite/mm_barrow`.
+pub const WHITE_PREFIX: &str = "kjkwhite/";
+
+/// `rgba` in shades of white. The brightest part that shows is full white.
+pub fn whiten(rgba: &mut [u8]) {
+    let bright = |pixel: &[u8; 4]| pixel[0].max(pixel[1]).max(pixel[2]);
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    let most = (pixels.iter())
+        .filter(|pixel| pixel[3] > 0)
+        .map(bright)
+        .max()
+        .unwrap_or(0);
+    for pixel in pixels {
+        let shade = u32::from(bright(pixel)) * 255 / u32::from(most.max(1));
+        pixel[..3].fill(shade.min(255) as u8);
+    }
+}
+
 /// A made texture: its width, its height and its RGBA bytes.
 pub type Drawn = (u32, u32, Vec<u8>);
 /// A probe's run, as `probes::Check` takes it.

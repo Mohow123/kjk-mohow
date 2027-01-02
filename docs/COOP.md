@@ -119,6 +119,17 @@ effects on their view. The settings file keeps those of the second player with
 sound volume and the rules of the game are the same for everybody. Each player
 chooses first or third person for their own view.
 
+Each player has a colour, which goes by their number (`UiTokens::player`). Each
+game has four, which go with its own palette. In KOTOR 1 they are blue, mint
+green, light steel and lavender. In KOTOR 2 they are jade, light blue, pale
+gold and lavender. The minimap and the map page show an arrow in that colour
+for each player, and a companion's portrait shows the number of the player who
+plays it in that colour (`game::map_view`). "Partner arrow" in the Reticle
+Settings is off by default. With it on, that player's view also shows where the
+other players are (`game::partner_view`). An arrow at the side points to one
+who is off the screen, with their number and how far away they are. One who is
+on the screen has their number over their head.
+
 `kjk play --split pad` adds a player with a controller of their own
 (`game::split_input`). With one controller connected, the second player has it
 and the first plays with the keyboard and the mouse. With two, each player has

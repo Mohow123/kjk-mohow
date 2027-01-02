@@ -196,11 +196,23 @@ impl Map {
                 colour,
             ));
         }
+        // The skin's arrow over its layouts, else the campaign's.
+        let skin = painter.source;
+        let mut put_arrow = |at, spin, color: Option<[f32; 3]>| {
+            let white = color.map_or("", |_| crate::icons::WHITE_PREFIX);
+            let color = color.unwrap_or([1.0; 3]);
+            let arrow =
+                put((skin, &format!("{white}mm_barrow_p")), at, ARROW, color).or_else(|| {
+                    let name = format!("{white}mm_barrow");
+                    put((Source::Campaign, &name), at, ARROW, color)
+                });
+            arrow.map(|arrow| Quad { spin, ..arrow })
+        };
+        for player in &map.players {
+            out.extend(put_arrow(player.at, player.spin, Some(player.color)));
+        }
         if let Some((at, spin)) = map.player {
-            // The skin's arrow over its layouts, else the campaign's.
-            let arrow = put((painter.source, "mm_barrow_p"), at, ARROW, [1.0; 3])
-                .or_else(|| put((Source::Campaign, "mm_barrow"), at, ARROW, [1.0; 3]));
-            out.extend(arrow.map(|arrow| Quad { spin, ..arrow }));
+            out.extend(put_arrow(at, spin, map.own));
         }
         out
     }

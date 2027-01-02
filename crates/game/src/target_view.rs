@@ -1525,8 +1525,27 @@ fn offscreen_arrow(
     state: &mut ArrowState,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> Option<ui::vm::TargetArrow> {
-    let (place, camera) = cameras.get()?;
     let at = crate::scene::to_bevy_world(Vec3::from_array(middle), origin);
+    arrow_to(at, cameras.get()?, state)
+}
+
+/// Where `at` (Bevy's space) is in the view of a camera, in shares of the
+/// view across and down. None behind the camera.
+pub(crate) fn share_of_view(
+    at: Vec3,
+    (place, camera): (&GlobalTransform, &Camera),
+) -> Option<[f32; 2]> {
+    let ahead = place.affine().inverse().transform_point3(at).z < 0.0;
+    let ndc = camera.world_to_ndc(place, at).filter(|_| ahead)?;
+    Some([(ndc.x + 1.0) / 2.0, (1.0 - ndc.y) / 2.0])
+}
+
+/// The off-screen arrow (`offscreen_arrow`) to `at` (Bevy's space).
+pub(crate) fn arrow_to(
+    at: Vec3,
+    (place, camera): (&GlobalTransform, &Camera),
+    state: &mut ArrowState,
+) -> Option<ui::vm::TargetArrow> {
     // In the camera's own frame, which looks down -z.
     let local = place.affine().inverse().transform_point3(at);
     let depth = -local.z;

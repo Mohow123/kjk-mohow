@@ -1147,6 +1147,62 @@ pub fn offscreen_arrow(
     }
 }
 
+/// The gap between another player's arrow and the words beside it, and how
+/// wide and high the words' place is, in the HUD's layout pixels.
+const PARTNER_GAP: f32 = 3.0;
+const PARTNER_WORDS: [f32; 2] = [90.0, BADGE_TALL];
+
+/// What shows another player in a layout `frame` big. One who is off the
+/// screen has the off-screen arrow in their colour (`offscreen_arrow`), clear
+/// of `edges`, with their number and how far away they are beside it. One who
+/// is on the screen has their number over their head. What it covers joins
+/// `edges`, so that the next player's keeps clear of it.
+pub fn partner(
+    partner: &crate::vm::PartnerView,
+    frame: (i32, i32),
+    chevron: TextureId,
+    edges: &mut Vec<[f32; 4]>,
+    painter: &mut Painter,
+    out: &mut DrawList,
+) {
+    let (width, height) = (frame.0 as f32, frame.1 as f32);
+    let name = format!("P{}", partner.player + 1);
+    let [wide, tall] = PARTNER_WORDS;
+    if let Some(arrow) = partner.arrow {
+        let [red, green, blue] = partner.color;
+        let quad = offscreen_arrow(frame, arrow, chevron, [red, green, blue, 1.0], false);
+        let quad = arrow_clear_of(quad, edges, frame);
+        let [left, top, side, _] = quad.rect;
+        let middle = top + side / 2.0 - tall / 2.0;
+        let (x, place) = if left + side / 2.0 > width / 2.0 {
+            (left - PARTNER_GAP - wide, align::RIGHT)
+        } else {
+            (left + side + PARTNER_GAP, align::LEFT)
+        };
+        out.quads.push(quad);
+        edges.push(quad.rect);
+        let words = format!("{name} {} m", partner.metres);
+        let rect = [x, middle, wide, tall];
+        ringed(
+            painter,
+            words.as_bytes(),
+            rect,
+            place | align::MIDDLE,
+            partner.color,
+            out,
+        );
+    } else if let Some([across, down]) = partner.over {
+        let rect = [
+            across * width - wide / 2.0,
+            (down * height - tall).max(0.0),
+            wide,
+            tall,
+        ];
+        let place = align::CENTRE | align::MIDDLE;
+        ringed(painter, name.as_bytes(), rect, place, partner.color, out);
+    }
+}
+
 /// How far the off-screen arrow keeps from a piece of the HUD, in pixels at
 /// a 1080-high layout (`arrow_clear_of`).
 pub const OFFSCREEN_ARROW_GAP: f32 = 8.0;
@@ -1833,6 +1889,8 @@ pub struct Minimap {
     pub backing: Quad,
     pub picture: Quad,
     pub fog: Vec<Quad>,
+    /// The other players' arrows, over the picture and under the layout.
+    pub players: Vec<Quad>,
     pub arrow: Option<Quad>,
 }
 
@@ -1842,6 +1900,7 @@ impl Minimap {
         [self.backing, self.picture]
             .into_iter()
             .chain(self.fog.iter().copied())
+            .chain(self.players.iter().copied())
     }
 }
 
@@ -1888,20 +1947,39 @@ pub fn minimap(
         clip: Some(window),
         ..picture
     };
-    let arrow = gui.find("LBL_ARROW").and_then(|control| {
+    // The layout's arrow at `at`, in `color` where it is given one.
+    let mut arrow = |at: [f32; 2], spin: f32, color: Option<[f32; 3]>| {
+        let control = gui.find("LBL_ARROW")?;
         let [_, _, width, height] = rect_of(control);
-        let (arrow, _) = image(source, &control.border.as_ref()?.fill)?;
+        let name = &control.border.as_ref()?.fill;
+        let (arrow, _) = match color {
+            Some(_) => image(source, &format!("{}{name}", crate::icons::WHITE_PREFIX))?,
+            None => image(source, name)?,
+        };
+        let [red, green, blue] = color.unwrap_or([1.0; 3]);
         Some(Quad {
-            rect: [
-                centre[0] - width / 2.0,
-                centre[1] - height / 2.0,
-                width,
-                height,
-            ],
-            spin: view.spin,
+            rect: [at[0] - width / 2.0, at[1] - height / 2.0, width, height],
+            spin,
+            color: [red, green, blue, 1.0],
             ..arrow
         })
-    });
+    };
+    // A player past the edge of the view has their arrow at the edge.
+    let edge = (gui.find("LBL_ARROW")).map_or(0.0, |control| rect_of(control)[2] / 2.0);
+    let players = (view.players.iter())
+        .filter_map(|player| {
+            let way = [
+                (player.at[0] - across) * width,
+                (player.at[1] - down) * height,
+            ];
+            let past = (way[0].abs() / (window[2] / 2.0 - edge).max(1.0))
+                .max(way[1].abs() / (window[3] / 2.0 - edge).max(1.0))
+                .max(1.0);
+            let at = [centre[0] + way[0] / past, centre[1] + way[1] / past];
+            arrow(at, player.spin, Some(player.color))
+        })
+        .collect();
+    let arrow = arrow(centre, view.spin, view.own);
     let used = [picture.rect[0], picture.rect[1], width * view.used, height];
     Some(Minimap {
         backing: Quad::solid(window, [0.0, 0.0, 0.0, 1.0]),
@@ -1909,6 +1987,7 @@ pub fn minimap(
         fog: view.fog.as_ref().map_or(Vec::new(), |cells| {
             crate::screens::map::fog(cells, used, window, textures)
         }),
+        players,
         arrow,
     })
 }
@@ -2725,25 +2804,26 @@ pub fn busy(gui: &Gui, vm: &ViewModel, painter: &mut Painter, out: &mut DrawList
 }
 
 /// Where each companion portrait played by another player names that
-/// player, and the name: the portrait's bottom left, "P2" for the second
+/// player, the name and the player's colour: the portrait's bottom left, "P2" for the second
 /// seat's player, as co-op games name their players.
-pub fn player_marks(gui: &Gui, vm: &ViewModel) -> Vec<([f32; 4], Vec<u8>)> {
+pub fn player_marks(gui: &Gui, vm: &ViewModel) -> Vec<([f32; 4], Vec<u8>, [f32; 3])> {
     (1..=2usize)
         .filter_map(|place| {
-            let seat = vm.party.get(place)?.played_by?;
+            let member = vm.party.get(place)?;
+            let seat = member.played_by?;
             let portrait = gui.find(&format!("LBL_CHAR{}", place + 1))?;
             let [left, top, width, height] = rect_of(portrait);
             let tall = BADGE_TALL.min(height);
             let rect = [left + 2.0, top + height - tall, width - 2.0, tall];
-            Some((rect, format!("P{}", u16::from(seat) + 1).into_bytes()))
+            let name = format!("P{}", u16::from(seat) + 1).into_bytes();
+            Some((rect, name, member.played_in))
         })
         .collect()
 }
 
 /// The players' names over their portraits drawn (`player_marks`).
 pub fn players(gui: &Gui, vm: &ViewModel, painter: &mut Painter, out: &mut DrawList) {
-    let color = painter.palette.hilight;
-    for (rect, name) in player_marks(gui, vm) {
+    for (rect, name, color) in player_marks(gui, vm) {
         ringed(
             painter,
             &name,

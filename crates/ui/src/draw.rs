@@ -534,6 +534,16 @@ pub const RETICLE_GRENADE: &str = "display.reticle.grenade";
 /// setting says `false`.
 pub const RETICLE_FIRST_PERSON: &str = "display.reticle.first_person";
 
+/// The Reticle page's "Partner arrow": arrows to the other players of a
+/// splitscreen game and the numbers over their heads (`vm::PartnerView`). Off
+/// while unset, since the minimap shows the other players too.
+pub const PARTNER_ARROW: &str = "display.partner_arrow";
+
+/// Whether "Partner arrow" is on in `settings`.
+pub fn partner_arrow(settings: &std::collections::BTreeMap<String, String>) -> bool {
+    kjk_option(settings, PARTNER_ARROW)
+}
+
 /// Whether "First Person Reticle" is on in `settings`: on unless set `false`.
 pub fn reticle_first_person(settings: &std::collections::BTreeMap<String, String>) -> bool {
     settings.get(RETICLE_FIRST_PERSON).map(String::as_str) != Some("false")

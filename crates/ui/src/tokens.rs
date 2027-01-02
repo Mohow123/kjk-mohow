@@ -491,6 +491,21 @@ impl UiTokens {
         }
     }
 
+    /// The colour of player `player` (0 for the first) in `game`. The first
+    /// has the base colour of that game's screens. The others have the tokens
+    /// `color.player.k1-2` to `k1-4` (`tsl-2` to `tsl-4`), which go with it.
+    pub fn player(&self, game: vfs::Game, player: usize) -> [f32; 3] {
+        let (own, prefix) = match game {
+            vfs::Game::Kotor2 => (&self.tsl, "tsl"),
+            _ => (&self.k1, "k1"),
+        };
+        let key = format!("color.player.{prefix}-{}", player % 4 + 1);
+        (self.colours.get(&key))
+            .or_else(|| Self::embedded().colours.get(&key))
+            .copied()
+            .unwrap_or(own.base)
+    }
+
     /// Looks up a texture token by key (for example `"arrow-minus"`), falling
     /// back to embedded defaults if missing.
     pub fn texture(&self, key: &str) -> &str {

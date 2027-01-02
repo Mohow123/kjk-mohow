@@ -338,6 +338,8 @@ pub struct MemberView {
     /// The seat of another player who plays it, if one does: its HUD
     /// portrait names that player (`hud::players`).
     pub played_by: Option<u8>,
+    /// That player's colour (`UiTokens::player`).
+    pub played_in: [f32; 3],
     /// Its running effects' icons, in the order they took hold, as
     /// KOTOR's portrait counts them (`effecticon.2da`'s `good`, an icon
     /// without one not counted): stacked on its portraits
@@ -378,6 +380,10 @@ pub struct MapView {
     /// Where the player stands and how far its arrow turns from pointing
     /// up (radians, clockwise).
     pub player: Option<([f32; 2], f32)>,
+    /// The colour of that arrow while others play too (`MinimapView::own`).
+    pub own: Option<[f32; 3]>,
+    /// The other players.
+    pub players: Vec<PlayerMark>,
     /// Where the rest of the party stands.
     pub party: Vec<[f32; 2]>,
     /// The notes shown (waypoints' `MapNote`s enabled), in the area's
@@ -1013,6 +1019,33 @@ pub struct OverheadView {
     pub health: Bar,
 }
 
+/// Another player's arrow on the minimap or the map page: where the player
+/// stands and how far the arrow turns from pointing up, as the page's own
+/// player has them, and the player's colour (`UiTokens::player`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerMark {
+    pub at: [f32; 2],
+    pub spin: f32,
+    pub color: [f32; 3],
+}
+
+/// Another player of the same world as this player's view shows them
+/// (`screens::hud::partner`): `arrow` points to one who is off the screen,
+/// and `over` is the point over the head of one who is on it, in shares of
+/// the view across and down.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartnerView {
+    /// 0 for the first player.
+    pub player: u8,
+    pub color: [f32; 3],
+    pub arrow: Option<TargetArrow>,
+    pub over: Option<[f32; 2]>,
+    /// How far away they are, in whole metres.
+    pub metres: u32,
+}
+
 /// The HUD's minimap: the area's picture (`lbl_map<area>`), where the
 /// player stands on it (fractions of the whole texture, across and down),
 /// how far the arrow turns from pointing up (radians, clockwise), the
@@ -1026,6 +1059,11 @@ pub struct MinimapView {
     pub spin: f32,
     pub used: f32,
     pub fog: Option<FogView>,
+    /// The colour of the player's own arrow while others play too. None
+    /// draws it as the game has it.
+    pub own: Option<[f32; 3]>,
+    /// The other players in the area.
+    pub players: Vec<PlayerMark>,
 }
 
 /// What the HUD's target block shows (`docs/UI.md`): the target's name,
@@ -2081,6 +2119,9 @@ pub struct ViewModel {
     /// there is no target: an enemy's Vanilla reticle, as the target glow
     /// fades (`game::target_view::ReticleFade`).
     pub reticle_fading: Option<TargetReticle>,
+    /// The other players, while the setting "Partner arrow" shows them
+    /// (`game::partner_view`).
+    pub partners: Vec<PartnerView>,
     /// The area the door or exit the player faces leads to, as the
     /// game names it (`screens::transition`).
     pub transition: Option<Vec<u8>>,

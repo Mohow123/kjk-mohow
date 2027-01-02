@@ -192,6 +192,7 @@ pub mod net_join;
 mod net_thread;
 pub mod odyssey_anim;
 pub mod pad;
+mod partner_view;
 mod party_calls;
 pub mod passes;
 pub mod pazaak_view;

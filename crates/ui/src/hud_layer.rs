@@ -887,7 +887,43 @@ impl Hud {
         Some(hud::arrow_clear_of(quad, &edges, frame_size))
     }
 
-    /// The interaction reticle, the off-screen arrow and the floating target
+    /// The other players' arrows and numbers (`hud::partner`) for a window of
+    /// `window` pixels, clear of the HUD as last drawn and of `arrow`, the
+    /// target's own arrow.
+    fn partners(
+        &mut self,
+        frame: &mut Frame<'_>,
+        window: (f32, f32),
+        arrow: Option<&Quad>,
+    ) -> Vec<Quad> {
+        use crate::draw::Textures;
+        if frame.vm.partners.is_empty() {
+            return Vec::new();
+        }
+        let Some((chevron, placed)) = (frame.assets)
+            .texture(Source::Campaign, crate::icons::CHEVRON)
+            .zip(self.gui(frame.assets, frame.vm, window))
+        else {
+            return Vec::new();
+        };
+        let size = placed.gui.frame();
+        let mut edges = self.drawn[0]
+            .as_ref()
+            .map_or_else(Vec::new, |(_, kept)| hud::hud_edges(&kept.out.quads, size));
+        edges.extend(arrow.map(|arrow| arrow.rect));
+        let (vm, brush, source) = (frame.vm, frame.brush, placed.source);
+        let drawn = placed.sized(frame, window, |assets, _| {
+            let mut painter = brush.painter(assets, source);
+            let mut out = DrawList::default();
+            for partner in &vm.partners {
+                hud::partner(partner, size, chevron, &mut edges, &mut painter, &mut out);
+            }
+            Some(out.quads)
+        });
+        drawn.unwrap_or_default()
+    }
+
+    /// The interaction reticle, the off-screen arrows and the floating target
     /// block for a window of `window` pixels, drawn afresh each frame
     /// (`Hud::target_reticle`, `Hud::target_arrow` and `Hud::target_block`),
     /// plus whether the target block itself floated.
@@ -898,7 +934,9 @@ impl Hud {
         pointer: Option<[f32; 2]>,
     ) -> (Option<DrawList>, bool) {
         let mut under: Vec<Quad> = self.target_reticle(frame, window).into_iter().collect();
-        under.extend(self.target_arrow(frame, window));
+        let arrow = self.target_arrow(frame, window);
+        under.extend(self.partners(frame, window, arrow.as_ref()));
+        under.extend(arrow);
         let floats = self.target_block(frame, window, pointer);
         let floating = floats.is_some();
         // The reticle round the target and the arrow lie under the block.
@@ -963,6 +1001,7 @@ impl Hud {
                 minimap: hud.minimap.map(|minimap| crate::vm::MinimapView {
                     at: [0.0; 2],
                     spin: 0.0,
+                    players: Vec::new(),
                     ..minimap
                 }),
                 duel: hud.duel.map(|_| crate::vm::DuelBars::default()),
