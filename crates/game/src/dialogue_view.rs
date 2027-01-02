@@ -236,6 +236,7 @@ pub(crate) fn uninstall(world: &mut World) {
     if let Some(mut r) = world.get_resource_mut::<Watching>() {
         *r = Watching::default();
     }
+    world.insert_resource(crate::split_talk::Chooser::default());
     if let Some(mut r) = world.get_resource_mut::<Called>() {
         *r = Called::default();
     }
@@ -267,6 +268,7 @@ impl Plugin for DialogueViewPlugin {
                 schedule.add_systems(talk_options.before(crate::ui_view::Stepped));
             });
         app.init_resource::<ReplyInput>()
+            .init_resource::<crate::split_talk::Chooser>()
             .init_resource::<Watching>()
             .init_resource::<Called>()
             .init_resource::<SendTalkOptions>()
@@ -275,11 +277,10 @@ impl Plugin for DialogueViewPlugin {
             .init_resource::<crate::scene::Spoken>()
             .add_systems(
                 Update,
-                // Photo mode takes the conversation's keys and pointer.
                 (
                     // Before the pages list the items by name.
                     item_words.before(crate::character::Viewed),
-                    answer.run_if(crate::photo_mode::off),
+                    answers(),
                     requests_keys,
                     talk_options,
                     show,
@@ -298,6 +299,21 @@ impl Plugin for DialogueViewPlugin {
                     .before(bevy::transform::TransformSystems::Propagate),
             );
     }
+}
+
+/// What the player who chooses answers, whoever of the players here that is
+/// (`split_talk`).
+pub(crate) fn answers() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    use crate::split_talk::{another_chooses, answers, find, first_chooses};
+    (
+        find,
+        // Photo mode takes the conversation's keys and pointer.
+        answer.run_if(crate::photo_mode::off).run_if(first_chooses),
+        (|world: &mut World| answers(world, answer))
+            .run_if(crate::photo_mode::off)
+            .run_if(another_chooses),
+    )
+        .chain()
 }
 
 #[derive(Resource)]
@@ -984,7 +1000,12 @@ fn show(
         ResMut<Hush>,
     ),
     mut hush_all: ResMut<HushAll>,
-    (input, watching, map): (Res<ReplyInput>, Res<Watching>, Prompts),
+    (input, watching, map, chooser): (
+        Res<ReplyInput>,
+        Res<Watching>,
+        Prompts,
+        Res<crate::split_talk::Chooser>,
+    ),
     mut log_state: ResMut<DialogueLogState>,
 ) {
     let DialogueLogState {
@@ -1002,7 +1023,10 @@ fn show(
         *logged = None;
     }
     let talk = shown(snapshot, own.0, watching.0);
-    let leaves = talk.and_then(|talk| snapshot.may_leave(own.0, talk));
+    let leaves = talk.and_then(|talk| {
+        let chooses = chooser.0.map_or(own.0, |(_, seat)| seat);
+        snapshot.may_leave(chooses, talk)
+    });
     let objects = sim::Instances::in_snapshot(&swap.level, snapshot);
     let entry_said = talk.filter(|talk| talk.shown_ms != 0).map(|talk| {
         let fill = Fill::to(snapshot, talk.pc);

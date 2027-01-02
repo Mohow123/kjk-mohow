@@ -270,7 +270,7 @@ Keep in each further player's world what is their own (`player_screens`), and ru
 ### Phase 7. Full-screen conversations and cutscenes
 
 1. Add one place that decides the layout of the screen: split or full. It reads the conversation, movie, loading and game over states.
-2. On a change to full, hide both HUDs and menus, start the full-size camera and give the input to the chooser.
+2. On a change to full, hide both HUDs and menus, start the full-size camera and give the input to the chooser. Done: the chooser answers, skips and leaves with their own devices (`game::split_talk`), also on a computer's screen and on its camera pictures. What the other players press picks nothing.
 3. On a change back to split, restore both cameras behind their characters and reopen the hidden menus.
 4. Ignore buttons that are still held when the layout changes. A player who was attacking must not pick a reply by accident. Do the same for player 1 at a handover, and show "Player 1 is choosing" clearly.
 5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other. Use the same short fade at a handover that moves player 1's character, so that nobody sees it appear. A handover that moves nobody has no fade.

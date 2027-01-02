@@ -309,6 +309,7 @@ pub use solo::reload_probes as solo_reload_probes;
 pub mod sound;
 pub mod speed_blur;
 pub mod split_input;
+mod split_talk;
 pub mod split_views;
 pub mod stage;
 mod stance;

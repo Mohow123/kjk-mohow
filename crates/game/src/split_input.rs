@@ -178,6 +178,7 @@ impl Further {
             .init_resource::<Time>()
             .insert_resource(crate::movie_view::Showing(false))
             .init_resource::<OwnMenu>()
+            .init_resource::<crate::dialogue_view::ReplyInput>()
             .add_systems(
                 PreUpdate,
                 (crate::pad::sample, read_menu).chain().after(Settled),
@@ -954,10 +955,13 @@ fn read_menu(
     (mut typed, mut wheel): (MessageReader<KeyboardInput>, MessageReader<MouseWheel>),
     (pads, map): (crate::pad::Pads, Option<Res<PadMap>>),
     ui: Option<Res<crate::ui_view::Ui>>,
+    talk: Res<crate::dialogue_view::ReplyInput>,
     time: Res<Time>,
     mut menu: ResMut<OwnMenu>,
 ) {
-    let open = ui.is_some_and(|ui| ui.stack.is_open());
+    // A computer's screen is a conversation, and is on the first player's
+    // screens (`split_talk`).
+    let open = talk.active || ui.is_some_and(|ui| ui.stack.is_open());
     let menu = &mut *menu;
     menu.input = crate::ui_input::gather(
         keys.as_deref(),

@@ -130,6 +130,11 @@ other players are (`game::partner_view`). An arrow at the side points to one
 who is off the screen, with their number and how far away they are. One who is
 on the screen has their number over their head.
 
+A conversation fills the whole window, and so does a computer's screen with its
+camera pictures. The player whose character it listens to answers, skips and
+leaves with their own controller or keyboard (`game::split_talk`). What the
+other players press picks nothing.
+
 `kjk play --split pad` adds a player with a controller of their own
 (`game::split_input`). With one controller connected, the second player has it
 and the first plays with the keyboard and the mouse. With two, each player has

@@ -349,6 +349,7 @@ type OtherPlayers<'w> = (
     Option<Res<'w, crate::split_input::Seats>>,
     Option<Res<'w, crate::split_views::Parts>>,
     Option<Res<'w, crate::split_views::MenuHolder>>,
+    Option<Res<'w, crate::split_talk::Chooser>>,
 );
 
 /// Which of kjk's own in-game screens the player may open in play. A game
@@ -1622,7 +1623,7 @@ fn step(
     ),
     mut heard: Option<ResMut<crate::ui_sounds::Heard>>,
     mut last_hud_hover: Local<Option<String>>,
-    (presented, actions, screens, mut menu_key, (seats, parts, holder)): InGame,
+    (presented, actions, screens, mut menu_key, (seats, parts, holder, chooser)): InGame,
     (
         showing,
         splash,
@@ -1697,7 +1698,7 @@ fn step(
         pad_map.as_deref(),
         // A further player who has the mouse points at their own screens.
         crate::split_views::pointer(window, parts.as_deref(), 0)
-            .filter(|_| seats.is_none_or(|seats| seats.keys() == 0)),
+            .filter(|_| seats.as_ref().is_none_or(|seats| seats.keys() == 0)),
         size,
         time.delta_secs(),
         &mut held,
@@ -1711,6 +1712,24 @@ fn step(
             dt: input.dt,
             ..ui::input::UiInput::default()
         };
+    }
+    // A computer's screen takes the buttons of the player who uses it.
+    let user =
+        (chooser.and_then(|chooser| chooser.0)).filter(|_| !blind && top == Some("computer"));
+    if let Some(menu) = user.zip(seats.as_ref()).and_then(|((at, _), seats)| {
+        seats
+            .world(at)?
+            .get_resource::<crate::split_input::OwnMenu>()
+    }) {
+        let pointer = (window.filter(|_| menu.keys)).and_then(Window::cursor_position);
+        input = ui::input::UiInput {
+            moved: pointer.is_some() && pointer != *last,
+            pointer: pointer.map(|at| at.to_array()),
+            window: input.window,
+            dt: input.dt,
+            ..menu.input.clone()
+        };
+        *last = pointer;
     }
     // The Escape that skips a movie is the movie's (`movie_view`, which
     // runs after this). It neither opens kjk's menu nor asks for the

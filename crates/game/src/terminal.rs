@@ -55,13 +55,26 @@ impl Plugin for TerminalPlugin {
             Update,
             (
                 show.before(crate::ui_view::Stepped),
-                // Photo mode takes the screen's keys, its pointer and the pad.
-                answer
-                    .after(crate::ui_view::Stepped)
-                    .run_if(crate::photo_mode::off),
+                answers().after(crate::ui_view::Stepped).before(
+                    crate::player_screens::FurtherPlayersRun(crate::player_screens::Phase::Screens),
+                ),
             ),
         );
     }
+}
+
+/// What the computer's user answers, whoever of the players here that is
+/// (`split_talk`). Photo mode takes the screen's keys, its pointer and the
+/// pad.
+pub(crate) fn answers() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    use crate::split_talk::{another_chooses, answers, first_chooses};
+    (
+        answer.run_if(crate::photo_mode::off).run_if(first_chooses),
+        (|world: &mut World| answers(world, answer))
+            .run_if(crate::photo_mode::off)
+            .run_if(another_chooses),
+    )
+        .into_configs()
 }
 
 /// The line shown: the conversation, its entry, when it was shown.
@@ -226,7 +239,10 @@ fn show(
     own: Option<Res<OwnSeat>>,
     watching: Option<Res<Watching>>,
     map: Option<Res<KeyMap>>,
-    swap: Option<Res<SceneSwap>>,
+    (swap, chooser): (
+        Option<Res<SceneSwap>>,
+        Option<Res<crate::split_talk::Chooser>>,
+    ),
     mut ui: ResMut<Ui>,
     mut cache: Local<ShowCache>,
 ) {
@@ -244,7 +260,11 @@ fn show(
         (Some(presented), Some(own), Some(swap), Some(assets)) => view(
             assets,
             presented.0.current(),
-            (own.0, watching.and_then(|watching| watching.0)),
+            (
+                // The player who chooses, so that it says what they may do.
+                (chooser.and_then(|chooser| chooser.0)).map_or(own.0, |(_, seat)| seat),
+                watching.and_then(|watching| watching.0),
+            ),
             &swap,
             map,
             &mut cache,

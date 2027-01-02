@@ -24,6 +24,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
 use bevy::prelude::*;
 
 use crate::hud_api::BarUse;
+use crate::input_devices::Reading;
 use crate::loot::Outgoing;
 use crate::pad::{Actions, ModActions, PadFeel, PadMap, PadPresses};
 use crate::play_view::further::FurtherSeats;
@@ -177,6 +178,62 @@ fn lend_assets(own: &mut World, world: &mut World) {
             &mut drawn.bypass_change_detection().assets,
         );
     }
+}
+
+/// What a player presses, where it goes and the seat they press it for.
+fn devices() -> [std::any::TypeId; 7] {
+    use std::any::TypeId;
+    [
+        TypeId::of::<PadPresses>(),
+        TypeId::of::<KeyMap>(),
+        TypeId::of::<ButtonInput<KeyCode>>(),
+        TypeId::of::<ButtonInput<MouseButton>>(),
+        TypeId::of::<Messages<MouseWheel>>(),
+        TypeId::of::<OwnSeat>(),
+        TypeId::of::<Outgoing>(),
+    ]
+}
+
+/// Runs `f` with the devices of further player `at` in the place of the
+/// first player's. The interface stays the first player's. Does nothing for a
+/// player with no devices here.
+pub(crate) fn with_devices(world: &mut World, at: usize, f: impl FnOnce(&mut World)) {
+    let Some(mut seats) = (world.get_resource_mut::<Seats>())
+        .map(|mut seats| std::mem::take(seats.bypass_change_detection()))
+    else {
+        return;
+    };
+    let registered = world.remove_resource::<Registered>().unwrap_or_default();
+    // Only the player who has the mouse points with it.
+    let reading = world.get_resource::<Reading>().copied();
+    let keys = seats.keys() == at;
+    if let Some(own) = seats.world_mut(at) {
+        let devices = devices();
+        let lent: Vec<_> = (registered.own.iter())
+            .filter(|own| devices.contains(&own.kind))
+            .map(|kind| (kind, (kind.swap_in)(own, world)))
+            .collect();
+        world.insert_resource(Reading {
+            keys,
+            ..reading.unwrap_or(Reading::ALL)
+        });
+        f(world);
+        match reading {
+            Some(reading) => world.insert_resource(reading),
+            None => {
+                world.remove_resource::<Reading>();
+            }
+        }
+        for (kind, changed) in lent {
+            if let Some(changed) = changed {
+                (kind.swap_out)(own, world, changed);
+            }
+        }
+    }
+    if let Some(mut kept) = world.get_resource_mut::<Seats>() {
+        *kept.bypass_change_detection() = seats;
+    }
+    world.insert_resource(registered);
 }
 
 /// Runs the systems of `phase` for each further player who has a seat.

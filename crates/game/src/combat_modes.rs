@@ -2253,48 +2253,7 @@ pub fn client_mode_reset_probes() -> sim::probe::Checks {
                 mod_index: 0,
                 active: true,
             });
-            conv_snap
-                .talk
-                .conversations
-                .push(sim::script::dialogue::Conversation {
-                    id: 1,
-                    dialog: "probe".into(),
-                    owner: script_ncs::vm::ObjectId(1),
-                    pc: script_ncs::vm::ObjectId(2),
-                    asker: script_ncs::vm::ObjectId(2),
-                    partner: script_ncs::vm::ObjectId::INVALID,
-                    entry: 0,
-                    speaker: script_ncs::vm::ObjectId(1),
-                    replies: Vec::new(),
-                    shown_ms: 0,
-                    until_ms: 1000,
-                    auto: false,
-                    paused: false,
-                    marks: BTreeMap::new(),
-                    camera: 0,
-                    listener: script_ncs::vm::ObjectId(2),
-                    joined: Vec::new(),
-                    party: true,
-                    runs_on: false,
-                    locked: false,
-                    asking: script_ncs::vm::ObjectId::INVALID,
-                    waits_for: script_ncs::vm::ObjectId::INVALID,
-                    dealt: script_ncs::vm::ObjectId::INVALID,
-                    angle: 0,
-                    cursor: -1,
-                    step: 0,
-                    forward: true,
-                    defaults_seen: false,
-                    angles: Vec::new(),
-                    voice_cursor: -1,
-                    voices: Vec::new(),
-                    listener_now: script_ncs::vm::ObjectId(2),
-                    pair: (script_ncs::vm::ObjectId(1), script_ncs::vm::ObjectId(2)),
-                    lock_turn: Vec::new(),
-                    lock_head: Vec::new(),
-                    clip_from_ms: 0,
-                    chosen: None,
-                });
+            conv_snap.talk.conversations.push(probe_talk(2));
             pend_app.world_mut().resource_mut::<PresentedSnapshot>().0 =
                 sim::Presented::shared(Arc::new(conv_snap));
             pend_app.update();
@@ -2495,4 +2454,50 @@ pub fn client_mode_reset_probes() -> sim::probe::Checks {
     ));
 
     checks
+}
+
+/// A party conversation with the body `listener`, on a line that offers no
+/// replies.
+#[cfg(feature = "probes")]
+pub(crate) fn probe_talk(listener: u32) -> sim::script::dialogue::Conversation {
+    let listener = script_ncs::vm::ObjectId(listener);
+    sim::script::dialogue::Conversation {
+        id: 1,
+        dialog: "probe".into(),
+        owner: script_ncs::vm::ObjectId(1),
+        pc: listener,
+        asker: listener,
+        partner: script_ncs::vm::ObjectId::INVALID,
+        entry: 0,
+        speaker: script_ncs::vm::ObjectId(1),
+        replies: Vec::new(),
+        shown_ms: 0,
+        until_ms: 1000,
+        auto: false,
+        paused: false,
+        marks: BTreeMap::new(),
+        camera: 0,
+        listener,
+        joined: Vec::new(),
+        party: true,
+        runs_on: false,
+        locked: false,
+        asking: script_ncs::vm::ObjectId::INVALID,
+        waits_for: script_ncs::vm::ObjectId::INVALID,
+        dealt: script_ncs::vm::ObjectId::INVALID,
+        angle: 0,
+        cursor: -1,
+        step: 0,
+        forward: true,
+        defaults_seen: false,
+        angles: Vec::new(),
+        voice_cursor: -1,
+        voices: Vec::new(),
+        listener_now: listener,
+        pair: (script_ncs::vm::ObjectId(1), listener),
+        lock_turn: Vec::new(),
+        lock_head: Vec::new(),
+        clip_from_ms: 0,
+        chosen: None,
+    }
 }

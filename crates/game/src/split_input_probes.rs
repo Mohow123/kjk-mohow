@@ -124,6 +124,7 @@ pub fn probes() -> sim::probe::Checks {
         ("split_same_frame", same_frame()),
         ("split_own_view", own_view()),
         ("split_own_menu", own_menu()),
+        ("split_own_answers", own_answers()),
         ("split_given_another_pad", given_another()),
         ("split_devices_listed", devices_listed()),
         ("split_devices_time", devices_time()),
@@ -862,6 +863,110 @@ fn own_menu() -> Result<String, String> {
             "open for the first and for the second player, after the first's Start button and \
              twice after the second's: {seen:?}; first person for each {views:?}; for \
              everybody {everybody:?}"
+        ),
+    )
+}
+
+/// In a conversation that fills the window, the player it listens to answers
+/// with their own controller, and the other player's picks nothing. The same
+/// goes for a computer's camera picture. The button that answered does
+/// nothing in play once the conversation is over, until it is let go.
+fn own_answers() -> Result<String, String> {
+    use crate::dialogue_view::{ReplyInput, Watching};
+    use crate::player_screens::{PlayerScreensPlugin, kept};
+    use crate::ui_view::{Ui, UiIntents};
+    use sim::action::Action as Asked;
+    use sim::script::dialogue::Pick;
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let quiet = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?
+        .snapshot();
+    let body = |seat| quiet.body(Seat(seat)).map_or(u32::MAX, |body| body.id.0);
+    let present = |listener: Option<u32>| {
+        let mut snapshot = quiet.clone();
+        let talk = listener.map(crate::combat_modes::probe_talk);
+        snapshot.talk.conversations.extend(talk);
+        let presented = sim::Presented::shared(std::sync::Arc::new(snapshot));
+        crate::sim_host::PresentedSnapshot(presented, Vec::new())
+    };
+    let first = Ui::new(
+        ui::screen::Stack::new(ui::screens::open),
+        None,
+        ui::vm::ViewModel::default(),
+        false,
+    );
+    let mut table = Table::new(1).with_settings();
+    (table.app)
+        .add_plugins(PlayerScreensPlugin)
+        .insert_resource(present(None))
+        .insert_resource(crate::sim_host::OwnSeat(Seat(0)))
+        .insert_resource(crate::play_view::further::FurtherSeats(vec![Some(Seat(1))]))
+        .insert_resource(Settings::defaults().duel())
+        .insert_resource(first)
+        .init_resource::<ReplyInput>()
+        .init_resource::<Watching>()
+        .init_resource::<crate::split_talk::Chooser>()
+        .init_resource::<crate::swallow::Swallowed>()
+        .init_resource::<crate::loot::Outgoing>()
+        .init_resource::<UiIntents>()
+        .add_systems(
+            Update,
+            (crate::dialogue_view::answers(), crate::terminal::answers()).chain(),
+        );
+    table.plug();
+    table.plug();
+    let second = (table.jumpers().iter())
+        .position(|jumps| *jumps == [false, true])
+        .ok_or("nobody gave the second player a controller")?;
+    // What each player picked since this was last asked.
+    let picked = |table: &mut Table| {
+        let world = table.app.world_mut();
+        let of_first = world.resource_mut::<ReplyInput>().pick.take();
+        let asked = kept(world, 1, |own| {
+            own.get_resource_mut::<crate::loot::Outgoing>()
+                .map(|mut asked| std::mem::take(&mut asked.0))
+        });
+        let of_second = (asked.flatten().into_iter().flatten()).find_map(|asked| match asked {
+            Asked::DialogPick(pick) => Some(pick),
+            _ => None,
+        });
+        [of_first, of_second]
+    };
+    let mut seen = Vec::new();
+    for feed in [false, true] {
+        for listener in [0, 1] {
+            let app = &mut table.app;
+            app.insert_resource(present(Some(body(listener))));
+            app.world_mut().resource_mut::<Ui>().vm.camera_feed = feed;
+            app.update();
+            for pad in [1 - second, second] {
+                table.button(pad, GamepadButton::South, true);
+                seen.push(picked(&mut table));
+                table.button(pad, GamepadButton::South, false);
+            }
+        }
+    }
+    let skip = Some(Pick::Skip);
+    let none = [None, None];
+    let wanted = [[skip, None], none, none, [None, skip]];
+    // The second player ends it with A, which makes them jump in play.
+    table.button(second, GamepadButton::South, true);
+    table.app.insert_resource(present(None));
+    table.app.update();
+    table.app.update();
+    let held = table.held(Action::Jump);
+    table.button(second, GamepadButton::South, false);
+    table.button(second, GamepadButton::South, true);
+    let again = table.held(Action::Jump);
+    check(
+        seen == [wanted, wanted].concat() && held == [false, false] && again == [false, true],
+        format!(
+            "what each player picked as the first and then the second pressed A, while the \
+             first and then the second chooses, and the same on a camera's picture: {seen:?}; \
+             who jumps after it {held:?}, and on the next press {again:?}"
         ),
     )
 }
