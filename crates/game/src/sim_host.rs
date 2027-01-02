@@ -279,6 +279,10 @@ pub struct SimSetup {
     /// Seat 0's script looks at the nearest creature with this tag, the
     /// living first (`kjk play --aim`).
     pub aim: Option<String>,
+    /// The further players on this machine (splitscreen), each with a
+    /// script for its seat (`kjk play --split`), from seat 1 up. The world
+    /// needs a seat for each.
+    pub others: Vec<Script>,
     /// Played back instead of live input when present.
     pub recording: Option<Recording>,
     /// A world already made (a module's first install) instead of a new one
@@ -1160,6 +1164,8 @@ struct Authority {
     setup: Setup,
     driver: Driver,
     aim: Option<String>,
+    /// The further players' scripts (`SimSetup::others`).
+    others: Vec<Script>,
     look: Look,
     controls: Controls,
     last: Arc<Snapshot>,
@@ -1510,6 +1516,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             level,
             driver,
             aim,
+            others,
             recording,
             world,
             lifecycle,
@@ -1667,6 +1674,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
         if let Some(on) = show_replies {
             world.set_show_replies(on);
         }
+        world.set_one_screen(one_screen(&others));
         // Synchronize persisted `[settings.<key>]` options into `SimWorld::mod_settings_mut()`
         // so ABI v7 `read_mod_setting` sees configured Options values immediately.
         let mod_setting_defaults = world.hooks().mod_settings.clone();
@@ -1720,7 +1728,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
                 world.script_state(),
             )
         });
-        let solo = Solo::new_with_rules(
+        let mut solo = Solo::new_with_rules(
             world.level(),
             request,
             rate,
@@ -1730,6 +1738,11 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             rulebook,
         )
         .map_err(|error| format!("the session: {error}"))?;
+        for _ in &others {
+            solo.add_player()
+                .map_err(|error| format!("a further player: {error}"))?
+                .ok_or("no seat is free for a further player on this machine")?;
+        }
         let mut states = States::default();
         states.0.insert("world".into(), true);
         states.0.insert("loading".into(), false);
@@ -1780,6 +1793,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             setup: Setup { rate, ..setup },
             driver,
             aim,
+            others,
             look: Look::resumed(&last, seat, setup.world.yaw),
             controls: Controls::default(),
             last,
@@ -3204,6 +3218,7 @@ fn probe_host_clock_offset(
         level: Level::arena(),
         driver: Driver::Player(None),
         aim: None,
+        others: Vec::new(),
         recording: None,
         world: Some(world),
         lifecycle: None,
@@ -3524,11 +3539,22 @@ const LIVE_SCREENS: [&str; 5] = [
     "loading",
 ];
 
+/// What fills the screen that the host's player shares with `others`, the
+/// further players on this machine: conversations and computers' screens. Off
+/// with nobody else here, also for a save made in a splitscreen game.
+fn one_screen(others: &[Script]) -> sim::script::dialogue::OneScreen {
+    use sim::script::dialogue::OneScreen;
+    match others {
+        [] => OneScreen::Off,
+        _ => OneScreen::Terminals,
+    }
+}
+
 /// Whether the screens open in `stack` hold the world. They do in a game
 /// played alone while any screen is open that is not in `LIVE_SCREENS`,
-/// and never in a game others can join (`hosting`).
-pub(crate) fn menu_holds_world(hosting: bool, stack: &ui::screen::Stack) -> bool {
-    !hosting
+/// and never in a game that others play too or can join (`Solo::shared`).
+pub(crate) fn menu_holds_world(shared: bool, stack: &ui::screen::Stack) -> bool {
+    !shared
         && stack
             .screens()
             .any(|screen| !LIVE_SCREENS.contains(&screen.0))
@@ -3875,6 +3901,9 @@ fn advance(
                     if let Some(on) = authority.show_replies.filter(|_| live) {
                         world.set_show_replies(on);
                     }
+                    if live {
+                        world.set_one_screen(one_screen(&authority.others));
+                    }
                     if let Some((rules, targeted)) = authority.rules {
                         world.set_saber_rules(rules);
                         world.set_targeted_blocks(targeted);
@@ -4092,7 +4121,7 @@ fn advance(
     let movie_up = input.movie_up();
     let live = matches!(authority.source, Source::Live { .. });
     let mut on_break = live && authority.on_break();
-    let summary_up = live && input.summary_up() && !authority.solo.hosting();
+    let summary_up = live && input.summary_up() && !authority.solo.shared();
     // A menu that holds the world lets it run while an action the menu
     // sent waits (a page turned to, an item equipped), so that the action
     // lands. After the step its opening sends, its sounds stay paused all
@@ -4103,7 +4132,7 @@ fn advance(
         && matches!(authority.driver, Driver::Player(None))
         && ui
             .as_deref()
-            .is_some_and(|ui| menu_holds_world(authority.solo.hosting(), &ui.stack));
+            .is_some_and(|ui| menu_holds_world(authority.solo.shared(), &ui.stack));
     let action_waiting = authority.solo.action_waiting();
     let menu_up = menu_shown && !action_waiting;
     let menu_hushed = menu_hush.step(menu_shown, action_waiting);
@@ -4111,7 +4140,7 @@ fn advance(
         .as_deref()
         .is_some_and(|picture| picture.holds(loading.committed));
     let replaying = matches!(authority.source, Source::Replay { .. });
-    let photo = input.photo().filter(|_| !authority.solo.hosting());
+    let photo = input.photo().filter(|_| !authority.solo.shared());
     let one_tick = replay.as_deref_mut().is_some_and(|replay| {
         replay.playing = replaying;
         std::mem::take(&mut replay.step) && replaying
@@ -4424,6 +4453,12 @@ fn advance(
             mod_notices.push_batch(batch);
         }
     }
+    // What the further players here are told has no screen to go to yet.
+    for at in 1..authority.solo.players_here() {
+        for text in authority.solo.take_told(at).notices {
+            info!(target: "net", player = at + 1, "told: {text}");
+        }
+    }
     let mut orders = Vec::new();
     let due_len = due.len();
     let last_due = due.last().map(|(tick, _)| *tick);
@@ -4534,6 +4569,10 @@ fn advance(
             }),
             (_, _, own) => own,
         };
+        for (at, script) in (1..).zip(&authority.others) {
+            let command = live.then(|| script.command(start_ms));
+            authority.solo.command_of(at, tick, command);
+        }
         authority.solo.command(tick, own);
         let hosting = authority.solo.hosting();
         let snapshot = match &mut authority.source {

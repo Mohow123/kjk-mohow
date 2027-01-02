@@ -78,6 +78,22 @@ ready check: `PARTY.md`; the party's fall: `FALLING.md`.
   lost: drawn where the host has it; the target block, the camera and the
   use key go by it); its own figure only while it has one.
 
+## Several players on one machine
+
+Splitscreen is under construction (the plan is
+`docs/superpowers/plans/2027-01-01-native-splitscreen.md`). The session
+already takes several players from one machine. Each has a client of its own,
+joined to the machine's server through memory in place of the network
+(`net::io::Loopback`, `game::solo::Solo::add_player`). The first is the
+host's player in seat 0. Each of the others takes the seat of their place,
+plays a companion as a guest over the network does, and can leave and come
+back (`Solo::remove_player`). Conversations follow the rules for players who
+share one screen (`DIALOGUE.md`, "One screen").
+
+`kjk play --split SCRIPT` adds such a player, and is given once for each
+further player, three at most. The script moves the player as `--moves` moves
+the first. Only the first player's view is drawn so far.
+
 ## The remote droid
 Design: `docs/superpowers/specs/2026-10-29-remote-droid-design.md`; its
 numbers: `data/rules/remote.toml` (`kjk rules`).

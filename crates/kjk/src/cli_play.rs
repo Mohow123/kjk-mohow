@@ -3,6 +3,8 @@
 
 use std::process::ExitCode;
 
+use sim::moves::Script;
+
 use crate::{by_hand, discover, installs, launch, persona, play, play_view};
 
 #[derive(clap::Args)]
@@ -24,6 +26,12 @@ pub(crate) struct PlayArgs {
     /// named script: `course`
     #[arg(long)]
     moves: Option<String>,
+    /// Splitscreen's further players: a script for each, as `--moves`
+    /// takes (an empty one stands still). Repeat it for a third and a fourth
+    /// player. On a module they play the party's companions. Their own
+    /// views are not drawn yet
+    #[arg(long, value_name = "SCRIPT", conflicts_with = "replay")]
+    split: Vec<String>,
     /// `third` (JA's camera), `first` (the player's own eyes; F1 turns
     /// between them), `side` to film the gait from 3 m, `arc` the same
     /// at a fixed height (a jump's arc), `flank` 3 m off the player's
@@ -351,6 +359,7 @@ pub(crate) fn run(
         body,
         head,
         moves,
+        split,
         camera,
         quirks,
         trace,
@@ -514,6 +523,17 @@ pub(crate) fn run(
     // character was made, the stage is an arena, `--class` is a droid, or
     // `@ROW` picked the weapon in hand.
     let kit = !arena && made.is_none() && kit_class(&class);
+    let others = match split.iter().map(|text| Script::parse(text)).collect() {
+        Ok(others) if split.len() < usize::from(sim::MAX_SEATS).min(4) => others,
+        Ok::<Vec<_>, _>(_) => {
+            eprintln!("--split: at most 3 further players");
+            return ExitCode::from(2);
+        }
+        Err(error) => {
+            eprintln!("--split: {error}");
+            return ExitCode::from(2);
+        }
+    };
     let options = play::Options {
         aim: aim.as_deref(),
         stage: &stage,
@@ -525,8 +545,12 @@ pub(crate) fn run(
         trace: trace.as_deref(),
         hostile: &hostile,
         allies: &ally,
-        seats: 1,
-        guests: sim::Guests::Avatars,
+        seats: 1 + others.len() as u8,
+        guests: if others.is_empty() {
+            sim::Guests::Avatars
+        } else {
+            crate::cli_host::guests_on(&stage)
+        },
         // The arena's own Jedi unless another class is asked for.
         sheet: match if arena {
             arena_sheet(&class)
@@ -593,6 +617,7 @@ pub(crate) fn run(
         || {
             play::load(&discover(), &options).map(|mut loaded| {
                 loaded.view.audit_log = audit_log;
+                loaded.sim.others = others;
                 loaded
             })
         },

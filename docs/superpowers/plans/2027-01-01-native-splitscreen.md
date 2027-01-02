@@ -194,7 +194,7 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 
 ### Phase 5. Two views
 
-1. Draw each player's view into its own image and put the two halves on the window.
+1. Draw each player's view into its own image and put the two halves on the window. Draw a black line between the halves, 4 pixels thick on a 1080p screen and scaled with the height of the window. Take its pixels from both halves equally, so that it covers no part of a view or a HUD. Leave it out while one view fills the screen. Four players get a line in both directions.
 2. Make the changes in the renderer table above, starting with the simplest version of each.
 3. Hide a character for the camera that is too close to it, but not for the other player's camera.
 4. Add a field of view setting for splitscreen. Each half of a 16:9 screen is 32:9. At today's vertical angle of about 65 degrees, the horizontal angle would be about 132 degrees. A vertical angle of 45 degrees gives about 112 degrees.
@@ -223,8 +223,9 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other. Use the same short fade at a handover that moves player 1's character, so that nobody sees it appear. A handover that moves nobody has no fade.
 6. Let either player skip a movie, and only the chooser skip conversation lines.
 7. Add the "Full-screen terminals" setting, on by default. It applies to both players. Build the terminal in one half after the full-screen terminal works. That player's view draws from the security camera for as long as the line lasts. The room the camera shows may be far from both characters, so it must be added to the visible rooms. The other player is not held.
+8. Build the conversation screen so that it draws into the area of one player or into the whole window. Its camera, its text and its replies take the size of that area and the player it belongs to, and nothing in it assumes one conversation at a time. The terminal in one half uses the same code. Keep a conversation in one half behind a developer setting, off by default. The simulation already runs separate conversations for two players at once (`OneScreen::Off`, the rules of online co-op), so later work only has to turn them on. Scenes that the game starts always take the whole window.
 
-**Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, a computer terminal with its security cameras, a cutscene started from a computer terminal, and a conversation that changes the area. With "Full-screen terminals" off, one player can use a terminal and watch its security cameras while the other fights.
+**Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, a computer terminal with its security cameras, a cutscene started from a computer terminal, and a conversation that changes the area. With "Full-screen terminals" off, one player can use a terminal and watch its security cameras while the other fights. With the developer setting on, each player can talk to a different character at the same time, each in their own half.
 
 ### Phase 8. Sound, joining and minigames
 
@@ -303,5 +304,8 @@ The first version that two people can try is the end of Phase 5. It has two play
 - The first release is for two players. Phases 1 to 7 must not assume exactly two, and Phase 10 adds three and four players (owner, 2027-01-01).
 - Everyone is moved to a conversation only for scenes that the game starts. When a player starts one by talking to someone, the other player stays where they are. Player 1's character is moved only when player 1 takes over from player 2 (owner, 2027-01-01).
 - A computer terminal takes the whole screen, with its security cameras and any cutscene that it starts. The player who used it chooses its replies (owner, 2027-01-01). This replaces the earlier decision to keep terminals in one half. A setting, on by default, can turn it off (owner, 2027-01-01).
+- A thin black line separates the halves, and it covers no part of a HUD. The owner asked to follow what other games do. Ready-made splitscreen kits for Unity and Unreal draw a thin line between the views. Players of Call of Duty: Black Ops III on PC reported that its bar hid the timer, so the line here has pixels of its own. Our sources did not describe the line of other big games (2027-01-01).
+- The halves do not merge when the two characters stand close together, as they do in Baldur's Gate 3 since its Patch 7. Each player here turns their own camera behind their character, and a merged view would take that away from one of them (2027-01-01).
+- The conversation screen can also draw in one half, so that later work can add separate conversations for two players at once. Every conversation still takes the whole screen by default (owner, 2027-01-02).
 - Menus leave the world running (owner, 2027-01-01).
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).

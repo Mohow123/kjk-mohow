@@ -1400,15 +1400,11 @@ impl Server {
     }
 
     /// Sends `blob` (a save as the host's game packs it) to every player
-    /// that has joined, except `except` (the host's own client): over each
+    /// that has joined, except those in `except` (the host's own clients): over each
     /// one's reliable channel, a part at a time when nothing else is in
     /// flight (`feed_copy`). The seats it goes to, and those left out with
     /// `MAX_QUEUED_COPIES` waiting.
-    pub fn save_copy(
-        &mut self,
-        blob: &[u8],
-        except: Option<Peer>,
-    ) -> Result<CopySent, CopyRefusal> {
+    pub fn save_copy(&mut self, blob: &[u8], except: &[Peer]) -> Result<CopySent, CopyRefusal> {
         if self.config.seats > 4 {
             return Ok(CopySent::default());
         }
@@ -1427,7 +1423,7 @@ impl Server {
         let blob: Arc<[u8]> = Arc::from(blob);
         let mut sent = CopySent::default();
         for slot in self.connections.iter_mut().flatten() {
-            if Some(slot.peer) == except || !slot.conn.joined {
+            if except.contains(&slot.peer) || !slot.conn.joined {
                 continue;
             }
             if slot.conn.copies.len() >= MAX_QUEUED_COPIES {
@@ -1548,10 +1544,15 @@ impl Server {
     /// The first seat for `peer` that no one occupies and no one's token
     /// keeps.
     ///
-    /// The host's own player (`in_process`) takes the first seat when it is
-    /// free, and else the seat a co-op lobby gave it (`host_seat`). So a
-    /// lobby whose main character's player left before the host's own
-    /// player connected still starts with the host on the first seat.
+    /// The host's own player (the first `in_process`) takes the first seat
+    /// when it is free, and else the seat a co-op lobby gave it
+    /// (`host_seat`). So a lobby whose main character's player left before
+    /// the host's own player connected still starts with the host on the
+    /// first seat.
+    ///
+    /// Every further player in this process (splitscreen) takes the seat of
+    /// its place among them when it is free, and else the first free one. It
+    /// never takes the host's own seat before the host's player has it.
     ///
     /// Until the players in this process have connected, their seats are
     /// kept from others: the first seats, one for each of them, and the
@@ -1566,9 +1567,18 @@ impl Server {
                 && !(self.reserved.iter()).any(|reserved| usize::from(reserved.seat.0) == index)
         };
         let all = 0..self.seats.len();
-        if self.in_process.contains(&peer) {
+        let place = self.in_process.iter().position(|own| *own == peer);
+        if place == Some(0) {
             let own = [0, usize::from(self.host_seat)];
             return own.into_iter().chain(all).find(|&index| free(index));
+        }
+        if let Some(place) = place {
+            let host_here =
+                (self.in_process.first()).is_some_and(|host| self.peer_to_slot.contains_key(host));
+            let hosts = [0, usize::from(self.host_seat)];
+            return std::iter::once(place)
+                .chain(all)
+                .find(|index| free(*index) && (host_here || !hosts.contains(index)));
         }
         let waiting = (self.in_process.iter()).any(|own| !self.peer_to_slot.contains_key(own));
         let kept = |index: usize| {
@@ -1595,8 +1605,8 @@ impl Server {
         {
             return;
         }
-        let Some((peer, from)) = (self.in_process.iter())
-            .find_map(|own| Some((*own, self.connection(*own)?.seat)))
+        let Some((peer, from)) = (self.in_process.first())
+            .and_then(|own| Some((*own, self.connection(*own)?.seat)))
             .filter(|(_, seat)| *seat != Seat(0))
         else {
             return;
@@ -2639,15 +2649,15 @@ impl Server {
     /// under lock. Cache hits are enqueued directly; cache misses and
     /// keyframes return `Some(EncodeJob)`.
     pub fn poll_encode_job(&mut self, now: NetTime) -> Option<EncodeJob> {
-        self.poll_encode_job_excluding(now, None)
+        self.poll_encode_job_excluding(now, &[])
     }
 
-    /// Like `poll_encode_job`, skipping `exclude` (e.g. an in-process
-    /// loopback client driven on the game thread).
+    /// Like `poll_encode_job`, skipping the peers in `exclude` (the
+    /// in-process loopback clients driven on the game thread).
     pub fn poll_encode_job_excluding(
         &mut self,
         now: NetTime,
-        exclude: Option<Peer>,
+        exclude: &[Peer],
     ) -> Option<EncodeJob> {
         let len = self.connections.len();
         for turn in 0..len {
@@ -2656,13 +2666,13 @@ impl Server {
                 continue;
             };
             flush_paced(&mut slot.conn, now);
-            if Some(slot.peer) != exclude
+            if !exclude.contains(&slot.peer)
                 && let Some(job) = self.encode_job(now, idx, false)
             {
                 return Some(EncodeJob(Work::Classic(Box::new(job))));
             }
         }
-        self.cells_job(now, |peer| Some(peer) != exclude)
+        self.cells_job(now, |peer| !exclude.contains(&peer))
             .map(|job| EncodeJob(Work::Cells(job)))
     }
 
@@ -2833,16 +2843,16 @@ impl Server {
 
     /// The next datagram to send at `now`. Call until `None`.
     pub fn poll_transmit(&mut self, now: NetTime) -> Option<(Peer, Vec<u8>)> {
-        self.poll_transmit_inner(now, None, true)
+        self.poll_transmit_inner(now, &[], true)
     }
 
-    /// Drains ready datagrams at `now` for peers other than `exclude`
+    /// Drains ready datagrams at `now` for peers not in `exclude`
     /// without encoding uncached snapshots under lock (`poll_encode_job` +
     /// `finish_encode` handle snapshot encoding off-lock).
     pub fn poll_transmit_prepared(
         &mut self,
         now: NetTime,
-        exclude: Option<Peer>,
+        exclude: &[Peer],
     ) -> Option<(Peer, Vec<u8>)> {
         self.poll_transmit_inner(now, exclude, false)
     }
@@ -2862,24 +2872,15 @@ impl Server {
     fn poll_transmit_inner(
         &mut self,
         now: NetTime,
-        exclude: Option<Peer>,
+        exclude: &[Peer],
         sync_encode: bool,
     ) -> Option<(Peer, Vec<u8>)> {
-        match exclude {
-            None => {
-                if let Some(out) = self.outbox.pop_front() {
-                    return Some(out);
-                }
-            }
-            Some(skip) => {
-                if let Some(at) = self.outbox.iter().position(|(peer, _)| *peer != skip) {
-                    return self.outbox.remove(at);
-                }
-            }
+        if let Some(at) = (self.outbox.iter()).position(|(peer, _)| !exclude.contains(peer)) {
+            return self.outbox.remove(at);
         }
         self.expire(now);
         if sync_encode {
-            self.send_cells(now, |peer| Some(peer) != exclude);
+            self.send_cells(now, |peer| !exclude.contains(&peer));
         }
         let len = self.connections.len();
         for turn in 0..len {
@@ -2887,7 +2888,7 @@ impl Server {
             let Some(peer) = self.connections[idx].as_ref().map(|slot| slot.peer) else {
                 continue;
             };
-            if Some(peer) == exclude {
+            if exclude.contains(&peer) {
                 continue;
             }
             if let Some(bytes) = self.transmit_slot(now, idx, sync_encode) {
@@ -3025,6 +3026,12 @@ impl Server {
         if let Some(connection) = self.connection_mut(peer) {
             connection.link.set_in_process();
         }
+    }
+
+    /// `peer`, a further player in this process, left: its seat is no longer
+    /// kept from other players (`free_seat`).
+    pub fn out_of_process(&mut self, peer: Peer) {
+        self.in_process.retain(|own| *own != peer);
     }
 
     /// The peers in this process get a snapshot every `every` ticks (at

@@ -702,7 +702,7 @@ impl CoopSession {
 
     /// Sends a checkpoint save copy to Seat 1 over the reliable channel.
     pub(crate) fn send_save_copy(&mut self, bytes: &[u8]) {
-        if let Ok(sent) = self.server.save_copy(bytes, None)
+        if let Ok(sent) = self.server.save_copy(bytes, &[])
             && !sent.to.is_empty()
         {
             self.save_copies_sent += 1;

@@ -146,7 +146,7 @@ fn parse_guests(text: &str) -> Result<sim::Guests, String> {
 
 /// What guests play on `stage` unless told: the party's companions in a
 /// module, a player each on the course, the duel floor and the ring.
-fn guests_on(stage: &str) -> sim::Guests {
+pub(crate) fn guests_on(stage: &str) -> sim::Guests {
     match stage {
         "course" | "duel" | "ring" => sim::Guests::Avatars,
         _ => sim::Guests::Companions,

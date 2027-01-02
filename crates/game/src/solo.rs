@@ -17,6 +17,11 @@
 //! client predicts nothing (`Client::frame_to`): the tick it would predict
 //! is stepped by the host in the same frame.
 //!
+//! **Several players here** (splitscreen): each further player on this
+//! machine is a `Local` of its own, a client with its own loopback to the
+//! same server, and so a seat of its own (`add_player`). The first `Local`
+//! is the host's own player, who is always there.
+//!
 //! **Installs** take the D13 flow in-process: `installing` when a module
 //! starts to load, `installed` when the host committed it (the client
 //! commits the same plan's level itself, checks the announced state, and
@@ -79,7 +84,9 @@ const CHECKED_EVERY: u8 = 32;
 /// loopback at once, the rest waits for the socket.
 pub struct Hosted {
     server: Server,
-    host_end: Loopback,
+    /// The server's end of each local player's loopback, the host's own
+    /// first (`Solo::locals`, in the same order).
+    host_ends: Vec<Loopback>,
     waiting: VecDeque<(Peer, Vec<u8>)>,
     /// Players' actions held back while a break holds, for the tick that ends it.
     after_break: Vec<(Seat, Action)>,
@@ -151,8 +158,8 @@ impl Hosted {
     fn route(&mut self, now: NetTime) -> bool {
         let mut moved = false;
         while let Some((to, bytes)) = self.server.poll_transmit(now) {
-            if to == self.host_end.remote() {
-                self.host_end.send(to, &bytes);
+            if let Some(end) = self.host_ends.iter_mut().find(|end| end.remote() == to) {
+                end.send(to, &bytes);
             } else {
                 self.waiting.push_back((to, bytes));
             }
@@ -161,16 +168,22 @@ impl Hosted {
         moved
     }
 
-    /// Moves only what the server has for the host's own loopback client,
-    /// leaving remote peers' encoding and transmission to `NetThread`.
+    /// Moves only what the server has for the loopback clients, leaving remote peers' encoding and transmission to `NetThread`.
     fn route_local(&mut self, now: NetTime) -> bool {
-        let target = self.host_end.remote();
         let mut moved = false;
-        while let Some(bytes) = self.server.poll_transmit_for(now, target) {
-            self.host_end.send(target, &bytes);
-            moved = true;
+        for end in &mut self.host_ends {
+            let target = end.remote();
+            while let Some(bytes) = self.server.poll_transmit_for(now, target) {
+                end.send(target, &bytes);
+                moved = true;
+            }
         }
         moved
+    }
+
+    /// The local players' addresses.
+    fn local_peers(&self) -> Vec<Peer> {
+        self.host_ends.iter().map(Loopback::remote).collect()
     }
 
     pub(crate) fn server(&self) -> &Server {
@@ -211,8 +224,7 @@ impl Endpoint for Hosted {
         if let Some(out) = self.waiting.pop_front() {
             return Some(out);
         }
-        self.server
-            .poll_transmit_prepared(now, Some(self.host_end.remote()))
+        self.server.poll_transmit_prepared(now, &self.local_peers())
     }
 
     fn next_deadline(&self) -> Option<NetTime> {
@@ -225,7 +237,7 @@ impl Endpoint for Hosted {
 
     fn poll_encode_job(&mut self, now: NetTime) -> Option<EncodeJob> {
         self.server
-            .poll_encode_job_excluding(now, Some(self.host_end.remote()))
+            .poll_encode_job_excluding(now, &self.local_peers())
     }
 
     fn finish_encode(&mut self, now: NetTime, done: EncodedJob) {
@@ -237,13 +249,11 @@ impl Endpoint for Hosted {
     }
 }
 
-/// The host's server, its own client, and the loopback between them.
-pub struct Solo {
-    hosted: Shared<Hosted>,
+/// A player on this machine: its client, and its end of the loopback to
+/// the host's server.
+struct Local {
     client: Client,
-    client_end: Loopback,
-    /// The level the client builds when asked (the host's own).
-    level: Level,
+    end: Loopback,
     /// The host committed an install whose level its own client was not
     /// given yet. The client gets it once it has heard of the install. A
     /// large install message, such as a whole snapshot after a hold, can
@@ -252,6 +262,39 @@ pub struct Solo {
     /// The angles of the last command made: a seat with nothing to press
     /// keeps looking there.
     angles: [i16; 3],
+    /// What the host told this player, not yet shown.
+    told: Told,
+}
+
+/// What the host told a player since it was last asked (`Solo::told`).
+#[derive(Default)]
+pub struct Told {
+    /// What became of its actions.
+    pub notices: Vec<String>,
+    pub screens: Vec<sim::notice::Screen>,
+    pub sounds: Vec<sim::notice::Sound>,
+    /// The mines that went off.
+    pub explosions: Vec<sim::notice::Explosion>,
+    pub mod_notices: Vec<crate::view_mods::ModNoticeBatch>,
+}
+
+/// What a further player on this machine joins with (`Solo::add_player`).
+struct Joining {
+    credentials: Credentials,
+    join_key: Option<JoinKey>,
+    rules: Arc<rules::RuleBook>,
+    /// The number of the last player's loopback and handshake.
+    last: u32,
+}
+
+/// The host's server and the players on this machine.
+pub struct Solo {
+    hosted: Shared<Hosted>,
+    /// The players on this machine, the host's own first. Never empty.
+    locals: Vec<Local>,
+    joining: Joining,
+    /// The level the clients build when asked (the host's own).
+    level: Level,
     /// When hosting: the net thread with the socket players join over, its
     /// address, and the stepped hashes' log.
     net: Option<NetThread>,
@@ -262,12 +305,6 @@ pub struct Solo {
     /// the world resumed without a player still loading.
     feel: Feel,
     late_resumes: u64,
-    /// What the host told this player of its actions, not yet shown.
-    notices: Vec<String>,
-    screens: Vec<sim::notice::Screen>,
-    sounds: Vec<sim::notice::Sound>,
-    explosions: Vec<sim::notice::Explosion>,
-    mod_notices: Vec<crate::view_mods::ModNoticeBatch>,
     /// The socket's receive buffer, as the OS gave it.
     recv_buffer: Option<usize>,
 }
@@ -346,7 +383,7 @@ impl OpenNet {
         let relay_room_alive = socket.inner().relay_room_alive();
         let hosted = Arc::new(Mutex::new(Hosted {
             server,
-            host_end,
+            host_ends: vec![host_end],
             waiting: VecDeque::new(),
             after_break: Vec::new(),
             pause_actions: Vec::new(),
@@ -537,6 +574,107 @@ pub fn random_key() -> [u8; 32] {
     key
 }
 
+impl Local {
+    /// A player on this machine starts to join the host at the other end of
+    /// `end`.
+    fn join(joining: &Joining, end: Loopback, now: NetTime) -> Result<Local, String> {
+        let mut client = Client::connect(
+            joining.credentials.clone(),
+            end.remote(),
+            u64::from(joining.last),
+            now,
+            ClientConfig {
+                link: Config::loopback(),
+                audit: false,
+                key: joining.join_key,
+                rebuild_beside: true,
+                rules: joining.rules.clone(),
+                ..ClientConfig::default()
+            },
+        )
+        .map_err(|error| format!("the local client: {error}"))?;
+        client.in_process();
+        Ok(Local {
+            client,
+            end,
+            level_owed: false,
+            angles: [0; 3],
+            told: Told::default(),
+        })
+    }
+
+    /// Joined, loaded, and no install stopping it.
+    fn playing(&self) -> bool {
+        self.client.next_tick().is_some() && self.client.running()
+    }
+
+    /// Takes what the host sent, gives the client the host's `level` when it
+    /// asks for it, and keeps what the player is told. Whether anything
+    /// happened.
+    fn receive(&mut self, now: NetTime, level: &Level) -> bool {
+        let mut moved = false;
+        while let Some(datagram) = self.end.recv_at(now) {
+            (self.client).receive(datagram.at, datagram.from, &datagram.bytes);
+            moved = true;
+        }
+        let told = &mut self.told;
+        while let Some(event) = self.client.poll_event() {
+            match event {
+                ClientEvent::NeedLevel(_) => {
+                    self.client.provide_level(now, Ok(level.clone()));
+                    moved = true;
+                }
+                // A further player who left on its own.
+                ClientEvent::Ended(net::handshake::Refusal::Left) => {
+                    bevy::log::info!(target: "net", "a local player left");
+                }
+                ClientEvent::Ended(why) => {
+                    bevy::log::error!(target: "net", "the local client left: {why}");
+                }
+                ClientEvent::Welcome(welcome) => {
+                    (told.mod_notices).retain(|batch| batch.epoch == welcome.epoch);
+                }
+                ClientEvent::Installed { epoch, .. } => {
+                    told.mod_notices.retain(|batch| batch.epoch == epoch);
+                }
+                ClientEvent::Notice(text) => told.notices.push(text),
+                ClientEvent::Screen(screen) => told.screens.push(screen),
+                ClientEvent::Sound(sound) => told.sounds.push(sound),
+                ClientEvent::Explosion(explosion) => told.explosions.push(explosion),
+                ClientEvent::ModNotices {
+                    tick,
+                    epoch,
+                    notices,
+                } => (told.mod_notices).push(crate::view_mods::ModNoticeBatch {
+                    tick,
+                    epoch,
+                    notices,
+                }),
+                _ => {}
+            }
+        }
+        if self.level_owed && self.client.awaits_level() {
+            self.level_owed = false;
+            self.client.provide_level(now, Ok(level.clone()));
+            moved = true;
+        }
+        moved
+    }
+
+    /// The player's seat and how its client's checks went, for dumps.
+    fn facts(&self) -> serde_json::Value {
+        let stats = self.client.stats();
+        serde_json::json!({
+            "seat": self.client.seat().map(|seat| seat.0),
+            "playing": self.playing(),
+            "rebuilt": stats.rebuilt,
+            "check_failures": stats.check_failures,
+            "installs_agreed": stats.installs_agreed,
+            "installs_differed": stats.installs_differed,
+        })
+    }
+}
+
 impl Solo {
     /// A session for a world in `level` whose start is `start`, joined by
     /// its own client (which plays from the next `pump`), and listening
@@ -664,7 +802,7 @@ impl Solo {
                 let recv_buffer = (socket.as_ref()).and_then(|socket| socket.inner().recv_buffer());
                 let hosted = Arc::new(Mutex::new(Hosted {
                     server,
-                    host_end,
+                    host_ends: vec![host_end],
                     waiting: VecDeque::new(),
                     after_break: Vec::new(),
                     pause_actions,
@@ -684,7 +822,7 @@ impl Solo {
             .then(|| std::fs::File::create(folder.join("hashes.txt")).ok())
             .flatten()
             .map(std::io::BufWriter::new);
-        let server_peer = {
+        {
             let mut shared = lock(&hosted);
             shared.server.set_in_process_every(CHECKED_EVERY);
             shared
@@ -701,44 +839,78 @@ impl Solo {
                     start.hash()
                 );
             }
-            shared.host_end.local()
-        };
-        let mut client = Client::connect(
+        }
+        let joining = Joining {
             credentials,
-            server_peer,
-            1,
-            NetTime(0),
-            ClientConfig {
-                link: Config::loopback(),
-                audit: false,
-                key: join_key,
-                rebuild_beside: true,
-                rules,
-                ..ClientConfig::default()
-            },
-        )
-        .map_err(|error| format!("the local client: {error}"))?;
-        client.in_process();
+            join_key,
+            rules,
+            last: 1,
+        };
+        let own = Local::join(&joining, client_end, NetTime(0))?;
         Ok(Solo {
             hosted,
-            client,
-            client_end,
+            locals: vec![own],
+            joining,
             level: level.clone(),
-            level_owed: false,
-            angles: [0; 3],
             net,
             address,
             hashes,
             players: BTreeMap::new(),
             feel: Feel::default(),
             late_resumes: 0,
-            notices: Vec::new(),
-            screens: Vec::new(),
-            sounds: Vec::new(),
-            explosions: Vec::new(),
-            mod_notices: Vec::new(),
             recv_buffer,
         })
+    }
+
+    /// A further player on this machine joins: its place among the local
+    /// players (1 and up). It plays once the next pumps have moved its
+    /// handshake, in the seat of its place when that is free
+    /// (`Server::free_seat`). Nothing happens, and it is `None`, when every
+    /// seat is taken.
+    pub fn add_player(&mut self) -> Result<Option<usize>, String> {
+        let number = self.joining.last + 1;
+        let (host_end, client_end) = Loopback::pair_of(number, clock());
+        {
+            let mut hosted = lock(&self.hosted);
+            let seats = (0..hosted.server.seats()).map(Seat);
+            if seats.filter(|seat| !hosted.server.occupied(*seat)).count() == 0 {
+                return Ok(None);
+            }
+            hosted.server.in_process(host_end.remote());
+            hosted.host_ends.push(host_end);
+        }
+        self.joining.last = number;
+        let now = self.now();
+        self.locals
+            .push(Local::join(&self.joining, client_end, now)?);
+        self.pump();
+        self.wake();
+        Ok(Some(self.locals.len() - 1))
+    }
+
+    /// The further local player `at` leaves: its seat is free at once, and
+    /// the party member it played goes back to the game's own mind. The
+    /// players after it move one place up. The host's own player (0) never
+    /// leaves this way.
+    pub fn remove_player(&mut self, at: usize) {
+        if at == 0 || at >= self.locals.len() {
+            return;
+        }
+        let now = self.now();
+        (self.locals[at].client).leave(now, net::handshake::Refusal::Left);
+        self.pump();
+        self.locals.remove(at);
+        {
+            let mut hosted = lock(&self.hosted);
+            let end = hosted.host_ends.remove(at);
+            hosted.server.out_of_process(end.remote());
+        }
+        self.wake();
+    }
+
+    /// How many players are on this machine, the host's own among them.
+    pub fn players_here(&self) -> usize {
+        self.locals.len()
     }
 
     /// Wakes the net thread (if hosting) so newly queued outbound packets
@@ -776,9 +948,11 @@ impl Solo {
         let hosting = self.net.is_some();
         for round in 0..PUMP_ROUNDS {
             let mut moved = false;
-            while let Some((to, bytes)) = self.client.poll_transmit(now) {
-                self.client_end.send(to, &bytes);
-                moved = true;
+            for local in &mut self.locals {
+                while let Some((to, bytes)) = local.client.poll_transmit(now) {
+                    local.end.send(to, &bytes);
+                    moved = true;
+                }
             }
             let mut reseat_to = None;
             {
@@ -791,11 +965,14 @@ impl Solo {
                 } else {
                     hosted.route(now)
                 };
-                while let Some(datagram) = hosted.host_end.recv_at(now) {
-                    hosted
-                        .server
-                        .receive(datagram.at, datagram.from, &datagram.bytes);
-                    moved = true;
+                let Hosted {
+                    server, host_ends, ..
+                } = &mut *hosted;
+                for end in host_ends {
+                    while let Some(datagram) = end.recv_at(now) {
+                        server.receive(datagram.at, datagram.from, &datagram.bytes);
+                        moved = true;
+                    }
                 }
                 while let Some(event) = hosted.server.poll_event() {
                     match event {
@@ -808,7 +985,7 @@ impl Solo {
                         // The host's own player took the first seat, which its
                         // player left: its client follows at once.
                         ServerEvent::Moved { peer, from, to }
-                            if peer == hosted.host_end.remote() =>
+                            if peer == hosted.host_ends[0].remote() =>
                         {
                             bevy::log::info!(target: "net", ?from, ?to, "the host plays the main character");
                             reseat_to = Some(to);
@@ -853,49 +1030,10 @@ impl Solo {
                 }
             }
             if let Some(to) = reseat_to {
-                self.client.reseat(to);
+                self.locals[0].client.reseat(to);
             }
-            while let Some(datagram) = self.client_end.recv_at(now) {
-                self.client
-                    .receive(datagram.at, datagram.from, &datagram.bytes);
-                moved = true;
-            }
-            while let Some(event) = self.client.poll_event() {
-                match event {
-                    ClientEvent::NeedLevel(_) => {
-                        self.client.provide_level(now, Ok(self.level.clone()));
-                        moved = true;
-                    }
-                    ClientEvent::Ended(why) => {
-                        bevy::log::error!(target: "net", "the local client left: {why}");
-                    }
-                    ClientEvent::Welcome(welcome) => {
-                        self.mod_notices
-                            .retain(|batch| batch.epoch == welcome.epoch);
-                    }
-                    ClientEvent::Installed { epoch, .. } => {
-                        self.mod_notices.retain(|batch| batch.epoch == epoch);
-                    }
-                    ClientEvent::Notice(text) => self.notices.push(text),
-                    ClientEvent::Screen(screen) => self.screens.push(screen),
-                    ClientEvent::Sound(sound) => self.sounds.push(sound),
-                    ClientEvent::Explosion(explosion) => self.explosions.push(explosion),
-                    ClientEvent::ModNotices {
-                        tick,
-                        epoch,
-                        notices,
-                    } => self.mod_notices.push(crate::view_mods::ModNoticeBatch {
-                        tick,
-                        epoch,
-                        notices,
-                    }),
-                    _ => {}
-                }
-            }
-            if self.level_owed && self.client.awaits_level() {
-                self.level_owed = false;
-                self.client.provide_level(now, Ok(self.level.clone()));
-                moved = true;
+            for local in &mut self.locals {
+                moved |= local.receive(now, &self.level);
             }
             if !moved {
                 break;
@@ -906,7 +1044,12 @@ impl Solo {
     /// Whether the client plays (joined, loaded, no install stopping it):
     /// the host may step.
     pub fn playing(&self) -> bool {
-        self.client.next_tick().is_some() && self.client.running()
+        self.locals[0].playing()
+    }
+
+    /// Whether the local player `at` plays too.
+    pub fn plays_here(&self, at: usize) -> bool {
+        self.locals.get(at).is_some_and(Local::playing)
     }
 
     /// The world holds (a movie up, a break) or goes on: the players stop
@@ -951,17 +1094,25 @@ impl Solo {
     /// looking where it looked and presses nothing), predicts the tick and
     /// sends it to the host.
     pub fn command(&mut self, tick: u64, command: Option<Command>) {
+        self.command_of(0, tick, command);
+        self.pump();
+    }
+
+    /// The local player `at` makes `command` its command for `tick`, as
+    /// `command` does for the host's own. It is sent with the next pump, so
+    /// the further players' commands come before the host's own (`command`).
+    pub fn command_of(&mut self, at: usize, tick: u64, command: Option<Command>) {
+        let now = self.now();
+        let Some(local) = self.locals.get_mut(at) else {
+            return;
+        };
         let command = command.unwrap_or(Command {
-            angles: self.angles,
+            angles: local.angles,
             ..Command::default()
         });
-        self.angles = command.angles;
-        let now = self.now();
-        {
-            let _span = bevy::log::info_span!("net.predict").entered();
-            let _ = self.client.frame_to(now, tick, command);
-        }
-        self.pump();
+        local.angles = command.angles;
+        let _span = bevy::log::info_span!("net.predict").entered();
+        let _ = local.client.frame_to(now, tick, command);
     }
 
     /// The commands the server has for `tick`, by seat, with the players'
@@ -994,8 +1145,15 @@ impl Solo {
 
     /// This player's action, to the host as any player's goes.
     pub fn act(&mut self, action: Action) {
-        self.client.act(action);
-        self.pump();
+        self.act_of(0, action);
+    }
+
+    /// The local player `at`'s action, to the host as any player's goes.
+    pub fn act_of(&mut self, at: usize, action: Action) {
+        if let Some(local) = self.locals.get_mut(at) {
+            local.client.act(action);
+            self.pump();
+        }
     }
 
     /// Tells `seat`'s player what became of its action without pumping.
@@ -1059,16 +1217,16 @@ impl Solo {
         self.wake();
     }
 
-    /// Sends a save copy (`saves::copies::pack`) to every player but this
-    /// one (I30 P17); the seats it goes to, and those left out.
+    /// Sends a save copy (`saves::copies::pack`) to every player but those
+    /// on this machine (I30 P17); the seats it goes to, and those left out.
     pub fn save_copy(
         &mut self,
         copy: &[u8],
     ) -> Result<net::session::CopySent, net::session::CopyRefusal> {
         let sent = {
             let mut hosted = lock(&self.hosted);
-            let own = hosted.host_end.remote();
-            hosted.server.save_copy(copy, Some(own))
+            let own = hosted.local_peers();
+            hosted.server.save_copy(copy, &own)
         };
         self.pump();
         self.wake();
@@ -1080,29 +1238,36 @@ impl Solo {
         lock(&self.hosted).server.name().to_string()
     }
 
-    /// What the host told this player since the last call.
+    /// What the host told the local player `at` since it was last taken, for
+    /// the caller to take from. Empty when there is no such player.
+    pub fn take_told(&mut self, at: usize) -> Told {
+        (self.locals.get_mut(at))
+            .map_or_else(Told::default, |local| std::mem::take(&mut local.told))
+    }
+
+    /// What the host told its own player since the last call.
     pub fn take_notices(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.notices)
+        std::mem::take(&mut self.locals[0].told.notices)
     }
 
-    /// The screens the host opened for this player since the last call.
+    /// The screens the host opened for its own player since the last call.
     pub fn take_screens(&mut self) -> Vec<sim::notice::Screen> {
-        std::mem::take(&mut self.screens)
+        std::mem::take(&mut self.locals[0].told.screens)
     }
 
-    /// The sounds the host played for this player since the last call.
+    /// The sounds the host played for its own player since the last call.
     pub fn take_sounds(&mut self) -> Vec<sim::notice::Sound> {
-        std::mem::take(&mut self.sounds)
+        std::mem::take(&mut self.locals[0].told.sounds)
     }
 
-    /// The mines that went off for this player since the last call.
+    /// The mines that went off for its own player since the last call.
     pub fn take_explosions(&mut self) -> Vec<sim::notice::Explosion> {
-        std::mem::take(&mut self.explosions)
+        std::mem::take(&mut self.locals[0].told.explosions)
     }
 
-    /// Discrete mod notice batches delivered for this player since the last call.
+    /// Discrete mod notice batches for the host's own player since the last call.
     pub fn take_mod_notices(&mut self) -> Vec<crate::view_mods::ModNoticeBatch> {
-        std::mem::take(&mut self.mod_notices)
+        std::mem::take(&mut self.locals[0].told.mod_notices)
     }
 
     /// The host server's current install epoch.
@@ -1110,9 +1275,14 @@ impl Solo {
         lock(&self.hosted).server.epoch()
     }
 
-    /// The seat this machine's own player sits in, once welcomed.
+    /// The seat the host's own player sits in, once welcomed.
     pub fn seat(&self) -> Option<Seat> {
-        self.client.seat()
+        self.seat_of(0)
+    }
+
+    /// The seat the local player `at` sits in, once welcomed.
+    pub fn seat_of(&self, at: usize) -> Option<Seat> {
+        self.locals.get(at)?.client.seat()
     }
 
     /// Whether a client occupies `seat` (the rest are the host's to drive).
@@ -1232,6 +1402,13 @@ impl Solo {
         self.net.is_some()
     }
 
+    /// Whether others play this game too or can join it: over the network
+    /// (`hosting`), or on this machine. One player's menu then never stops
+    /// the world for the rest.
+    pub fn shared(&self) -> bool {
+        self.hosting() || self.locals.len() > 1
+    }
+
     /// Whether a frame can be made of `tick` (`Server::sends_on`).
     pub fn sends_on(&self, tick: u64) -> bool {
         lock(&self.hosted).server.sends_on(tick)
@@ -1250,7 +1427,7 @@ impl Solo {
     /// A module starts to load: the client stops with the host. Actions
     /// held for a break's end name the old module's objects: dropped.
     pub fn installing(&mut self, request: &session::Request) {
-        self.level_owed = false;
+        self.owe_level(false);
         {
             let mut hosted = lock(&self.hosted);
             hosted.after_break.clear();
@@ -1292,11 +1469,18 @@ impl Solo {
             }
         }
         self.log_hash(after);
-        self.level_owed = true;
+        self.owe_level(true);
         self.pump();
         // Loaded here; `pump` resumes once the other players are too.
         self.pump();
         self.wake();
+    }
+
+    /// Whether the local players wait for the installed level (`installed`).
+    fn owe_level(&mut self, owed: bool) {
+        for local in &mut self.locals {
+            local.level_owed = owed;
+        }
     }
 
     /// Writes a stepped snapshot's epoch, tick and hash, when hosting.
@@ -1391,7 +1575,7 @@ impl Solo {
 
     /// The module's plan failed: the world goes on where it stopped.
     pub fn abandon(&mut self) {
-        self.level_owed = false;
+        self.owe_level(false);
         let now = self.now();
         lock(&self.hosted).server.abandon_install(now);
         self.pump();
@@ -1400,10 +1584,12 @@ impl Solo {
 
     /// What the session did, for dumps.
     pub fn facts(&mut self) -> serde_json::Value {
-        self.client.settle();
+        for local in &mut self.locals {
+            local.client.settle();
+        }
         self.note_players();
-        let stats = self.client.stats();
-        let link = self.client.link_stats();
+        let client = &self.locals[0].client;
+        let (stats, link) = (client.stats(), client.link_stats());
         serde_json::json!({
             "path": "loopback",
             "playing": self.playing(),
@@ -1429,6 +1615,7 @@ impl Solo {
             "listening": self.address().map(|address| address.to_string()),
             "recv_buffer": self.recv_buffer,
             "players": self.player_rows(),
+            "here": self.locals.iter().map(Local::facts).collect::<Vec<_>>(),
         })
     }
 
@@ -1506,6 +1693,7 @@ pub fn reload_probes() -> sim::probe::Checks {
         ("installs_resume_at_once", installs_resume_at_once()),
         ("break_limits_actions", break_limits_actions()),
         ("break_keeps_device_uses", break_keeps_device_uses()),
+        ("second_player_here", second_player_here()),
     ]
 }
 
@@ -1526,9 +1714,18 @@ impl Alone {
 
     /// The client plays, 10 ticks in.
     fn new() -> Result<Alone, String> {
+        Alone::with_seats(1)
+    }
+
+    /// `new`, in a world with `seats` seats.
+    fn with_seats(seats: u8) -> Result<Alone, String> {
         let arena = Level::arena();
-        let mut world = sim::SimWorld::new(sim::WorldConfig::one_seat(), arena.clone())
-            .map_err(|error| error.to_string())?;
+        let config = sim::WorldConfig {
+            seats,
+            ..sim::WorldConfig::one_seat()
+        };
+        let mut world =
+            sim::SimWorld::new(config, arena.clone()).map_err(|error| error.to_string())?;
         let solo = Solo::new(
             &arena,
             LevelRequest::Stage(arena.id()),
@@ -1547,13 +1744,14 @@ impl Alone {
         Ok(alone)
     }
 
-    fn request(&self) -> session::Request {
+    fn request(&mut self) -> session::Request {
+        let seats = self.world.snapshot().seats();
         session::Request {
             game: "kjk".into(),
             module: sim::determinism::GROUND.into(),
             arrival: None,
-            seats: 1,
-            players: 1,
+            seats,
+            players: seats,
             collision: session::collision(),
         }
     }
@@ -1756,7 +1954,7 @@ fn reload_message_late() -> Result<String, String> {
     let solo = &mut alone.solo;
     solo.hold(true);
     solo.pump();
-    solo.level_owed = false;
+    solo.owe_level(false);
     let now = solo.now();
     let late: Vec<net::Datagram> = {
         let mut hosted = lock(&solo.hosted);
@@ -1769,11 +1967,11 @@ fn reload_message_late() -> Result<String, String> {
         });
         hosted.route(now);
         drop(hosted);
-        std::iter::from_fn(|| solo.client_end.recv_at(now)).collect()
+        std::iter::from_fn(|| solo.locals[0].end.recv_at(now)).collect()
     };
     alone.install(false)?;
     for datagram in &late {
-        (alone.solo.client).receive(datagram.at, datagram.from, &datagram.bytes);
+        (alone.solo.locals[0].client).receive(datagram.at, datagram.from, &datagram.bytes);
     }
     let pumps = alone.run(0);
     sim::probe::check(
@@ -1781,6 +1979,128 @@ fn reload_message_late() -> Result<String, String> {
         format!(
             "{} datagrams of the install held back; the client played again after {pumps:?} pumps",
             late.len()
+        ),
+    )
+}
+
+/// A second player on this machine (`Solo::add_player`), from joining to
+/// coming back:
+/// - It takes the second seat, and a third player finds none.
+/// - Its commands and actions reach the host under its seat, and the host's
+///   own player's under the first, on the tick they were made for.
+/// - It follows an area change and a save loaded in place.
+/// - When it leaves, its seat is free and the host's player plays on. A
+///   player who joins again gets the same seat.
+#[cfg(feature = "probes")]
+fn second_player_here() -> Result<String, String> {
+    const TICKS: u64 = 40;
+    let walks = |forward| Command {
+        forward,
+        ..Command::default()
+    };
+    let mut both = Alone::with_seats(2)?;
+    /// Both players walk, the host's own forward and the second back: how
+    /// many ticks the host had both commands on.
+    fn walk(both: &mut Alone, walks: impl Fn(i8) -> Command) -> u64 {
+        let rate = TickRate::default();
+        let mut heard = 0;
+        for _ in 0..TICKS {
+            let tick = both.world.snapshot().tick + 1;
+            both.solo.command_of(1, tick, Some(walks(-127)));
+            both.solo.command(tick, Some(walks(127)));
+            let input = both.solo.commands_for(tick, &Break::default());
+            let of = |seat| input.get(Seat(seat)).map(|command| command.forward);
+            heard += u64::from(of(0) == Some(127) && of(1) == Some(-127));
+            let why = sim::StepReason::Authority;
+            let stepped = sim::step(&mut both.world, tick, &input, rate.msec(tick), why);
+            both.solo.stepped(&input, &Arc::new(stepped));
+            both.solo.pump();
+        }
+        heard
+    }
+    /// Pumps until the second player plays too.
+    fn joined(both: &mut Alone) -> Result<(), String> {
+        for _ in 0..Alone::PUMPS {
+            both.run(1).ok_or("the host's player stopped")?;
+            if both.solo.plays_here(1) {
+                return Ok(());
+            }
+        }
+        Err("the second player never played".into())
+    }
+    let second = both.solo.add_player()?;
+    joined(&mut both)?;
+    let seats = [both.solo.seat_of(0), both.solo.seat_of(1)];
+    let third = both.solo.add_player()?;
+    let before = both.world.snapshot();
+    let heard = walk(&mut both, walks);
+    let after = both.world.snapshot();
+    let moved = [0, 1].map(|seat| {
+        let x = |of: &Snapshot| of.own(Seat(seat)).map_or(0.0, |own| own.position[0]);
+        x(&after) - x(&before)
+    });
+    both.solo.act_of(1, Action::Resume);
+    both.solo.act(Action::Resume);
+    let acted: Vec<Seat> = (both.solo.commands_for(after.tick + 1, &Break::default()))
+        .actions()
+        .iter()
+        .map(|(seat, _)| *seat)
+        .collect();
+    let mut followed = Vec::new();
+    for reload in [false, true] {
+        let request = both.request();
+        both.solo.installing(&request);
+        both.install(reload)?;
+        both.run(0).ok_or("the client never played again")?;
+        joined(&mut both)?;
+        followed.push(walk(&mut both, walks));
+    }
+    let installs = |solo: &mut Solo, at: usize| {
+        let facts = solo.facts();
+        ["installs_agreed", "installs_differed"].map(|of| facts["here"][at][of].as_u64())
+    };
+    let took = [0, 1].map(|at| installs(&mut both.solo, at));
+    // The same two installs with one player. A client that cannot work out
+    // the world of an install takes the host's, which counts as differed.
+    let mut alone = Alone::new()?;
+    for reload in [false, true] {
+        let request = alone.request();
+        alone.solo.installing(&request);
+        alone.install(reload)?;
+        (alone.run(TICKS)).ok_or("the one player never played again")?;
+    }
+    let took_alone = installs(&mut alone.solo, 0);
+    both.solo.remove_player(1);
+    both.run(10)
+        .ok_or("the host's player stopped as the second left")?;
+    let left = (both.solo.occupied(Seat(1)), both.solo.players_here());
+    both.solo.add_player()?;
+    joined(&mut both)?;
+    let back = both.solo.seat_of(1);
+    let facts = both.solo.facts();
+    let checks =
+        (facts["here"].as_array().into_iter().flatten()).all(|one| one["check_failures"] == 0);
+    sim::probe::check(
+        second == Some(1)
+            && seats == [Some(Seat(0)), Some(Seat(1))]
+            && third.is_none()
+            && heard == TICKS
+            && moved[0] > 0.25
+            && moved[1] < -0.25
+            && acted.len() == 2
+            && acted.contains(&Seat(0))
+            && acted.contains(&Seat(1))
+            && followed == [TICKS; 2]
+            && left == (false, 1)
+            && back == Some(Seat(1))
+            && checks
+            && took == [took_alone; 2],
+        format!(
+            "seats {seats:?}, a third {third:?}; {heard} of {TICKS} ticks with both commands, \
+             moved {moved:?} m along X; actions from {acted:?}; {followed:?} after the area change \
+             and the load, installs agreed and differed {took:?}, {took_alone:?} with one \
+             player; left {left:?}, back in {back:?}; {}",
+            facts["here"]
         ),
     )
 }

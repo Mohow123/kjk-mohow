@@ -352,18 +352,26 @@ impl Loopback {
     /// Two connected ends, `Peer::Local(0)` and `Peer::Local(1)`, both
     /// stamping arrivals with `clock`.
     pub fn pair(clock: Clock) -> (Loopback, Loopback) {
+        Self::pair_of(1, clock)
+    }
+
+    /// Two connected ends, `Peer::Local(0)` for a host and
+    /// `Peer::Local(number)` for the player `number` in its process, both
+    /// stamping arrivals with `clock`. A host with several players in its
+    /// process has one such pair for each, with numbers from 1 up.
+    pub fn pair_of(number: u32, clock: Clock) -> (Loopback, Loopback) {
         let (to_b, from_a) = channel();
         let (to_a, from_b) = channel();
         let a = Loopback {
             local: Peer::Local(0),
-            remote: Peer::Local(1),
+            remote: Peer::Local(number),
             to_remote: to_b,
             from_remote: Mutex::new(from_b),
             clock: clock.clone(),
             dropped: 0,
         };
         let b = Loopback {
-            local: Peer::Local(1),
+            local: Peer::Local(number),
             remote: Peer::Local(0),
             to_remote: to_a,
             from_remote: Mutex::new(from_a),

@@ -1320,6 +1320,7 @@ pub fn load_for(
         level: level.clone(),
         driver: Driver::Player(script),
         aim: options.aim.map(str::to_string),
+        others: Vec::new(),
         recording: options.replay.clone(),
         world: Some(world),
         lifecycle: stage.installer.clone().map(|installer| Lifecycle {

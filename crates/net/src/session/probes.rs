@@ -707,7 +707,7 @@ pub fn run(scenario: &mut dyn Scenario, setup: &Setup) -> Report {
                 hashes.insert((epoch, tick), last.hash());
                 server.stepped(now, &input, &last);
                 if let Some(blob) = scenario.save_after(&last) {
-                    let to = server.save_copy(&blob, None).map(|sent| sent.to);
+                    let to = server.save_copy(&blob, &[]).map(|sent| sent.to);
                     events.push(format!(
                         "{:.0} ms: host saves, {} bytes, a copy for seats {to:?}",
                         ms(now),
@@ -1685,9 +1685,9 @@ pub fn copy_probes() -> crate::probes::Probes {
         },
         LevelRequest::Stage(Level::arena().id()),
     );
-    let over = server.save_copy(&vec![0; SAVE_PART * MAX_SAVE_PARTS + 1], None);
-    let empty = server.save_copy(&[], None);
-    let alone = server.save_copy(&blob, None);
+    let over = server.save_copy(&vec![0; SAVE_PART * MAX_SAVE_PARTS + 1], &[]);
+    let empty = server.save_copy(&[], &[]);
+    let alone = server.save_copy(&blob, &[]);
     probes.check(
         "save copies: caps",
         "over 32 MiB and empty refused; with no player joined, sent to no one",
@@ -2735,7 +2735,7 @@ fn probe_stale_encode_jobs(probes: &mut crate::probes::Probes) {
         if let Some(bytes) = hs.poll_transmit(now) {
             server.receive(now, peer, &bytes);
         }
-        while let Some((to, bytes)) = server.poll_transmit_prepared(now, None) {
+        while let Some((to, bytes)) = server.poll_transmit_prepared(now, &[]) {
             if to == peer && matches!(wire::classify(&bytes), Class::Handshake) {
                 hs.receive(now, HOST, &bytes);
             }
@@ -2780,7 +2780,7 @@ fn probe_stale_encode_jobs(probes: &mut crate::probes::Probes) {
     server.hold();
     now = now.plus(10_000);
     server.release(now);
-    while server.poll_transmit_prepared(now, None).is_some() {}
+    while server.poll_transmit_prepared(now, &[]).is_some() {}
     let mut s4 = snap.clone();
     s4.tick = 4;
     s4.time_ms = 32;

@@ -634,7 +634,7 @@ fn resync_flood(probes: &mut Probes) {
         while let Some((_, job)) = running.pop_front_if(|(at, _)| *at <= now) {
             server.finish_encode(now, job.run());
         }
-        while let Some((_, bytes)) = server.poll_transmit_prepared(now, None) {
+        while let Some((_, bytes)) = server.poll_transmit_prepared(now, &[]) {
             hand.take(now, &bytes);
         }
         hand.keep(&mut server, now);
@@ -830,7 +830,7 @@ fn net_thread_wakes(mut server: Server, mut hand: Hand, mut snapshot: Snapshot) 
             server.finish_encode(now, job.run());
         }
         // The player hears nothing, so nothing is acked.
-        while server.poll_transmit_prepared(now, None).is_some() {
+        while server.poll_transmit_prepared(now, &[]).is_some() {
             busy = true;
         }
         idle += u32::from(!busy);

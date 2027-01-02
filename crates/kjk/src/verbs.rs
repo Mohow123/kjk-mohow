@@ -2497,6 +2497,7 @@ fn sim(verb: SimVerb, size: (u32, u32), profile_flag: Option<&std::path::Path>) 
                     level,
                     driver: sim_host::Driver::Pilot,
                     aim: None,
+                    others: Vec::new(),
                     recording,
                     world: start,
                     lifecycle,
