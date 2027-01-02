@@ -641,7 +641,7 @@ fn step(
         &mut wheel,
         Some((&pads, true)),
         pad_map.as_deref(),
-        windows.iter().next(),
+        windows.iter().next().and_then(Window::cursor_position),
         Vec2::new(cat.window.logical.0, cat.window.logical.1),
         time.delta_secs(),
         &mut cat.sticks,

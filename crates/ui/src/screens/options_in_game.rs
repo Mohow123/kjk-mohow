@@ -50,8 +50,15 @@ impl Page for OptionsInGame {
             },
             "BTN_SAVEGAME" => enabled(vm.here.is_some()),
             "BTN_LOADGAME" => enabled(vm.load_in_play),
-            "BTN_QUIT" => text(strings::QUIT_TO_MENU),
-            DESKTOP => text(strings::QUIT_TO_DESKTOP),
+            // The game is the first player's to save, load and quit.
+            "BTN_QUIT" => ControlState {
+                disabled: vm.further,
+                ..text(strings::QUIT_TO_MENU)
+            },
+            DESKTOP => ControlState {
+                disabled: vm.further,
+                ..text(strings::QUIT_TO_DESKTOP)
+            },
             INTERFACE => text(strings::INTERFACE),
             _ => ControlState::default(),
         }

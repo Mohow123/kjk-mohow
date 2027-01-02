@@ -38,6 +38,13 @@ projects read are named in `README.md` and `NOTICE`, and belong there.
   bug is reproduced, not fixed, and gets an entry in `QUIRKS.md`. Fixing one
   is a divergence the owner approves.
 * Permanent tests live only in `crates/approved_tests`.
+* Every player on one machine has their own state. What one player does,
+  chooses or sees (a lock-on, an open menu, a camera's zoom, a timer that a
+  button started) never changes anything for another player. This applies to
+  every new feature, also when it is written for single player. Keep such state
+  in a resource named with `own_resource`, never in a `static`, and add a probe
+  in which each player uses the feature alone (`docs/COOP.md`, "State of its
+  own for each player").
 * Every number a game rule plays by lives in the rulebook
   (`data/rules/*.toml`, `data/rules/README.md`), with what it does, and the
   code reads it from there (`rules::…`); never a literal in the code, nor

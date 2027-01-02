@@ -32,6 +32,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bevy::prelude::*;
+
+use crate::split_views::MOST_PLAYERS;
 use sim::action::Action;
 
 use crate::leader_view::{Busy, busy};
@@ -47,6 +49,12 @@ pub struct HolsterViewPlugin;
 
 impl Plugin for HolsterViewPlugin {
     fn build(&self, app: &mut App) {
+        use crate::player_screens::{OwnResources, Phase, fresh};
+        app.own_resource::<LowReady>(fresh)
+            .own_resource::<CameraAim>(fresh)
+            .further_systems(Phase::Input, |schedule| {
+                schedule.add_systems(holster.in_set(Holstered).after(crate::hud_api::BarUsed));
+            });
         app.init_resource::<LowReady>().add_systems(
             PreUpdate,
             holster
@@ -89,9 +97,11 @@ const DRAW_GRACE_S: f32 = 1.0;
 
 /// When (sim ms) the view last showed the player's own gun in the low ready
 /// by itself (`cast::lowers_by_itself`), and when a tap of the key last took
-/// the player's weapon out of the low ready. `NEVER` means never.
-static LOWERED_BY_ITSELF_MS: AtomicU64 = AtomicU64::new(NEVER);
-static RAISED_MS: AtomicU64 = AtomicU64::new(NEVER);
+/// the player's weapon out of the low ready. `NEVER` means never. Each player
+/// on this machine has their own (0 is the first player).
+static LOWERED_BY_ITSELF_MS: [AtomicU64; MOST_PLAYERS] =
+    [const { AtomicU64::new(NEVER) }; MOST_PLAYERS];
+static RAISED_MS: [AtomicU64; MOST_PLAYERS] = [const { AtomicU64::new(NEVER) }; MOST_PLAYERS];
 const NEVER: u64 = u64::MAX;
 
 /// How near (sim ms) to the shown world's time the view must have shown the
@@ -102,14 +112,14 @@ const FRESH_MS: u64 = 500;
 
 /// Says that the view shows the player's own gun in the low ready by itself
 /// at `ms` (sim ms).
-pub fn note_lowered_by_itself(ms: u64) {
-    LOWERED_BY_ITSELF_MS.store(ms, Ordering::Relaxed);
+pub fn note_lowered_by_itself(player: usize, ms: u64) {
+    LOWERED_BY_ITSELF_MS[player].store(ms, Ordering::Relaxed);
 }
 
 /// Whether the view showed the player's own gun in the low ready by itself
 /// within `FRESH_MS` of `now` (sim ms).
-fn lowered_by_itself(now: u64) -> bool {
-    let at = LOWERED_BY_ITSELF_MS.load(Ordering::Relaxed);
+fn lowered_by_itself(player: usize, now: u64) -> bool {
+    let at = LOWERED_BY_ITSELF_MS[player].load(Ordering::Relaxed);
     at != NEVER && now.abs_diff(at) <= FRESH_MS
 }
 
@@ -117,8 +127,8 @@ fn lowered_by_itself(now: u64) -> bool {
 /// low ready, if it ever did. The gun then waits the whole time of the
 /// "Automatic low ready" option again before it goes to the low ready by
 /// itself (`cast::lowers_by_itself`).
-pub fn raised_ms() -> Option<u64> {
-    Some(RAISED_MS.load(Ordering::Relaxed)).filter(|&ms| ms != NEVER)
+pub fn raised_ms(player: usize) -> Option<u64> {
+    Some(RAISED_MS[player].load(Ordering::Relaxed)).filter(|&ms| ms != NEVER)
 }
 
 /// What a tap of the key with the weapon out does (`Asked::Toggle`): whether
@@ -186,6 +196,12 @@ impl Key {
     }
 }
 
+/// The gun was neither lowered by itself nor raised.
+fn forget_by_itself(player: usize) {
+    LOWERED_BY_ITSELF_MS[player].store(NEVER, Ordering::Relaxed);
+    RAISED_MS[player].store(NEVER, Ordering::Relaxed);
+}
+
 /// The key and the low ready, each frame.
 #[allow(clippy::too_many_arguments)]
 fn holster(
@@ -199,8 +215,13 @@ fn holster(
         Res<Time>,
     ),
     mut low: ResMut<LowReady>,
-    (presented, own): (Option<Res<PresentedSnapshot>>, Option<Res<OwnSeat>>),
+    (presented, own, further): (
+        Option<Res<PresentedSnapshot>>,
+        Option<Res<OwnSeat>>,
+        Option<Res<crate::player_screens::Running>>,
+    ),
 ) {
+    let player = further.map_or(0, |running| running.0);
     if mode_caps
         .as_deref()
         .is_some_and(|caps| caps.has(sim::hooks::ModeCaps::COMBAT_ACTION))
@@ -208,8 +229,7 @@ fn holster(
         low.on = false;
         low.drawing_s = 0.0;
         low.key = Key::default();
-        LOWERED_BY_ITSELF_MS.store(NEVER, Ordering::Relaxed);
-        RAISED_MS.store(NEVER, Ordering::Relaxed);
+        forget_by_itself(player);
         if let Some(mut aim) = aim {
             aim.1 &= !sim::holds::LOWERED;
         }
@@ -242,8 +262,7 @@ fn holster(
         low.key = Key::default();
         low.flourish = None;
         low.cancel_flourish = None;
-        LOWERED_BY_ITSELF_MS.store(NEVER, Ordering::Relaxed);
-        RAISED_MS.store(NEVER, Ordering::Relaxed);
+        forget_by_itself(player);
     }
     let away = body.is_none_or(|(_, away, _)| away);
     let thrown = body.is_some_and(|(_, _, thrown)| thrown);
@@ -315,13 +334,13 @@ fn holster(
                     }
                 }
                 Some(Asked::Toggle) if !away => {
-                    let (on, raised) = tapped(low.on, lowered_by_itself(now));
+                    let (on, raised) = tapped(low.on, lowered_by_itself(player, now));
                     low.on = on;
                     if raised {
                         // The gun is up from now, so a quick second tap puts it
                         // in the low ready rather than raising it again.
-                        RAISED_MS.store(now, Ordering::Relaxed);
-                        LOWERED_BY_ITSELF_MS.store(NEVER, Ordering::Relaxed);
+                        RAISED_MS[player].store(now, Ordering::Relaxed);
+                        LOWERED_BY_ITSELF_MS[player].store(NEVER, Ordering::Relaxed);
                         low.flourish = owner;
                         low.cancel_flourish = None;
                     } else {

@@ -14,6 +14,8 @@
 //!   actions do (`loot::send`, which notes a leave here).
 
 use bevy::prelude::*;
+
+use crate::player_screens::{OwnResources, Phase, fresh};
 use sim::action::Action;
 use sim::inventory::{Goods, Item, PARTY, Trade, price};
 use ui::assets::GuiAssets;
@@ -47,6 +49,11 @@ pub(crate) fn uninstall(world: &mut World) {
 
 impl Plugin for MerchantPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Leaving>(fresh)
+            .own_resource::<Trading>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(show.before(crate::ui_view::Stepped));
+            });
         app.init_resource::<Leaving>()
             .init_resource::<Trading>()
             .add_systems(Update, show.before(crate::ui_view::Stepped));

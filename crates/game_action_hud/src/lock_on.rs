@@ -617,7 +617,7 @@ pub(crate) struct LockWorld<'w, 's> {
 /// documentation); the step keys and the right stick's flicks step; and the
 /// view's aim at the lock point is worked out (`LockOn::aim`).
 #[allow(clippy::too_many_arguments)]
-fn steer(
+pub(crate) fn steer(
     input: LockInput,
     world: LockWorld,
     mut lock: ResMut<LockOn>,
@@ -1095,6 +1095,7 @@ mod probes {
             ("lock_on_step_wraps", step_wraps()),
             ("lock_on_flick_direction", flick_direction()),
             ("lock_on_large_points", large_points()),
+            ("lock_on_each_player_alone", each_player_alone()),
             (
                 "lock_on_companions_never_enemies",
                 companions_never_enemies(),
@@ -1151,6 +1152,104 @@ mod probes {
         check(
             found == [true, false, false],
             format!("the foe, the companion turned hostile, the friend: {found:?}"),
+        )
+    }
+
+    /// Two players on one machine stand by one enemy. The Lock-On key of
+    /// each locks that player alone onto it, and lets go of that player's
+    /// lock alone.
+    fn each_player_alone() -> Result<String, String> {
+        use std::sync::Arc;
+
+        use kjk_game::hud_api::{OwnResources, PlayerPhase, fresh};
+        use kjk_game::play_view::further::FurtherSeats;
+        use kjk_game::player_screens::{PlayerScreensPlugin, kept};
+        use kjk_game::split_views::SplitView;
+        use sim::combat::sheet::{Sheet, factions};
+        use sim::module::{ObjectData, Placement, Repute};
+
+        let ground = sim::determinism::proving_ground();
+        let mut data = (**ground.module().ok_or("the ground has no module")?).clone();
+        data.repute = Repute::at_war([factions::PLAYER, factions::HOSTILE_1]);
+        let at = sim::determinism::ground_point(-1.5, 3.0, 0.0);
+        let mut object = ObjectData::unknown("probe_foe", at, 0.0);
+        object.sheet = Some(Sheet {
+            faction: factions::HOSTILE_1,
+            ..Sheet::dev_soldier()
+        });
+        data.placements.push(Placement::Own(object));
+        let config = sim::WorldConfig {
+            seats: 2,
+            ..sim::WorldConfig::one_seat()
+        };
+        let mut world = sim::SimWorld::new(config, ground.with_module(data))
+            .map_err(|error| error.to_string())?;
+        let snapshot = world.snapshot();
+        let level = world.level().clone();
+        let mut app = App::new();
+        app.add_plugins(PlayerScreensPlugin)
+            .insert_resource(SceneSwap {
+                generation: 1,
+                session_generation: 1,
+                cell_rev: 0,
+                body: None,
+                level,
+                scene: false,
+                resolver: None,
+            })
+            .insert_resource(OwnSeat(sim::Seat(0)))
+            .insert_resource(FurtherSeats(vec![Some(sim::Seat(1))]))
+            .insert_resource(Time::<Real>::default())
+            .insert_resource(DumpFacts::unread())
+            .init_resource::<DumpDue>()
+            .init_resource::<kjk_game::split_input::Seats>()
+            .init_resource::<Actions>()
+            .init_resource::<LockOn>()
+            .init_resource::<ActionLockState>()
+            .own_resource::<LockOn>(fresh)
+            .further_systems(PlayerPhase::Input, |schedule| {
+                schedule.add_systems(steer);
+            })
+            .add_systems(PreUpdate, steer.before(kjk_game::hud_api::PadSampled));
+        // Each player's camera looks at the enemy from behind them.
+        for seat in [sim::Seat(0), sim::Seat(1)] {
+            let me = snapshot.body(seat).ok_or("a player has no body")?.position;
+            let from = Vec3::from_array(me) + Vec3::Z * 1.5;
+            let away = (from - Vec3::from_array(at)).normalize_or_zero();
+            let from = game_to_bevy() * (from + away * 2.0);
+            let toward = game_to_bevy() * (Vec3::from_array(at) + Vec3::Z);
+            let place = Transform::from_translation(from).looking_at(toward, Vec3::Y);
+            let camera = (Camera::default(), GlobalTransform::from(place));
+            match seat.0 {
+                0 => app.world_mut().spawn((Camera3d::default(), camera)),
+                _ => app.world_mut().spawn((SplitView(1), camera)),
+            };
+        }
+        app.insert_resource(PresentedSnapshot(
+            sim::Presented::shared(Arc::new(snapshot)),
+            Vec::new(),
+        ));
+        let presses = |on: bool| {
+            let mut actions = Actions::default();
+            if on {
+                actions.set_pressed(Action::LockOn);
+            }
+            actions
+        };
+        app.update();
+        let mut seen = Vec::new();
+        for press in [[true, false], [false, true], [true, false], [false, true]] {
+            app.insert_resource(presses(press[0]));
+            kept(app.world_mut(), 1, |own| {
+                own.insert_resource(presses(press[1]))
+            });
+            app.update();
+            let other = kept(app.world_mut(), 1, |own| own.resource::<LockOn>().on());
+            seen.push([app.world().resource::<LockOn>().on(), other == Some(true)]);
+        }
+        check(
+            seen == [[true, false], [true, true], [false, true], [false, false]],
+            format!("locked on, each after one player's key: {seen:?}"),
         )
     }
 

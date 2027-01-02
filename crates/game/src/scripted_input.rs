@@ -115,6 +115,12 @@ pub struct ScriptedInputPlugin;
 
 impl Plugin for ScriptedInputPlugin {
     fn build(&self, app: &mut App) {
+        use crate::player_screens::{OwnResources, Phase};
+        // No script presses a further player's keys here. It eases their
+        // view onto what they stepped to.
+        app.further_systems(Phase::Input, |schedule| {
+            schedule.add_systems(apply_scripted_play.in_set(crate::hud_api::Picked));
+        });
         app.init_resource::<ScriptedPointer>()
             .init_resource::<ScriptedInputQueue>()
             .init_resource::<ScriptedPlayInput>()
@@ -329,7 +335,7 @@ impl ScriptedPlayInput {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apply_scripted_play(
+pub(crate) fn apply_scripted_play(
     actions: Option<ResMut<Actions>>,
     (replies, showing, ui): (
         Option<Res<crate::dialogue_view::ReplyInput>>,

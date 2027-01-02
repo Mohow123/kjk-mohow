@@ -22,6 +22,7 @@ use ui::vm::KeyRow;
 
 use crate::camera_tune;
 use crate::display::{Display, DisplayMode};
+use crate::player_screens::{OwnResources, Phase};
 use crate::profile_mode::ProfileMode;
 use crate::sound::{Headphones, RoomEcho, Volumes};
 use crate::ui_view::{Ui, UiIntents};
@@ -3040,14 +3041,17 @@ impl Settings {
         self.values.get("camera.view").is_some_and(|v| v == "first")
     }
 
+    /// Player `player`'s guns are held and raised as these settings say
+    /// (`fp_hands`).
+    pub fn hold_guns(&self, player: usize) {
+        crate::fp_hands::set_sights(player, self.aim_sights());
+        crate::fp_hands::set_pistol_grip(player, self.pistol_grip());
+        crate::fp_hands::set_low_ready_after(player, self.low_ready_after_ms());
+    }
+
     /// The third-person camera the options ask for.
     pub fn camera(&self) -> camera_tune::CameraTune {
         camera_tune::CameraTune::from_settings(|key| self.value(key))
-    }
-
-    /// Keeps whether the player looks through its own eyes.
-    pub fn keep_first_person(&mut self, first: bool) {
-        self.apply("camera.view", if first { "first" } else { "third" });
     }
 
     /// A slider's setting, 0 to 1 (`default` when unset or not a number).
@@ -3971,9 +3975,7 @@ impl Plugin for SettingsPlugin {
             app.insert_resource(reset);
         }
         crate::scene::set_anisotropy(settings.anisotropy());
-        crate::fp_hands::set_sights(settings.aim_sights());
-        crate::fp_hands::set_pistol_grip(settings.pistol_grip());
-        crate::fp_hands::set_low_ready_after(settings.low_ready_after_ms());
+        settings.hold_guns(0);
         let initial_mods = app
             .world()
             .get_resource::<ActiveModInputs>()
@@ -4003,6 +4005,13 @@ impl Plugin for SettingsPlugin {
             .init_resource::<crate::visual_settings::AreaVisual>()
             .insert_resource(settings.camera())
             .insert_resource(settings)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(
+                    apply_own
+                        .after(crate::ui_view::HudEventsDispatched)
+                        .in_set(Applied),
+                );
+            })
             .add_systems(Startup, show)
             .add_systems(
                 Update,
@@ -4148,15 +4157,37 @@ pub(crate) fn apply(
         occlusion.set_if_neq(settings.ambient_occlusion());
         visual.set_if_neq(settings.visual_settings_in(&area_visual));
         crate::scene::set_anisotropy(settings.anisotropy());
-        crate::fp_hands::set_sights(settings.aim_sights());
-        crate::fp_hands::set_pistol_grip(settings.pistol_grip());
-        crate::fp_hands::set_low_ready_after(settings.low_ready_after_ms());
+        settings.hold_guns(0);
         cloth.set_if_neq(settings.cloth());
         camera.set_if_neq(settings.camera());
         if let Some(mut ui) = ui {
             settings.shown_with_mods(&mut ui, inputs);
         }
     }
+}
+
+/// The setting changes of a further player's screens. A personal setting
+/// (`personal`) and the reset of a page are for that player alone, and any
+/// other is for everybody (`player_screens::Forwarded`).
+pub(crate) fn apply_own(
+    running: Res<crate::player_screens::Running>,
+    mut intents: ResMut<UiIntents>,
+    mut settings: ResMut<Settings>,
+    mut forwarded: ResMut<crate::player_screens::Forwarded>,
+) {
+    if intents.0.is_empty() {
+        return;
+    }
+    intents.0.retain(|intent| {
+        match intent {
+            Intent::Setting(key, value) if personal(key) || key == "reset" => {
+                settings.apply_for(running.0, key, value);
+            }
+            Intent::Setting(..) | Intent::Vibrate(_) => forwarded.0.push(intent.clone()),
+            _ => return true,
+        }
+        false
+    });
 }
 
 /// The settings' system that follows a new area's lighting (`follow_area`).

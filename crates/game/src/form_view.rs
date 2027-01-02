@@ -7,6 +7,8 @@
 //! `ui form <row>` sends one as it is.
 
 use bevy::prelude::*;
+
+use crate::player_screens::{OwnResources, Phase};
 use sim::action::Action;
 use sim::combat::{Sheet, forms};
 
@@ -18,7 +20,10 @@ pub struct FormViewPlugin;
 
 impl Plugin for FormViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, next_form.after(crate::ui_view::HudEventsDispatched));
+        app.add_systems(Update, next_form.after(crate::ui_view::HudEventsDispatched))
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(next_form.after(crate::ui_view::HudEventsDispatched));
+            });
     }
 }
 

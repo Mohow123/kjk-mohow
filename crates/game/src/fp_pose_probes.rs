@@ -887,8 +887,8 @@ pub(crate) fn case(
     span_ms: u64,
     dump: Option<&str>,
 ) -> Result<Vec<Seen>, String> {
-    crate::fp_hands::set_pistol_grip(gun.both_hands);
-    crate::fp_hands::set_low_ready_after(None);
+    crate::fp_hands::set_pistol_grip(0, gun.both_hands);
+    crate::fp_hands::set_low_ready_after(0, None);
     let mut case = Case::new(assets, gun)?;
     let mut seen = Vec::new();
     let mut last_draw = 0.0;
@@ -955,16 +955,16 @@ struct RestoreGlobals {
 impl RestoreGlobals {
     fn save() -> Self {
         Self {
-            pistol_grip: crate::fp_hands::pistol_grip(),
-            low_ready_after: crate::fp_hands::low_ready_after_ms().map(|ms| ms as u32),
+            pistol_grip: crate::fp_hands::pistol_grip(0),
+            low_ready_after: crate::fp_hands::low_ready_after_ms(0).map(|ms| ms as u32),
         }
     }
 }
 
 impl Drop for RestoreGlobals {
     fn drop(&mut self) {
-        crate::fp_hands::set_pistol_grip(self.pistol_grip);
-        crate::fp_hands::set_low_ready_after(self.low_ready_after);
+        crate::fp_hands::set_pistol_grip(0, self.pistol_grip);
+        crate::fp_hands::set_low_ready_after(0, self.low_ready_after);
     }
 }
 
@@ -1065,8 +1065,8 @@ fn through_moves_on(
     (mut dumps, shots): Dumps,
     mut each: impl FnMut(usize, f64, &Seen, &Case),
 ) -> Result<(), String> {
-    crate::fp_hands::set_pistol_grip(false);
-    crate::fp_hands::set_low_ready_after(None);
+    crate::fp_hands::set_pistol_grip(0, false);
+    crate::fp_hands::set_low_ready_after(0, None);
     let mut case = Case::on(assets, gun, ground)?;
     case.outside = outside;
     let mut last = 0.0;
@@ -1123,8 +1123,8 @@ fn pair_outside(assets: &mut Assets, lines: &mut Vec<String>) -> Result<(), Stri
         if !only.is_empty() && !name.contains(only.as_str()) {
             continue;
         }
-        crate::fp_hands::set_pistol_grip(false);
-        crate::fp_hands::set_low_ready_after(None);
+        crate::fp_hands::set_pistol_grip(0, false);
+        crate::fp_hands::set_low_ready_after(0, None);
         let mut case = Case::new(assets, PAIR)?;
         case.outside = true;
         let doing = Doing {
@@ -1907,8 +1907,8 @@ fn guns_outside(assets: &mut Assets, lines: &mut Vec<String>) -> Result<(), Stri
             if !name.contains(only.as_str()) {
                 continue;
             }
-            crate::fp_hands::set_pistol_grip(false);
-            crate::fp_hands::set_low_ready_after(None);
+            crate::fp_hands::set_pistol_grip(0, false);
+            crate::fp_hands::set_low_ready_after(0, None);
             let mut case = Case::new(assets, gun)?;
             case.outside = true;
             let doing = Doing {

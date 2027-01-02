@@ -29,6 +29,7 @@ use ui::skin::Source;
 use ui::vm::{LootRow, LootView};
 
 use crate::net_join::Joined;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SceneSwap};
 use crate::ui_view::{Ui, UiIntents};
 
@@ -101,6 +102,17 @@ pub(crate) fn uninstall(world: &mut World) {
 
 impl Plugin for LootPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Told>(fresh)
+            .own_resource::<Pending>(fresh)
+            .own_resource::<Given>(fresh)
+            .own_resource::<Closing>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems((
+                    show.before(crate::character::Viewed)
+                        .before(crate::ui_view::Stepped),
+                    send.after(crate::ui_view::HudEventsDispatched),
+                ));
+            });
         app.init_resource::<Outgoing>()
             .init_resource::<Told>()
             .init_resource::<Pending>()

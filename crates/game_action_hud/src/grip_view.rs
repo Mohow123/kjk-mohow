@@ -58,7 +58,7 @@ pub(crate) fn switched(both: bool) -> (&'static str, &'static str) {
 /// switches its grip and announces the new grip on the HUD, in first person
 /// and in third person alike.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-fn switch_grip(
+pub(crate) fn switch_grip(
     actions: Option<Res<Actions>>,
     taken: Busy,
     (presented, own, swap): (
@@ -69,7 +69,9 @@ fn switch_grip(
     intents: Option<ResMut<UiIntents>>,
     mut picking: Option<ResMut<Picking>>,
     time: Res<Time<Real>>,
+    running: Option<Res<kjk_game::player_screens::Running>>,
 ) {
+    let player = running.map_or(0, |running| running.0);
     let busy = busy(taken);
     let Some(actions) = actions else {
         return;
@@ -101,9 +103,9 @@ fn switch_grip(
     }
     // The view takes the new grip at once. The setting sent below keeps it,
     // and the settings' system puts the same grip in place again.
-    let both = pistol_grip();
+    let both = pistol_grip(player);
     let next = !both;
-    set_pistol_grip(next);
+    set_pistol_grip(player, next);
     let (key, value) = switched(both);
     info!(target: "weapons", "pistol grip: {key} {value}");
     intents.0.push(Intent::Setting(key.into(), value.into()));

@@ -348,8 +348,8 @@ struct Pace;
 /// whole computer off under that load (issue 318).
 const PLAY_CEILING: u32 = 240;
 
-/// The most frames a second the game draws while a screen is open or the
-/// window is in the background. A menu draws little, so without this it
+/// The most frames a second the game draws while a screen is open (in
+/// splitscreen, while every player has one open) or the window is in the background. A menu draws little, so without this it
 /// would draw many hundreds of frames a second for nothing.
 const RESTING_CEILING: u32 = 60;
 
@@ -420,15 +420,23 @@ fn pace(
     display: Res<Display>,
     windows: Query<(&Window, Option<&OnMonitor>), With<PrimaryWindow>>,
     monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
-    screens: Option<Res<crate::ui_view::UiOpen>>,
+    (screens, others, menu): (
+        Option<Res<crate::ui_view::UiOpen>>,
+        Option<Res<crate::split_input::Seats>>,
+        Option<Res<crate::split_views::MenuHolder>>,
+    ),
     fg_status: Option<Res<crate::frame_gen::FrameGenStatus>>,
     mut ceilings: Local<Option<bool>>,
     mut next: Local<Option<Instant>>,
 ) {
     let win_pair = windows.single().ok();
     let window = win_pair.map(|(w, _)| w);
-    let resting =
-        window.is_some_and(|window| !window.focused) || screens.is_some_and(|open| open.0);
+    // One player's menu does not slow the game down for the others, unless it
+    // fills the window.
+    let in_menus = screens.is_some_and(|open| open.0)
+        && others.is_none_or(|others| others.all_in_menus())
+        || menu.is_some_and(|menu| menu.0.is_some());
+    let resting = window.is_some_and(|window| !window.focused) || in_menus;
     let ceilings = window.is_some() && *ceilings.get_or_insert_with(|| !uncapped());
     let fg_generating = fg_status
         .as_deref()

@@ -122,6 +122,8 @@ pub fn probes() -> sim::probe::Checks {
         ("split_keyboard_only", keyboard_only()),
         ("split_given_last", given_last()),
         ("split_same_frame", same_frame()),
+        ("split_own_view", own_view()),
+        ("split_own_menu", own_menu()),
         ("split_given_another_pad", given_another()),
         ("split_devices_listed", devices_listed()),
         ("split_devices_time", devices_time()),
@@ -668,6 +670,200 @@ fn same_frame() -> Result<String, String> {
     table.app.update();
     let held = table.held(Action::Jump);
     check(held == [false, true], format!("the players jump {held:?}"))
+}
+
+/// The second player's right stick turns where their character looks. With
+/// the orbit key held it turns their camera around the character instead. It
+/// moves nothing of the first player's. What shakes the second player's
+/// character shakes their controller alone.
+fn own_view() -> Result<String, String> {
+    use crate::camera_tune::{CameraTunePlugin, Orbit};
+    use crate::pad::Rumble;
+    use crate::player_screens::{OwnResources, Phase, PlayerScreensPlugin, fresh, kept};
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let mut arena = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?;
+    let snapshot = arena.snapshot();
+    let mut table = Table::new(1).with_settings();
+    let presented = sim::Presented::shared(std::sync::Arc::new(snapshot.clone()));
+    table
+        .app
+        .add_plugins((PlayerScreensPlugin, CameraTunePlugin))
+        .insert_resource(crate::sim_host::PresentedSnapshot(presented, Vec::new()))
+        .insert_resource(crate::sim_host::OwnSeat(Seat(0)))
+        .insert_resource(crate::play_view::further::FurtherSeats(vec![Some(Seat(1))]))
+        .add_message::<Rumble>()
+        .add_message::<GamepadRumbleRequest>()
+        .own_resource::<Messages<Rumble>>(fresh)
+        .own_resource::<Orbit>(fresh)
+        .further_systems(Phase::Input, |schedule| {
+            schedule.add_systems(crate::camera_tune::steer.in_set(crate::camera_tune::Steered));
+        })
+        .further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems(crate::pad::rumble);
+        });
+    table.plug();
+    table.plug();
+    let second = (table.jumpers().iter())
+        .position(|jumps| *jumps == [false, true])
+        .ok_or("nobody gave the second player a controller")?;
+    let frame = |table: &mut Table| {
+        let passed = std::time::Duration::from_millis(16);
+        (table.app.world_mut().resource_mut::<Time>()).advance_by(passed);
+        table.app.update();
+        table.seats(|seats| seats.turn(1, &snapshot, Some(Seat(1))));
+        let look = table.seats(|seats| seats.players[0].as_ref()?.look);
+        let orbit = kept(table.app.world_mut(), 1, |own| {
+            own.get_resource::<Orbit>().map(|orbit| orbit.yaw)
+        });
+        let first = table.app.world().resource::<Orbit>().yaw;
+        (
+            look.map_or(0.0, |look| look.yaw),
+            orbit.flatten().unwrap_or(0.0),
+            first,
+        )
+    };
+    frame(&mut table);
+    let start = frame(&mut table);
+    // A stick counts once it was heard at rest (`pad::settle`).
+    table.axis(second, GamepadAxis::RightStickX, 0.1);
+    table.axis(second, GamepadAxis::RightStickX, 0.0);
+    table.axis(second, GamepadAxis::RightStickX, 1.0);
+    frame(&mut table);
+    let turned = frame(&mut table);
+    kept(table.app.world_mut(), 1, |own| {
+        let mut orbit = own.resource_mut::<Orbit>();
+        orbit.free = true;
+    });
+    let with = crate::pad::PadMap::defaults().modifier();
+    table.button(second, with, true);
+    table.button(second, GamepadButton::DPadLeft, true);
+    let held = frame(&mut table);
+    let around = frame(&mut table);
+    let shake = Rumble {
+        strong: 1.0,
+        weak: 0.0,
+        seconds: 0.1,
+    };
+    kept(table.app.world_mut(), 1, |own| {
+        own.resource_mut::<Messages<Rumble>>().write(shake);
+    });
+    table.app.update();
+    let shaken: Vec<Entity> = (table.app.world_mut())
+        .resource_mut::<Messages<GamepadRumbleRequest>>()
+        .drain()
+        .map(|request| request.gamepad())
+        .collect();
+    check(
+        turned.0 < start.0
+            && turned.1 == 0.0
+            && around.1 != held.1
+            && around.0 == held.0
+            && [start, turned, held, around].iter().all(|at| at.2 == 0.0)
+            && shaken == [table.pads[second]],
+        format!(
+            "the second player's look, their orbit and the first player's: {start:?}, with the \
+             stick {turned:?}, with the key as well {held:?} and {around:?}; controllers \
+             shaken {shaken:?} of {:?}",
+            table.pads
+        ),
+    )
+}
+
+/// The second player's Start button opens the menu on their own screens and
+/// nowhere else, and their stick then turns no view. The first player's Start
+/// button opens nothing for the second. A camera chosen on the second player's
+/// screens is theirs alone, and a setting of the window is for everybody.
+fn own_menu() -> Result<String, String> {
+    use crate::player_screens::{Forwarded, OwnResources, Phase, PlayerScreensPlugin, kept};
+    use crate::ui_view::{Ui, UiIntents, UiOpen};
+    use ui::intent::Intent;
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let snapshot = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?
+        .snapshot();
+    let presented = sim::Presented::shared(std::sync::Arc::new(snapshot));
+    let first = Ui::new(
+        ui::screen::Stack::new(ui::screens::open),
+        None,
+        ui::vm::ViewModel::default(),
+        false,
+    );
+    let mut table = Table::new(1).with_settings();
+    (table.app)
+        .add_plugins(PlayerScreensPlugin)
+        .insert_resource(crate::sim_host::PresentedSnapshot(presented, Vec::new()))
+        .insert_resource(crate::sim_host::OwnSeat(Seat(0)))
+        .insert_resource(crate::play_view::further::FurtherSeats(vec![Some(Seat(1))]))
+        .insert_resource(Settings::defaults().duel())
+        .insert_resource(first)
+        .init_resource::<UiIntents>()
+        .init_resource::<UiOpen>()
+        .further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems(crate::settings::apply_own);
+        });
+    crate::ui_view::further::screens_probe(&mut table.app);
+    table.plug();
+    table.plug();
+    let second = (table.jumpers().iter())
+        .position(|jumps| *jumps == [false, true])
+        .ok_or("nobody gave the second player a controller")?;
+    // Which players have a menu open, and which of them play knows of.
+    let open = |table: &mut Table| {
+        let of = |own: &mut World| {
+            let stack = own.resource::<Ui>().stack.is_open();
+            (stack, own.resource::<UiOpen>().0)
+        };
+        let world = table.app.world_mut();
+        [of(world).0, of(world).1]
+            .into_iter()
+            .chain(kept(world, 1, of).into_iter().flat_map(|(a, b)| [a, b]))
+            .collect::<Vec<bool>>()
+    };
+    let mut seen = Vec::new();
+    for pad in [1 - second, second, second] {
+        table.button(pad, GamepadButton::Start, true);
+        table.button(pad, GamepadButton::Start, false);
+        seen.push(open(&mut table));
+        // No screen has a layout here, so an open one is closed by hand.
+        if pad == second {
+            kept(table.app.world_mut(), 1, |own| {
+                own.resource_mut::<Ui>().stack.clear();
+            });
+            table.app.update();
+        }
+    }
+    kept(table.app.world_mut(), 1, |own| {
+        let sets = [
+            ("camera.view", "first"),
+            (crate::split_views::SIDE_BY_SIDE, "true"),
+        ];
+        let sets = sets.map(|(key, value)| Intent::Setting(key.into(), value.into()));
+        own.resource_mut::<UiIntents>().0.extend(sets);
+    });
+    table.app.update();
+    let settings = table.app.world().resource::<Settings>();
+    let views = [0, 1].map(|at| settings.of_player(at).first_person());
+    let everybody = [
+        table.app.world().resource::<Forwarded>().0.len(),
+        table.app.world().resource::<UiIntents>().0.len(),
+    ];
+    let closed = vec![false; 4];
+    let theirs = vec![false, false, true, true];
+    check(
+        seen == [closed, theirs.clone(), theirs] && views == [false, true] && everybody == [1, 0],
+        format!(
+            "open for the first and for the second player, after the first's Start button and \
+             twice after the second's: {seen:?}; first person for each {views:?}; for \
+             everybody {everybody:?}"
+        ),
+    )
 }
 
 /// The key for first or third person changes the camera of the player who

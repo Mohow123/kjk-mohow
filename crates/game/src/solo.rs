@@ -278,6 +278,24 @@ pub struct Told {
     pub mod_notices: Vec<crate::view_mods::ModNoticeBatch>,
 }
 
+impl Told {
+    pub fn is_empty(&self) -> bool {
+        self.notices.is_empty()
+            && self.screens.is_empty()
+            && self.sounds.is_empty()
+            && self.explosions.is_empty()
+            && self.mod_notices.is_empty()
+    }
+
+    pub fn append(&mut self, mut later: Told) {
+        self.notices.append(&mut later.notices);
+        self.screens.append(&mut later.screens);
+        self.sounds.append(&mut later.sounds);
+        self.explosions.append(&mut later.explosions);
+        self.mod_notices.append(&mut later.mod_notices);
+    }
+}
+
 /// What a further player on this machine joins with (`Solo::add_player`).
 struct Joining {
     credentials: Credentials,

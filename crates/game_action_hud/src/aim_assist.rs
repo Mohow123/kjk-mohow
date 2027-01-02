@@ -259,6 +259,8 @@ pub(crate) struct Scene<'w, 's> {
     origin: Option<Res<'w, RenderOrigin>>,
     cameras: OwnCamera<'w, 's>,
     time: Res<'w, Time>,
+    /// Whose aim it is, none for the first player's.
+    running: Option<Res<'w, kjk_game::player_screens::Running>>,
 }
 
 /// What `scan` keeps from frame to frame: the enemy found the frame before
@@ -389,7 +391,7 @@ fn find(scene: &Scene, tune: &AimAssistTune, kept: &mut Kept, dt: f32) -> Option
     let shown = scene
         .view
         .as_deref()
-        .and_then(View::drawn_view)
+        .and_then(|view| view.drawn_view(scene.running.as_ref().map_or(0, |running| running.0)))
         .map_or(command, |drawn| {
             use sim::combat::mind::turn;
             command
@@ -599,6 +601,13 @@ pub struct AimAssistPlugin;
 
 impl Plugin for AimAssistPlugin {
     fn build(&self, app: &mut App) {
+        use kjk_game::hud_api::{OwnResources, PlayerPhase, fresh};
+        use kjk_game::player_screens::own_settings;
+        app.own_resource::<AimLock>(fresh)
+            .own_resource::<AimAssistTune>(|world| own_settings(world).aim_assist())
+            .further_systems(PlayerPhase::View, |schedule| {
+                schedule.add_systems(scan);
+            });
         app.init_resource::<AimLock>()
             .init_resource::<AimAssistTune>()
             .insert_resource(AimAssistApply(assist))

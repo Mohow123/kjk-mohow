@@ -90,7 +90,15 @@ impl Plugin for ActionHudPlugin {
         .own_resource::<ActionWheelState>(fresh)
         .own_resource::<pick_view::Picking>(fresh)
         .own_resource::<ActionPickState>(fresh)
+        .own_resource::<lock_on::LockOn>(fresh)
         .further_systems(PlayerPhase::Input, further_input)
+        .further_systems(PlayerPhase::Input, |schedule| {
+            schedule.add_systems(
+                lock_on::steer
+                    .after(kjk_game::hud_api::Picked)
+                    .before(kjk_game::hud_api::CameraSteered),
+            );
+        })
         .own_resource::<kjk_game::hud_api::ActionDuelBar>(fresh)
         .further_systems(PlayerPhase::Screens, further_hud)
         .own_resource::<block_verdict::Verdicts>(fresh)
@@ -123,7 +131,9 @@ fn further_input(schedule: &mut Schedule) {
             bar_view::use_bar,
             wheel_view::let_go,
         )
-            .chain(),
+            .chain()
+            .in_set(kjk_game::hud_api::BarUsed)
+            .after(kjk_game::hud_api::Picked),
     );
 }
 
@@ -135,9 +145,11 @@ fn further_hud(schedule: &mut Schedule) {
             duel_view::own_bar.before(HudShown),
             bar_hud::show_bar.after(HudShown).before(UiStepped),
             wheel_view::show.before(UiStepped),
+            bar_setup_view::show.before(UiStepped),
             hitmarker_view::show.before(UiStepped),
             block_reticle_view::show.before(UiStepped),
             feat_view::feat_choice,
+            grip_view::switch_grip,
         )
             .run_if(kjk_game::hud_api::hud_installed),
     );

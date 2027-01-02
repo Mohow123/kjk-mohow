@@ -7,6 +7,8 @@
 //! feedback log's (`loot::words`).
 
 use bevy::prelude::*;
+
+use crate::player_screens::{OwnResources, Phase, fresh};
 use sim::action::Action;
 use sim::module::ObjectKind;
 use sim::notice::Notice;
@@ -23,6 +25,14 @@ pub struct LockViewPlugin;
 
 impl Plugin for LockViewPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Asked>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(
+                    (key, send)
+                        .chain()
+                        .after(crate::ui_view::HudEventsDispatched),
+                );
+            });
         app.init_resource::<Asked>().add_systems(
             Update,
             (key, send)

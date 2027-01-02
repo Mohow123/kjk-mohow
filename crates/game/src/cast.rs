@@ -4033,6 +4033,8 @@ pub struct Cast {
     /// (splitscreen), each with what `eye`, `eye_view` and `eye_turn` are
     /// for the first player.
     pub(crate) further_eyes: BTreeMap<SimId, Through>,
+    /// The body of each further player on this machine.
+    pub(crate) further: Vec<Option<SimId>>,
     /// The floors the scene's rooms draw (`drawn_floor`), found once a
     /// scene (`seed`; the scene's name and room count): what feet stand on
     /// (`foot_plant`).
@@ -4189,6 +4191,7 @@ impl Cast {
             cuts: Vec::new(),
             eye: None,
             further_eyes: BTreeMap::new(),
+            further: Vec::new(),
             grenade_shown: None,
             embattled_cache: None,
             eye_view: EYE_VIEW,
@@ -6304,6 +6307,7 @@ impl Cast {
             eye_view: self.eye_view,
             eye_turn: self.eye_turn,
             further_eyes: &self.further_eyes,
+            further: &self.further,
             camera: self.camera,
             drawn_floor: &self.drawn_floor.1,
             holdings: &self.holdings,
@@ -6899,6 +6903,7 @@ struct Stage<'a> {
     eye_view: [f32; 2],
     eye_turn: [f32; 2],
     further_eyes: &'a BTreeMap<SimId, Through>,
+    further: &'a [Option<SimId>],
     camera: Option<Vec3>,
     drawn_floor: &'a crate::drawn_floor::DrawnFloor,
     holdings: &'a Holdings,
@@ -7004,6 +7009,14 @@ impl Placing<'_> {
         let stands = stands - Vec3::Z * grounding.as_ref().map_or(0.0, |g| g.drop);
         member.figure.under = soles.z - stands.z;
         let own = Some(id) == stage.me;
+        // Which player on this machine it is, whose options say how it holds
+        // a gun.
+        let player = match own {
+            true => Some(0),
+            false => (stage.further.iter())
+                .position(|further| *further == Some(id))
+                .map(|at| at + 1),
+        };
         let further = stage.further_eyes.get(&id).filter(|_| !own);
         let eye = match further {
             Some(through) => Some(through.eye),
@@ -7022,7 +7035,7 @@ impl Placing<'_> {
             at,
             (stands, self.ms, eye, floor),
             grounding.as_ref(),
-            (self.full, self.armed, self.reach, own),
+            (self.full, self.armed, self.reach, player),
             (stage.held, self.look, self.drawn, stage.rules),
             (self.talking, &self.flinches, &self.touches),
             (stage.holdings.wielded(id), self.sighted),
@@ -7859,7 +7872,7 @@ fn gun_aim(
     at: &Blended,
     (wielded, armed, drawn, under): (Option<&Wielded>, bool, Option<DrawPose>, f32),
     ms: f64,
-    (to_model, soles, eye, sighted, own): (Quat, Vec3, Option<Vec3>, Option<Vec3>, bool),
+    (to_model, soles, eye, sighted, own): (Quat, Vec3, Option<Vec3>, Option<Vec3>, Option<usize>),
     body_reach: f32,
 ) -> Vec<Aim> {
     // What shoots nothing (a stun baton) is held up only before the eye.
@@ -7933,9 +7946,10 @@ fn gun_aim(
     // that the same option says, and every other character holds a single
     // pistol in both hands.
     let lone_pistol = wielded.is_some_and(Wielded::single_pistol);
-    let one_hand = own && !crate::fp_hands::pistol_grip();
+    let grips = own.is_some_and(crate::fp_hands::pistol_grip);
+    let one_hand = own.is_some() && !grips;
     let both = if eye.is_some() {
-        crate::fp_hands::pistol_grip()
+        grips
     } else {
         lone_pistol && !one_hand
     };
@@ -8018,21 +8032,21 @@ fn gun_aim(
                 .filter(|fighter| fighter.combat_until > 0)
                 .map(|fighter| fighter.combat_until.saturating_sub(sim::combat::COMBAT_MS) as f64),
             raised: own
-                .then(crate::holster_view::raised_ms)
-                .flatten()
+                .and_then(crate::holster_view::raised_ms)
                 .map(|ms| ms as f64),
         };
-        // Only the local player's gun goes to the low ready by itself using
-        // the local client's option; remote players keep their own `LOWERED`
+        // Only a local player's gun goes to the low ready by itself using
+        // that player's option; remote players keep their own `LOWERED`
         // hold bit without local settings leaking onto them.
-        let by_itself = own
-            && player
+        let by_itself = player
             && shoots
             && !busy
             && holds & sim::holds::LOWERED == 0
-            && lowers_by_itself(crate::fp_hands::low_ready_after_ms(), lately, ms);
-        if by_itself {
-            crate::holster_view::note_lowered_by_itself(now);
+            && own.is_some_and(|own| {
+                lowers_by_itself(crate::fp_hands::low_ready_after_ms(own), lately, ms)
+            });
+        if let Some(own) = own.filter(|_| by_itself) {
+            crate::holster_view::note_lowered_by_itself(own, now);
         }
         let ready = if player {
             busy || (holds & sim::holds::LOWERED == 0 && !by_itself)
@@ -8061,7 +8075,7 @@ fn gun_aim(
                 // third-person carry blending.
                 to_eye: eye.is_some()
                     && shoots
-                    && crate::fp_hands::sights_on()
+                    && own.is_some_and(crate::fp_hands::sights_on)
                     && !wielded.is_some_and(Wielded::heavy_repeater),
                 speed: x.hypot(y) * UNIT,
                 grounded: at.state.ground.is_some(),
@@ -10035,7 +10049,7 @@ fn place<T: Transforms>(
     at: &Blended,
     (soles, ms, eye, floor): (Vec3, f64, Option<Vec3>, Option<Floor>),
     grounding: Option<&Grounding>,
-    (pose, armed, reach, own): (bool, bool, &[(Blade, Hand)], bool),
+    (pose, armed, reach, own): (bool, bool, &[(Blade, Hand)], Option<usize>),
     (world_held, look, drawn, rules): (bool, Option<Gaze>, Option<DrawPose>, SaberRules),
     (talking, flinches, touches): (Option<Acting>, &[Flinch], &[GrappleTouch]),
     (wielded, sighted): (Option<&Wielded>, Option<Vec3>),
@@ -10659,7 +10673,7 @@ fn place<T: Transforms>(
             // A body a bolt struck lately is posed in full too, so that it
             // flinches (`bolt_flinch`).
             let struck = !flinches.is_empty();
-            if whole && (world_held || (at.alive && !own && !thrown && !struck)) {
+            if whole && (world_held || (at.alive && own.is_none() && !thrown && !struck)) {
                 // The JA pose comes back without easing from where it was
                 // before the clips took the body over.
                 figure.eased = Eased::default();

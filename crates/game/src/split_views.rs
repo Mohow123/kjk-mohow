@@ -105,6 +105,9 @@ const COPIED_FRAMES: u32 = 3;
 /// that the HUD and the menus have taken the screen as their target.
 const SETTLE_FRAMES: u32 = 30;
 
+/// The most players one machine has.
+pub const MOST_PLAYERS: usize = 4;
+
 /// How many players there are on this machine (`set_players`).
 static PLAYERS: AtomicU32 = AtomicU32::new(1);
 
@@ -346,6 +349,8 @@ impl Plugin for SplitViewsPlugin {
             copying: 0,
         })
         .init_resource::<FirstImage>()
+        .init_resource::<Parts>()
+        .init_resource::<MenuHolder>()
         // A camera given another target takes its size the same frame
         // (`aim`).
         // The play camera reads how wide its view is (`split_fov`).
@@ -414,7 +419,7 @@ struct Drawn {
 
 /// On each copy of the scene's camera: its view's number, from 1.
 #[derive(Component)]
-pub(crate) struct SplitView(pub(crate) u32);
+pub struct SplitView(pub u32);
 
 /// Shows one view's image in its part of the screen.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -476,10 +481,23 @@ fn split(world: &mut World) {
             split.waited = 0;
         }
         let Some(main) = main else { return };
-        if test().is_none() && whole(world) {
+        let filled = whole(world);
+        let holder = MenuHolder(menu_holder(world, filled));
+        world.insert_resource(holder);
+        if test().is_none() && (filled || holder.0.is_some()) {
             if let Some(drawn) = split.drawn.take() {
                 join(world, main, &drawn);
             }
+            // The first player's screens stay on the window, and so do the
+            // screens of the player whose menu fills it.
+            if let Some(window) = world.get::<RenderTarget>(main).cloned() {
+                let on = |at| at == 0 || holder.0 == Some(at);
+                let targets: Vec<_> = (0..players())
+                    .map(|at| on(at).then(|| window.clone()))
+                    .collect();
+                aim_screens(world, &targets);
+            }
+            tell_parts(world, None);
             show_heads(world, main, &split);
             return;
         }
@@ -510,6 +528,7 @@ fn split(world: &mut World) {
             resize(world, drawn);
             copy_components(world, drawn, all);
             aim_all(world, drawn);
+            tell_parts(world, Some(drawn));
             show_heads(world, main, &split);
             return;
         }
@@ -549,6 +568,21 @@ fn split(world: &mut World) {
     });
 }
 
+/// Says which part of the window each player has now (`Parts`).
+fn tell_parts(world: &mut World, drawn: Option<&Drawn>) {
+    let parts = Parts(drawn.map_or_else(Vec::new, |drawn| {
+        let scale = drawn.scale.unwrap_or(1.0);
+        let part = |area: &URect| {
+            let area = area.as_rect();
+            Rect::from_corners(area.min / scale, area.max / scale)
+        };
+        drawn.areas.iter().map(part).collect()
+    }));
+    if world.get_resource::<Parts>() != Some(&parts) {
+        world.insert_resource(parts);
+    }
+}
+
 /// Whether the setting `key` is on.
 fn on(world: &World, key: &str) -> bool {
     world
@@ -582,7 +616,6 @@ fn show_heads(world: &mut World, main: Entity, split: &Split) {
 /// menus draw to it as they do for one player.
 fn join(world: &mut World, main: Entity, drawn: &Drawn) {
     aim(world, main, &drawn.target);
-    aim_screens(world, std::slice::from_ref(&drawn.target));
     end(world, drawn);
     DRAWN.store(1, Ordering::Relaxed);
     SHAPES.store(0, Ordering::Relaxed);
@@ -595,11 +628,11 @@ fn aim_all(world: &mut World, drawn: &Drawn) {
     if test().is_some() {
         return;
     }
-    let targets: Vec<RenderTarget> = (drawn.images.iter())
-        .map(|image| image_target(image, drawn.scale))
+    let targets: Vec<Option<RenderTarget>> = (drawn.images.iter())
+        .map(|image| Some(image_target(image, drawn.scale)))
         .collect();
     let views = std::iter::once(&drawn.main).chain(&drawn.copies);
-    for (&camera, target) in views.zip(&targets) {
+    for (&camera, target) in views.zip(targets.iter().flatten()) {
         if (world.get::<RenderTarget>(camera)).is_none_or(|at| !same_target(at, target)) {
             aim(world, camera, target);
         }
@@ -628,13 +661,13 @@ fn image_target(image: &Handle<Image>, scale: Option<f32>) -> RenderTarget {
 
 /// Each player's HUD and menus draw to their own of `targets`. Those of a
 /// player without one draw nothing.
-fn aim_screens(world: &mut World, targets: &[RenderTarget]) {
+fn aim_screens(world: &mut World, targets: &[Option<RenderTarget>]) {
     let mut moved = Vec::new();
     for (entity, at, player, mut camera) in world
         .query::<(Entity, &RenderTarget, &PlayerScreen, &mut Camera)>()
         .iter_mut(world)
     {
-        let target = targets.get(player.0);
+        let target = targets.get(player.0).and_then(Option::as_ref);
         // Whether the first player's draw is for others to say
         // (`ui_view::host_composite`).
         if player.0 > 0 && camera.is_active != target.is_some() {
@@ -668,10 +701,44 @@ pub(crate) fn menu_whole(ui: &crate::ui_view::Ui) -> bool {
         && crate::sim_host::menu_holds_world(false, &ui.stack)
 }
 
+/// Each player's part of the window, in logical pixels. Empty while one view
+/// fills it.
+#[derive(Resource, Default, PartialEq)]
+pub(crate) struct Parts(Vec<Rect>);
+
+/// Where the pointer is in player `at`'s part of the window, in logical
+/// pixels. None while it is in another player's part.
+pub(crate) fn pointer(window: Option<&Window>, parts: Option<&Parts>, at: usize) -> Option<Vec2> {
+    let pointer = window?.cursor_position()?;
+    let Some(part) = parts.and_then(|parts| parts.0.get(at)) else {
+        return Some(pointer);
+    };
+    part.contains(pointer).then_some(pointer - part.min)
+}
+
+/// The player whose open menu fills the whole window and holds the game for
+/// everybody (`MENUS_WHOLE`), if one does. Nobody else can open a menu
+/// meanwhile.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MenuHolder(pub(crate) Option<usize>);
+
+/// Who `MenuHolder` is now. `filled` is whether something else fills the
+/// window, which the menu of a further player then waits for.
+fn menu_holder(world: &World, filled: bool) -> Option<usize> {
+    if players() == 1 {
+        return None;
+    }
+    if (world.get_resource::<crate::ui_view::Ui>()).is_some_and(menu_whole) {
+        return Some(0);
+    }
+    (1..players())
+        .find(|at| !filled && crate::player_screens::further_ui(world, *at).is_some_and(menu_whole))
+}
+
 /// Whether one view fills the window for every player here: a conversation,
 /// a movie, a script's fade, photo mode, a swoop race, a turret or a loading
-/// screen has it, or no game is played. So does a menu, when the players
-/// have set that (`MENUS_WHOLE`).
+/// screen has it, or no game is played. A menu fills it too when the players
+/// have set that (`MenuHolder`).
 fn whole(world: &World) -> bool {
     use crate::play_view::further::FurtherSeats;
     let Some(presented) = world.get_resource::<crate::sim_host::PresentedSnapshot>() else {
@@ -688,9 +755,7 @@ fn whole(world: &World) -> bool {
     let movie = world.get_resource::<crate::movie_view::Showing>();
     let loading = world.get_resource::<crate::sim_host::Loading>();
     let photo = world.get_resource::<crate::photo_mode::PhotoMode>();
-    let ui = world.get_resource::<crate::ui_view::Ui>();
     further.is_none()
-        || ui.is_some_and(menu_whole)
         || crate::fade_view::covered(&presented.0) > 0.0
         || photo.is_some_and(|photo| photo.is_on())
         || now.minigame.is_some()

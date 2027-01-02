@@ -45,21 +45,24 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bevy::math::Vec3;
 
+use crate::split_views::MOST_PLAYERS;
+
 /// Whether [Aim] raises a gun to the eye in the first-person view (the
 /// Combat options' "Aim down the sights"). The options set it as they are
-/// applied (`settings`).
-static SIGHTS: AtomicBool = AtomicBool::new(true);
+/// applied (`settings`). Like the two options below, each player on this
+/// machine has their own (0 is the first player).
+static SIGHTS: [AtomicBool; MOST_PLAYERS] = [const { AtomicBool::new(true) }; MOST_PLAYERS];
 
 /// Turns aiming down the sights on or off.
-pub fn set_sights(on: bool) {
-    SIGHTS.store(on, Ordering::Relaxed);
+pub fn set_sights(player: usize, on: bool) {
+    SIGHTS[player].store(on, Ordering::Relaxed);
 }
 
 /// Whether [Aim] raises a gun to the eye in the first-person view. With it
 /// off, a gun is pulled in toward the middle instead (`Poses::braced`), as
 /// the Heavy Repeating Blaster always is, and the crosshair stays.
-pub fn sights_on() -> bool {
-    SIGHTS.load(Ordering::Relaxed)
+pub fn sights_on(player: usize) -> bool {
+    SIGHTS[player].load(Ordering::Relaxed)
 }
 
 /// Whether a single pistol is held in both hands in the first-person view
@@ -67,11 +70,11 @@ pub fn sights_on() -> bool {
 /// the sights alike. The options set it as they are applied (`settings`),
 /// and the saber style key switches it (`grip_view`). It is off, one hand,
 /// until the options say otherwise.
-static BOTH_HANDS: AtomicBool = AtomicBool::new(false);
+static BOTH_HANDS: [AtomicBool; MOST_PLAYERS] = [const { AtomicBool::new(false) }; MOST_PLAYERS];
 
 /// Says whether a single pistol is held in both hands.
-pub fn set_pistol_grip(both: bool) {
-    BOTH_HANDS.store(both, Ordering::Relaxed);
+pub fn set_pistol_grip(player: usize, both: bool) {
+    BOTH_HANDS[player].store(both, Ordering::Relaxed);
 }
 
 /// Whether a single pistol looked through the own eyes is held in both
@@ -80,8 +83,8 @@ pub fn set_pistol_grip(both: bool) {
 /// same place either way, and the left hand holds it or not. Raising the
 /// pistol to the eye keeps the grip. A pair of pistols is always held one
 /// in each hand.
-pub fn pistol_grip() -> bool {
-    BOTH_HANDS.load(Ordering::Relaxed)
+pub fn pistol_grip(player: usize) -> bool {
+    BOTH_HANDS[player].load(Ordering::Relaxed)
 }
 
 /// How long (ms) a player's own gun waits, out of a fight, before it goes
@@ -89,18 +92,19 @@ pub fn pistol_grip() -> bool {
 /// `cast::lowers_by_itself`). 0 means that the option is off. The options
 /// set it as they are applied (`settings`). It is 4 seconds until they say
 /// otherwise.
-static LOW_READY_AFTER_MS: AtomicU32 = AtomicU32::new(4000);
+static LOW_READY_AFTER_MS: [AtomicU32; MOST_PLAYERS] =
+    [const { AtomicU32::new(4000) }; MOST_PLAYERS];
 
 /// Sets how long a player's own gun waits before it goes to the low ready
 /// by itself. None turns the option off.
-pub fn set_low_ready_after(ms: Option<u32>) {
-    LOW_READY_AFTER_MS.store(ms.unwrap_or(0), Ordering::Relaxed);
+pub fn set_low_ready_after(player: usize, ms: Option<u32>) {
+    LOW_READY_AFTER_MS[player].store(ms.unwrap_or(0), Ordering::Relaxed);
 }
 
 /// How long (ms) a player's own gun waits, out of a fight, before it goes
 /// to the low ready by itself. None while the option is off.
-pub fn low_ready_after_ms() -> Option<f64> {
-    match LOW_READY_AFTER_MS.load(Ordering::Relaxed) {
+pub fn low_ready_after_ms(player: usize) -> Option<f64> {
+    match LOW_READY_AFTER_MS[player].load(Ordering::Relaxed) {
         0 => None,
         ms => Some(f64::from(ms)),
     }

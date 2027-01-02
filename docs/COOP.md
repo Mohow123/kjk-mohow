@@ -101,10 +101,16 @@ Three have the top half and the two quarters below it. With the setting
 `display.split_three_equal` they have a quarter each, and the third quarter is
 at the bottom in the middle. Four players have a quarter each. The world is simulated once and its characters are posed once for all the views.
 A conversation, a movie, a script's fade, photo mode and a loading screen use
-the whole window. Each player's HUD is in their own part, and so are the first
-player's menus. With the setting `display.split_menus_whole`, an open menu
-fills the whole window and holds the game. The other players have no menus
-yet.
+the whole window. Each player's HUD and menus are in their own part, and a
+menu of one player does not stop the others (`game::ui_view::further`). With the setting
+`display.split_menus_whole`, an open menu of any player fills the whole window
+and holds the game for everybody until it closes. Only the first player saves, loads and quits the
+game.
+
+What one player does changes nothing for the others. Each player has their own
+lock-on, aim assist, camera orbit and zoom, low ready, pistol grip, vibration,
+power wheel and open screens (`game::player_screens`). "State of its own for
+each player" below says how a feature is written for that.
 
 Each player has personal settings (`settings::personal`): the bindings and how
 the controls feel, the camera, aim assist, the reticles, the HUD, and the
@@ -123,6 +129,50 @@ mouse, to any player (`split_input`). The keyboard stays with the first player w
 that player has no controller, so that the menus can always be used. A player
 whose controller is unplugged gets it back when it is connected again. The game
 waits until then.
+
+### State of its own for each player
+
+This is a rule for every feature that is here now and for every new one. If a
+feature remembers something that one player did, chose or sees, each player on
+the machine has their own copy of it. Lock-on is an example. When the first
+player locks on to an enemy, only the first player's camera turns to it.
+
+To decide where a value belongs, ask whether two players could need different
+values at the same moment.
+
+| The value is | Examples | Where it goes |
+|---|---|---|
+| One player's | The locked target, an open menu, the camera's zoom, a held button, a timer that a button started | A resource named with `own_resource` |
+| One player's choice in the menus | Aim assist, the reticles, the bindings | A setting that `settings::personal` names, read with `own_settings` or `Settings::of_player` |
+| The same for everybody | The world, the graphics settings, the sound volume, a cutscene | An ordinary resource |
+
+A feature for one player is added in these steps.
+
+1. Keep its state in a resource. Do not keep it in a `static` or in a field of
+   a resource that all players use. Where a `static` cannot be avoided, make it
+   an array of `split_views::MOST_PLAYERS` values and pass the player's number.
+2. Call `init_resource` and then `own_resource` for that resource in the plugin.
+   A resource that the game itself does not have is not given to the other
+   players either, and a system that reads it then finds nothing. Each further player then
+   has their own, and it is in place of the first player's while that player's
+   systems run.
+3. Add the systems for the first player as usual. Add the same systems for the
+   other players with `further_systems`, in the phase `Input`, `Screens` or
+   `View`. A `Local` in such a system is already each player's own.
+4. Read the player's seat from `OwnSeat` and the player's buttons from
+   `Actions`. Do not assume seat 0, and do not read a controller or the keyboard
+   directly. Take the player's camera from `OwnCamera`.
+5. If something happens for the whole machine, such as pausing the game or
+   limiting the frame rate, decide what it does while only one player asks for
+   it, and write that down. An open menu of one player, for example, does not
+   limit the frame rate for the others.
+6. Add a probe in which each player uses the feature in turn while the others do
+   nothing. It fails if anything changes for another player.
+   `lock_on_each_player_alone`, `split_own_view` and `split_own_menu` are
+   examples.
+
+The console reaches a further player's screens with `ui player 2 open
+inventory`, which helps to check a screen by eye.
 
 ## The remote droid
 Design: `docs/superpowers/specs/2026-10-29-remote-droid-design.md`; its

@@ -123,7 +123,8 @@ fn stick_key(stick: Vec2) -> Option<Key> {
     })
 }
 
-/// This frame's input for the screens. A move one device makes is kept out
+/// This frame's input for the screens, whose part of the window `pointer` is
+/// in. A move one device makes is kept out
 /// when another device made the same move a moment before
 /// (`input_devices::Echoes`). The keyboard and the mouse move nothing while
 /// the game does not read them (`Reading`, "Controller only"), but text
@@ -137,7 +138,7 @@ pub(crate) fn gather(
     wheel: &mut MessageReader<MouseWheel>,
     pads: Option<(&crate::pad::Pads, bool)>,
     pad_map: Option<&crate::pad::PadMap>,
-    window: Option<&Window>,
+    pointer: Option<Vec2>,
     window_size: Vec2,
     dt: f32,
     held: &mut Held,
@@ -219,9 +220,7 @@ pub(crate) fn gather(
             MouseScrollUnit::Pixel => event.y / 40.0,
         };
     }
-    let pointer = window
-        .and_then(Window::cursor_position)
-        .filter(|_| reading.keys);
+    let pointer = pointer.filter(|_| reading.keys);
     input.moved = pointer.is_some() && pointer != *last_pointer;
     *last_pointer = pointer;
     input.pointer = pointer.map(|at| [at.x, at.y]);

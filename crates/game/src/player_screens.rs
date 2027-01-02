@@ -65,6 +65,7 @@ pub struct FurtherPlayersRun(pub Phase);
 
 /// One kind of resource that each player has one of.
 struct Own {
+    kind: std::any::TypeId,
     /// Puts the player's in the place of the first player's. Says when the
     /// first player's last changed, where there is one.
     swap_in: Box<dyn Fn(&mut World, &mut World) -> Option<Tick> + Send + Sync>,
@@ -145,7 +146,13 @@ impl OwnResources for App {
         make: fn(&World) -> R,
     ) -> &mut App {
         let mut registered = self.world_mut().get_resource_or_init::<Registered>();
+        // A second swap of one resource would put the first player's back.
+        let kind = std::any::TypeId::of::<R>();
+        if registered.own.iter().any(|own| own.kind == kind) {
+            return self;
+        }
         registered.own.push(Own {
+            kind,
             swap_in: Box::new(move |own, world| swap_in::<R>(own, world, make)),
             swap_out: swap_out::<R>,
         });
@@ -230,6 +237,75 @@ fn run(world: &mut World, phase: Phase) {
     world.insert_resource(registered);
 }
 
+/// The game ended, so nobody else plays here. The next game starts with
+/// nothing of theirs.
+pub(crate) fn uninstall(world: &mut World) {
+    world.remove_resource::<FurtherSeats>();
+    world.insert_resource(FurtherTold::default());
+    world.insert_resource(Forwarded::default());
+    let seats = (world.get_resource_mut::<Seats>()).map(|mut seats| std::mem::take(&mut *seats));
+    if let Some(mut seats) = seats {
+        for at in 1..crate::split_views::MOST_PLAYERS {
+            if let Some(own) = seats.world_mut(at) {
+                crate::ui_view::further::forget(own, world);
+            }
+        }
+        world.insert_resource(seats);
+    }
+    if let Some(mut registered) = world.remove_resource::<Registered>() {
+        for own in registered.scripted.values_mut() {
+            crate::ui_view::further::forget(own, world);
+        }
+        registered.made.clear();
+        registered.scripted.clear();
+        world.insert_resource(registered);
+    }
+}
+
+/// What the further players asked for on their screens that is the same for
+/// everybody, such as a graphics setting. The game takes it from the first
+/// player's screens in the next frame (`take_forwarded`).
+#[derive(Resource, Default)]
+pub(crate) struct Forwarded(pub(crate) Vec<ui::intent::Intent>);
+
+fn take_forwarded(
+    mut forwarded: ResMut<Forwarded>,
+    mut intents: ResMut<crate::ui_view::UiIntents>,
+) {
+    if !forwarded.0.is_empty() {
+        intents.0.append(&mut forwarded.0);
+    }
+}
+
+/// What the host told each further player since that player's screens last
+/// took it (`hear_told`).
+#[derive(Resource, Default)]
+pub(crate) struct FurtherTold(pub(crate) BTreeMap<usize, crate::solo::Told>);
+
+/// What the host told the player goes to their feedback and their screens.
+/// A movie, the credits and the end of the game fill the whole window, and
+/// the first player is told of them too, so they are left to that player.
+fn hear_told(
+    running: Res<Running>,
+    mut waiting: ResMut<FurtherTold>,
+    told: Option<ResMut<crate::loot::Told>>,
+    shown: Option<ResMut<crate::script_screens::Shown>>,
+) {
+    use sim::notice::Screen;
+    let Some(news) = waiting.0.remove(&running.0) else {
+        return;
+    };
+    if let Some(mut told) = told {
+        told.0.extend(news.notices);
+    }
+    if let Some(mut shown) = shown {
+        let own = (news.screens.into_iter()).filter(|screen| {
+            !matches!(screen, Screen::Movie { .. } | Screen::Credits | Screen::End)
+        });
+        shown.0.extend(own);
+    }
+}
+
 /// The resources of `game` that each player has of their own, and the
 /// systems that run the further players' (see the module's docs).
 pub struct PlayerScreensPlugin;
@@ -254,21 +330,30 @@ impl Plugin for PlayerScreensPlugin {
             .own_resource::<Outgoing>(fresh)
             .own_resource::<BarUse>(fresh)
             .own_resource::<Targeted>(fresh)
-            // Nothing locks on for them yet, and no lock of the first
-            // player's is theirs.
             .own_resource::<crate::hud_api::ActionLockState>(fresh)
             .own_resource::<SelectedPower>(fresh)
-            // What shakes their controller. Nothing plays it yet
-            // (`unplayed`).
-            .own_resource::<Messages<crate::pad::Rumble>>(fresh)
-            .further_systems(Phase::View, |schedule| {
-                schedule.add_systems(unplayed.after(crate::ui_view::Floated));
-            })
+            .own_resource::<crate::ui_view::UiOpen>(fresh)
             // Their interface, and the duel options that it reads.
             .own_resource::<crate::settings::DuelOptions>(|world| {
                 world.resource::<crate::settings::DuelOptions>().clone()
             })
+            .own_resource::<crate::ui_view::UiIntents>(fresh)
             .own_resource::<Ui>(interface);
+        app.init_resource::<Forwarded>()
+            .init_resource::<FurtherTold>()
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(
+                    hear_told
+                        .before(crate::character::Viewed)
+                        .before(crate::ui_view::Stepped),
+                );
+            })
+            .add_systems(
+                Update,
+                take_forwarded
+                    .run_if(resource_exists::<crate::ui_view::UiIntents>)
+                    .before(crate::ui_view::Stepped),
+            );
         app.add_systems(
             PreUpdate,
             (|world: &mut World| run(world, Phase::Input))
@@ -299,12 +384,16 @@ impl Plugin for PlayerScreensPlugin {
     }
 }
 
-/// What would shake a further player's controller is dropped, so that it does
-/// not pile up.
-fn unplayed(shakes: Option<ResMut<Messages<crate::pad::Rumble>>>) {
-    if let Some(mut shakes) = shakes {
-        shakes.bypass_change_detection().clear();
-    }
+/// The settings of the player whose systems run now, for what is made of them
+/// when it is first needed.
+pub fn own_settings(world: &World) -> crate::settings::Settings {
+    let at = world
+        .get_resource::<Running>()
+        .map_or(0, |running| running.0);
+    (world.get_resource::<crate::settings::Settings>())
+        .map_or_else(crate::settings::Settings::defaults, |settings| {
+            settings.of_player(at)
+        })
 }
 
 /// The composites that draw the interface of the player whose systems run
@@ -366,9 +455,19 @@ fn interface(world: &World) -> Ui {
     Ui::new(
         ui::screen::Stack::new(ui::screens::open),
         None,
-        ui::vm::ViewModel::default(),
+        ui::vm::ViewModel {
+            further: true,
+            ..default()
+        },
         headless.is_some_and(|headless| headless.0),
     )
+}
+
+/// The interface of the further player `at`, which their own world keeps.
+pub(crate) fn further_ui(world: &World, at: usize) -> Option<&Ui> {
+    let with_devices = (world.get_resource::<Seats>()).and_then(|seats| seats.world(at));
+    let own = with_devices.or_else(|| world.get_resource::<Registered>()?.scripted.get(&at))?;
+    own.get_resource::<Ui>()
 }
 
 /// The world that keeps what is player `at`'s own (1 is the second player).

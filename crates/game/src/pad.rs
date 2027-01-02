@@ -2982,16 +2982,26 @@ fn heard(
     }
 }
 
-fn rumble(
+/// The shakes asked for go to the controllers of the player whose they are.
+pub(crate) fn rumble(
     mut asked: MessageReader<Rumble>,
     feel: Option<Res<PadFeel>>,
     actions: Res<Actions>,
     gamepads: Query<Entity, With<Gamepad>>,
+    (own, further): (
+        Option<Res<OwnPad>>,
+        Option<Res<crate::player_screens::Running>>,
+    ),
     mut requests: MessageWriter<GamepadRumbleRequest>,
 ) {
     let on = feel.is_none_or(|feel| feel.rumble) && matches!(actions.device, Device::Pad(_));
     for shake in asked.read().filter(|_| on) {
-        for gamepad in &gamepads {
+        // The first player has every controller that no other player has.
+        let pads: Vec<Entity> = match further {
+            Some(_) => own.iter().filter_map(|own| own.0).collect(),
+            None => gamepads.iter().collect(),
+        };
+        for gamepad in pads {
             requests.write(GamepadRumbleRequest::Add {
                 gamepad,
                 duration: std::time::Duration::from_secs_f32(shake.seconds),
@@ -3002,6 +3012,18 @@ fn rumble(
             });
         }
     }
+}
+
+/// The controller of a further player on this machine, while their systems
+/// run (`player_screens`). The game's world does not read it, so it is not
+/// among the controllers there.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub(crate) struct OwnPad(pub Option<Entity>);
+
+/// The shakes a further player's controller played are gone, so that they do
+/// not pile up.
+fn played(mut shakes: ResMut<Messages<Rumble>>) {
+    shakes.bypass_change_detection().clear();
 }
 
 /// Where `Actions` is read: play's systems run after it.
@@ -3050,6 +3072,16 @@ pub struct PadPlugin;
 
 impl Plugin for PadPlugin {
     fn build(&self, app: &mut App) {
+        use crate::player_screens::{OwnResources, Phase, fresh};
+        app.own_resource::<Messages<Rumble>>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(
+                    (
+                        felt, fired, forced, perfected, injected, shielded, rumble, played,
+                    )
+                        .chain(),
+                );
+            });
         app.add_plugins(SticksPlugin)
             .init_resource::<Actions>()
             .init_resource::<ModActions>()

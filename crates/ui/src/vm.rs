@@ -1947,6 +1947,9 @@ pub struct DeviceView {
 #[serde(default)]
 pub struct ViewModel {
     pub split: SplitView,
+    /// These are the screens of a further player on one machine. The game is
+    /// the first player's to save, load and quit.
+    pub further: bool,
     /// The party member the in-game pages show (`viewed`'s).
     pub character: Option<CharacterView>,
     /// The party: the player's own character, then its companions.

@@ -1851,7 +1851,11 @@ impl View {
     /// The angles (degrees) of the view the camera was built from this frame:
     /// the watched body's, blended between ticks as `third_person` takes
     /// them.
-    pub fn drawn_view(&self) -> Option<[f32; 3]> {
+    /// `player` is 0 for the first player.
+    pub fn drawn_view(&self, player: usize) -> Option<[f32; 3]> {
+        if let Some(at) = player.checked_sub(1) {
+            return self.further_view(at);
+        }
         let own = self.own.at(self.me);
         self.subject(self.render_ms, own.as_ref()).map(|at| at.view)
     }
@@ -2582,128 +2586,151 @@ pub(crate) fn settle_orbit(orbit: &mut crate::camera_tune::Orbit, free_orbit: Op
 /// camera's range, past its nearest into the own eyes and back out of
 /// them. The view key (`Action::View`, F1 unless rebound) turns between
 /// the own eyes and JA's camera. The settings keep the choices.
-#[allow(clippy::too_many_arguments)]
 fn view_keys(
-    actions: Option<Res<crate::pad::Actions>>,
-    screens: Option<Res<crate::ui_view::UiOpen>>,
-    mut tune: Option<ResMut<crate::camera_tune::CameraTune>>,
-    orbit: Option<ResMut<crate::camera_tune::Orbit>>,
-    ui: Option<ResMut<crate::ui_view::Ui>>,
-    mut settings: Option<ResMut<crate::settings::Settings>>,
+    mut keys: ViewKeys,
     mut view: ResMut<View>,
-    lock: Option<Res<crate::hud_api::ActionLockState>>,
-    modes: Option<Res<crate::combat_modes::ActiveModeCapabilities>>,
     mut host_rig: Option<ResMut<crate::combat_modes::HostCameraRig>>,
 ) {
-    if let Some(tune) = tune.as_deref().filter(|_| view.tuned) {
-        view.tune = *tune;
-    }
-    let kotor_rig = modes
-        .as_deref()
-        .is_some_and(|m| m.has(sim::hooks::ModeCaps::KOTOR_RIG));
-    let zoom = orbit.map_or(0.0, |mut orbit| {
-        orbit.free = view.following;
-        orbit.first = view.own_eyes;
-        // The character stands while the camera turns around it only with
-        // its weapons put away, the player's options standing and Always
-        // Face Forward off: the melee and guns cameras always face forward.
-        // Locked on, or under a Classic KOTOR camera rig, the character never
-        // enters JA free-orbit stand/run mode.
-        let locked = lock.as_deref().is_some_and(|lock| lock.on);
-        let face_forward = view.tune.face_forward || locked;
-        orbit.may_stand =
-            !kotor_rig && view.following && view.tuned && view.holstered && !face_forward;
-        settle_orbit(&mut orbit, view.free_orbit);
-        view.orbit = [orbit.yaw, orbit.pitch];
-        view.locked = locked;
-        view.lock_yaw = lock.as_deref().and_then(|lock| lock.camera_yaw);
-        view.recentring = lock.as_deref().is_some_and(|lock| lock.recentring);
-        view.lock_point = lock.as_deref().and_then(|lock| lock.point);
-        view.loose = orbit.may_stand;
-        // A turn just handed to the character: the camera holds its heading
-        // until the view it follows has turned there. The mouse's turns
-        // meanwhile, of the character or the camera around it, turn the
-        // heading held too, so the camera turns with the mouse and nothing
-        // else.
-        if view.following {
-            let turned = [-orbit.turned.x, orbit.turned.y];
-            view.looked += turned[0];
-            if orbit.hand != Vec2::ZERO || view.handed.is_some() {
-                let [yaw, pitch] = view.handed.unwrap_or([0.0; 2]);
-                view.handed = Some([yaw + turned[0], pitch + turned[1]]);
-            } else if let Some((held, _)) = view.hold.as_mut() {
-                *held = [held[0] + turned[0], held[1] + turned[1]];
-            }
-        }
-        view.swapped = orbit.swapped;
-        let zoom = orbit.take_zoom();
-        if view.tuned { zoom } else { 0.0 }
-    });
-    let Some(actions) = actions else {
-        return;
-    };
-    if screens.is_some_and(|open| open.0) {
-        return;
-    }
-    let mut first = view.camera_mode == CameraMode::First;
-    // The zoom moves the range of the camera in use (the one the camera is
-    // most of the way into): the guns' while one is readied, the melee
-    // camera's while a melee weapon or the fists are, else the default
-    // camera's. A weapon's camera that uses the default camera's settings
-    // zooms the default camera.
-    let (armed, gun) = view.camera.blends(view.tune.glide);
-    let range = match (armed >= 0.5, gun >= 0.5) {
-        (true, true) if view.tune.gun.is_some() => crate::camera_tune::GUN_RANGE_KEY,
-        (true, false) if view.tune.melee.is_some() => crate::camera_tune::MELEE_RANGE_KEY,
-        _ => crate::camera_tune::RANGE_KEY,
-    };
-    let mut ranged = None;
-    match view.camera_mode {
-        CameraMode::Third if zoom != 0.0 => {
-            let now = settings.as_ref().and_then(|settings| settings.value(range));
-            match crate::camera_tune::zoomed(now, zoom) {
-                Some(share) => ranged = Some(share).filter(|share| Some(share.as_str()) != now),
-                None => first = true,
-            }
-        }
-        CameraMode::First if zoom < 0.0 => {
-            first = false;
-            ranged = Some(crate::camera_tune::NEAREST.to_string());
-        }
-        _ => {}
-    }
-    if actions.pressed(crate::settings::Action::View) {
-        first = match view.camera_mode {
-            CameraMode::Third => true,
-            CameraMode::First => false,
-            _ => first,
-        };
-    }
-    // Kept at once (the view runs after the screens' settings are taken),
-    // the camera and the screens' copy brought up to date.
-    if let (Some(share), Some(settings)) = (ranged, settings.as_mut()) {
-        settings.apply(range, &share);
-        view.tune = settings.camera();
-        if let Some(tune) = tune.as_mut() {
-            **tune = view.tune;
-        }
-        if let Some(mut ui) = ui {
-            settings.shown(&mut ui);
-        }
-    }
-    let mode = match view.camera_mode {
-        CameraMode::Third | CameraMode::First if first => CameraMode::First,
-        CameraMode::Third | CameraMode::First => CameraMode::Third,
-        other => other,
-    };
-    if mode != view.camera_mode {
-        view.camera_mode = mode;
-        if let Some(settings) = settings.as_mut() {
-            settings.keep_first_person(first);
-        }
-    }
+    keys.take(&mut view, 0);
     if let Some(rig) = host_rig.as_deref_mut() {
         rig.set_first_person(view.camera_mode == CameraMode::First);
+    }
+}
+
+/// What `view_keys` reads of one player's keys, and where it keeps what they
+/// chose.
+#[derive(bevy::ecs::system::SystemParam)]
+struct ViewKeys<'w> {
+    actions: Option<Res<'w, crate::pad::Actions>>,
+    screens: Option<Res<'w, crate::ui_view::UiOpen>>,
+    tune: Option<ResMut<'w, crate::camera_tune::CameraTune>>,
+    orbit: Option<ResMut<'w, crate::camera_tune::Orbit>>,
+    ui: Option<ResMut<'w, crate::ui_view::Ui>>,
+    settings: Option<ResMut<'w, crate::settings::Settings>>,
+    lock: Option<Res<'w, crate::hud_api::ActionLockState>>,
+    modes: Option<Res<'w, crate::combat_modes::ActiveModeCapabilities>>,
+}
+
+impl ViewKeys<'_> {
+    /// `player`'s keys move the camera that `view` has now: the first
+    /// player's (0), or a further player's while it is swapped in
+    /// (`further::own_keys`).
+    fn take(&mut self, view: &mut View, player: usize) {
+        let keys = self;
+        if let Some(tune) = keys.tune.as_deref().filter(|_| view.tuned) {
+            view.tune = *tune;
+        }
+        let kotor_rig = keys
+            .modes
+            .as_deref()
+            .is_some_and(|m| m.has(sim::hooks::ModeCaps::KOTOR_RIG));
+        let lock = keys.lock.as_deref();
+        let zoom = keys.orbit.as_mut().map_or(0.0, |orbit| {
+            orbit.free = view.following;
+            orbit.first = view.own_eyes;
+            // The character stands while the camera turns around it only with
+            // its weapons put away, the player's options standing and Always
+            // Face Forward off: the melee and guns cameras always face forward.
+            // Locked on, or under a Classic KOTOR camera rig, the character never
+            // enters JA free-orbit stand/run mode.
+            let locked = lock.is_some_and(|lock| lock.on);
+            let face_forward = view.tune.face_forward || locked;
+            orbit.may_stand =
+                !kotor_rig && view.following && view.tuned && view.holstered && !face_forward;
+            settle_orbit(orbit, view.free_orbit);
+            view.orbit = [orbit.yaw, orbit.pitch];
+            view.locked = locked;
+            view.lock_yaw = lock.and_then(|lock| lock.camera_yaw);
+            view.recentring = lock.is_some_and(|lock| lock.recentring);
+            view.lock_point = lock.and_then(|lock| lock.point);
+            view.loose = orbit.may_stand;
+            // A turn just handed to the character: the camera holds its heading
+            // until the view it follows has turned there. The mouse's turns
+            // meanwhile, of the character or the camera around it, turn the
+            // heading held too, so the camera turns with the mouse and nothing
+            // else.
+            if view.following {
+                let turned = [-orbit.turned.x, orbit.turned.y];
+                view.looked += turned[0];
+                if orbit.hand != Vec2::ZERO || view.handed.is_some() {
+                    let [yaw, pitch] = view.handed.unwrap_or([0.0; 2]);
+                    view.handed = Some([yaw + turned[0], pitch + turned[1]]);
+                } else if let Some((held, _)) = view.hold.as_mut() {
+                    *held = [held[0] + turned[0], held[1] + turned[1]];
+                }
+            }
+            view.swapped = orbit.swapped;
+            let zoom = orbit.take_zoom();
+            if view.tuned { zoom } else { 0.0 }
+        });
+        let Some(actions) = keys.actions.as_deref() else {
+            return;
+        };
+        if keys.screens.as_ref().is_some_and(|open| open.0) {
+            return;
+        }
+        let mut first = view.camera_mode == CameraMode::First;
+        // The zoom moves the range of the camera in use (the one the camera is
+        // most of the way into): the guns' while one is readied, the melee
+        // camera's while a melee weapon or the fists are, else the default
+        // camera's. A weapon's camera that uses the default camera's settings
+        // zooms the default camera.
+        let (armed, gun) = view.camera.blends(view.tune.glide);
+        let range = match (armed >= 0.5, gun >= 0.5) {
+            (true, true) if view.tune.gun.is_some() => crate::camera_tune::GUN_RANGE_KEY,
+            (true, false) if view.tune.melee.is_some() => crate::camera_tune::MELEE_RANGE_KEY,
+            _ => crate::camera_tune::RANGE_KEY,
+        };
+        let mut ranged = None;
+        match view.camera_mode {
+            CameraMode::Third if zoom != 0.0 => {
+                let own = (keys.settings.as_ref()).map(|settings| settings.of_player(player));
+                let now = own.as_ref().and_then(|settings| settings.value(range));
+                match crate::camera_tune::zoomed(now, zoom) {
+                    Some(share) => ranged = Some(share).filter(|share| Some(share.as_str()) != now),
+                    None => first = true,
+                }
+            }
+            CameraMode::First if zoom < 0.0 => {
+                first = false;
+                ranged = Some(crate::camera_tune::NEAREST.to_string());
+            }
+            _ => {}
+        }
+        // A further player's key is read with their controller
+        // (`split_input::route`).
+        if player == 0 && actions.pressed(crate::settings::Action::View) {
+            first = match view.camera_mode {
+                CameraMode::Third => true,
+                CameraMode::First => false,
+                _ => first,
+            };
+        }
+        // Kept at once (the view runs after the screens' settings are taken),
+        // the camera and the screens' copy brought up to date.
+        if let (Some(share), Some(settings)) = (ranged, keys.settings.as_mut()) {
+            settings.apply_for(player, range, &share);
+            let own = settings.of_player(player);
+            view.tune = own.camera();
+            if let Some(tune) = keys.tune.as_mut() {
+                **tune = view.tune;
+            }
+            if let Some(ui) = keys.ui.as_mut() {
+                own.shown(ui);
+            }
+        }
+        let mode = match view.camera_mode {
+            CameraMode::Third | CameraMode::First if first => CameraMode::First,
+            CameraMode::Third | CameraMode::First => CameraMode::Third,
+            other => other,
+        };
+        if mode != view.camera_mode {
+            view.camera_mode = mode;
+            if let Some(settings) = keys.settings.as_mut() {
+                let kept = if first { "first" } else { "third" };
+                settings.apply_for(player, "camera.view", kept);
+            }
+        }
     }
 }
 

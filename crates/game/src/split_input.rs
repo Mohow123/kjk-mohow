@@ -38,8 +38,8 @@ use bevy::input::gamepad::{
 };
 use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, keyboard_input_system};
 use bevy::input::mouse::{
-    AccumulatedMouseMotion, MouseButtonInput, MouseMotion, MouseWheel,
-    accumulate_mouse_motion_system, accumulate_mouse_scroll_system, mouse_button_input_system,
+    MouseButtonInput, MouseMotion, MouseWheel, accumulate_mouse_motion_system,
+    accumulate_mouse_scroll_system, mouse_button_input_system,
 };
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -47,8 +47,8 @@ use sim::Seat;
 use sim::{Command, Snapshot};
 
 use crate::hud_api::BarUse;
-use crate::pad::{Actions, ModActions, PadFeel, PadMap, PadPresses, Settled, SticksPlugin};
-use crate::settings::{MouseFeel, Settings};
+use crate::pad::{Actions, ModActions, PadMap, PadPresses, Settled, SticksPlugin};
+use crate::settings::Settings;
 use crate::sim_host::{Controls, InHand, Look, player_command};
 use crate::target_view::Autopilot;
 
@@ -157,6 +157,8 @@ struct Further {
     /// Whether they have the keyboard and the mouse.
     keys: bool,
     look: Option<Look>,
+    /// What they hold and press this frame, as play takes it (`read_own`).
+    asked: Actions,
     controls: Controls,
 }
 
@@ -175,7 +177,11 @@ impl Further {
             .init_resource::<PadPresses>()
             .init_resource::<Time>()
             .insert_resource(crate::movie_view::Showing(false))
-            .add_systems(PreUpdate, crate::pad::sample.after(Settled));
+            .init_resource::<OwnMenu>()
+            .add_systems(
+                PreUpdate,
+                (crate::pad::sample, read_menu).chain().after(Settled),
+            );
         // A few short systems, run by the thread that waits for them.
         crate::executors::one_thread(app.main_mut());
         app.finish();
@@ -197,6 +203,7 @@ impl Further {
             held: None,
             keys: false,
             look: None,
+            asked: Actions::default(),
             controls: Controls::default(),
         }
     }
@@ -273,6 +280,23 @@ impl Seats {
         self.keys
     }
 
+    /// Whether the further player who has the keyboard and the mouse has a
+    /// screen open.
+    pub(crate) fn keys_in_menu(&self) -> bool {
+        self.in_menu(self.keys)
+    }
+
+    /// Whether every further player has a screen open. True without any.
+    pub(crate) fn all_in_menus(&self) -> bool {
+        (1..=self.players.len()).all(|at| self.in_menu(at))
+    }
+
+    fn in_menu(&self, at: usize) -> bool {
+        (self.world(at))
+            .and_then(|own| own.get_resource::<crate::ui_view::UiOpen>())
+            .is_some_and(|open| open.0)
+    }
+
     /// The first further player with nothing to play with: no keyboard, and
     /// a controller that is unplugged or none yet. 1 for the second player.
     pub fn lost(&self) -> Option<usize> {
@@ -301,6 +325,19 @@ impl Seats {
         Some(&mut player.world)
     }
 
+    pub(crate) fn world(&self, at: usize) -> Option<&World> {
+        let player = self.players.get(at.checked_sub(1)?)?.as_ref()?;
+        Some(&player.world)
+    }
+
+    /// The hold bit of player `at`'s low ready (`holster_view`), 0 while their
+    /// weapon is not held low.
+    pub(crate) fn lowered(&mut self, at: usize) -> u16 {
+        (self.world_mut(at))
+            .and_then(|own| own.get_resource::<crate::sim_host::CameraAim>())
+            .map_or(0, |aim| aim.1)
+    }
+
     /// What player `at` asks of the host, as `loot::Outgoing` has the first
     /// player's.
     pub fn asks(&mut self, at: usize) -> Vec<sim::action::Action> {
@@ -316,8 +353,8 @@ impl Seats {
         Some(player.actions())
     }
 
-    /// The look of player `at` in `snapshot`, turned by this frame's stick,
-    /// and what they chose this frame. Called once a frame.
+    /// The look of player `at` in `snapshot`, turned as their input says this
+    /// frame (`read_own`), and what they chose. Called once a frame.
     pub fn turn(&mut self, at: usize, snapshot: &Snapshot, seat: Option<Seat>) {
         let Some(player) = at
             .checked_sub(1)
@@ -326,41 +363,29 @@ impl Seats {
         else {
             return;
         };
+        let read =
+            (player.world.get_resource_mut::<OwnInput>()).and_then(|mut own| own.read.take());
+        player.asked = Actions::default();
         let Some(seat) = seat else {
             player.look = None;
+            player.world.remove_resource::<OwnInput>();
             return;
         };
-        let body = snapshot.body(seat);
-        let raised = body
-            .and_then(|entity| entity.fighter.as_ref())
-            .filter(|fighter| fighter.alive())
-            .map_or(0.0, |fighter| fighter.shooting.aim_share());
-        let ads = (player.world.get_resource::<PadFeel>()).map_or(1.0, |feel| feel.ads);
-        let actions = player.actions();
-        let turn = crate::pad::aimed_turn(
-            actions.turn,
-            raised,
-            ads,
-            crate::camera_tune::aimed_zoom(None),
-        );
-        let held = crate::sim_host::held_pitch(snapshot, seat);
         let look = player
             .look
             .get_or_insert_with(|| Look::resumed(snapshot, seat, 0.0));
-        let mouse = crate::sim_host::mouse_look(
-            (player.world.get_resource::<AccumulatedMouseMotion>()).filter(|_| player.keys),
-            player.world.get_resource::<MouseFeel>(),
-            true,
-        );
-        // An open power wheel takes the mouse and the right stick, as it
-        // takes the first player's (`sim_host::PlayerInput`).
-        let wheeling = (player.world)
-            .get_resource::<crate::hud_api::ActionWheelState>()
-            .is_some_and(|wheel| wheel.open);
-        let by = if wheeling { Vec2::ZERO } else { turn + mouse };
-        look.turn(by, held);
-        let talk = snapshot.talk_for(seat);
-        player.controls.update(&actions, talk, None);
+        if let Some(read) = read {
+            if let Some(turn) = read.turn {
+                look.turn(turn, crate::sim_host::held_pitch(snapshot, seat));
+            }
+            player.asked = read.actions.unwrap_or_default();
+            let talk = snapshot.talk_for(seat);
+            player.controls.update(&player.asked, talk, None);
+        }
+        player.world.insert_resource(OwnInput {
+            look: Some(*look),
+            read: None,
+        });
     }
 
     /// The command of player `at` for a tick, whose seat moves the body it
@@ -375,7 +400,7 @@ impl Seats {
         let look = player.look?;
         let bar = (player.world.get_resource::<BarUse>()).cloned();
         let bar = bar.unwrap_or_default();
-        let keys = player_command(&player.actions(), look, (&player.controls, &bar), || {
+        let keys = player_command(&player.asked, look, (&player.controls, &bar), || {
             InHand::of(snapshot, level, seat)
         });
         // A walk to a target steers in the player's place, as it does in the
@@ -637,6 +662,8 @@ fn step(seats: &mut Seats, world: &World) -> Vec<usize> {
         let own = &mut player.world;
         own.insert_resource(time);
         own.insert_resource(crate::movie_view::Showing(busy));
+        let pad = player.held.as_ref().filter(|held| held.plugged);
+        own.insert_resource(crate::pad::OwnPad(pad.map(|held| held.pad)));
         if let Some(settings) = &settings
             && (settings.is_changed() || !own.contains_resource::<PadMap>())
         {
@@ -645,7 +672,11 @@ fn step(seats: &mut Seats, world: &World) -> Vec<usize> {
             own.insert_resource(settings.pad());
             own.insert_resource(settings.keys());
             own.insert_resource(settings.mouse());
+            own.insert_resource(settings.camera());
+            own.insert_resource(settings.aim_assist());
+            settings.hold_guns(at);
         }
+        own.resource_mut::<OwnMenu>().keys = player.keys;
         own.run_schedule(Main);
         own.clear_trackers();
         if player.actions().pressed(crate::settings::Action::View) {
@@ -902,11 +933,96 @@ fn connected(world: &mut World) -> BTreeMap<Nth, GamepadConnection> {
         .collect()
 }
 
+/// What a further player's devices do on that player's own screens this
+/// frame (`ui_input::gather`).
+#[derive(Resource, Default)]
+pub(crate) struct OwnMenu {
+    pub(crate) input: ui::input::UiInput,
+    /// Whether the player has the keyboard and the mouse, and so a pointer.
+    pub(crate) keys: bool,
+    held: crate::ui_input::Held,
+}
+
+/// Reads the player's devices for their screens, in the player's own world.
+/// The size of their part of the window and the pointer in it are not known
+/// there (`ui_view::further`).
+fn read_menu(
+    (keys, mouse): (
+        Option<Res<ButtonInput<KeyCode>>>,
+        Option<Res<ButtonInput<MouseButton>>>,
+    ),
+    (mut typed, mut wheel): (MessageReader<KeyboardInput>, MessageReader<MouseWheel>),
+    (pads, map): (crate::pad::Pads, Option<Res<PadMap>>),
+    ui: Option<Res<crate::ui_view::Ui>>,
+    time: Res<Time>,
+    mut menu: ResMut<OwnMenu>,
+) {
+    let open = ui.is_some_and(|ui| ui.stack.is_open());
+    let menu = &mut *menu;
+    menu.input = crate::ui_input::gather(
+        keys.as_deref(),
+        mouse.as_deref(),
+        &mut typed,
+        &mut wheel,
+        Some((&pads, open)),
+        map.as_deref(),
+        None,
+        Vec2::ZERO,
+        time.delta_secs(),
+        &mut menu.held,
+        &mut None,
+        crate::input_devices::Reading::ALL,
+    );
+}
+
+/// Where a further player looks, and what their input asks for this frame.
+/// The same code reads it as the first player's (`sim_host::PlayerInput`).
+#[derive(Resource, Default)]
+pub(crate) struct OwnInput {
+    look: Option<Look>,
+    read: Option<crate::sim_host::Read>,
+}
+
+/// A further player's input is read (`read_own`).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OwnRead;
+
+/// What a further player's input asks for, for their next command
+/// (`Seats::turn`).
+fn read_own(
+    input: crate::sim_host::PlayerInput,
+    (presented, seat): (
+        Option<Res<crate::sim_host::PresentedSnapshot>>,
+        Res<crate::sim_host::OwnSeat>,
+    ),
+    mut own: ResMut<OwnInput>,
+) {
+    own.read = (presented.zip(own.look))
+        .map(|(presented, look)| input.read(presented.0.current(), seat.0, look));
+}
+
 /// The further players' controllers (see the module's docs).
 pub struct SplitInputPlugin;
 
 impl Plugin for SplitInputPlugin {
     fn build(&self, app: &mut App) {
+        use crate::player_screens::{OwnResources, Phase, fresh};
+        app.init_resource::<OwnInput>()
+            .init_resource::<OwnMenu>()
+            .init_resource::<crate::pad::OwnPad>()
+            .own_resource::<crate::pad::OwnPad>(fresh)
+            .own_resource::<OwnInput>(fresh)
+            .own_resource::<OwnMenu>(fresh)
+            .further_systems(Phase::Input, |schedule| {
+                schedule.add_systems(
+                    read_own
+                        .in_set(OwnRead)
+                        .after(crate::hud_api::Picked)
+                        .after(crate::hud_api::BarUsed)
+                        .after(crate::camera_tune::Steered)
+                        .after(crate::holster_view::Holstered),
+                );
+            });
         app.init_resource::<Seats>()
             .add_systems(
                 PreUpdate,

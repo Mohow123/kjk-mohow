@@ -68,6 +68,7 @@ use crate::input_devices::{Echoes, Source};
 use crate::lifecycle::Installer;
 use crate::made::Made;
 use crate::pad::{PadPresses, Prompts};
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::scene::{Animator, DormantCell, PrimaryScene, SceneModel};
 use crate::settings::{Action as KeyAction, KeyMap};
 use crate::sim_host::{AuthoritySnapshot, OwnSeat, PresentedSnapshot, SceneSwap, view_ms};
@@ -261,6 +262,10 @@ struct DialogueLogState {
 impl Plugin for DialogueViewPlugin {
     fn build(&self, app: &mut App) {
         let in_play = resource_exists::<PresentedSnapshot>;
+        app.own_resource::<TalkOptionsSent>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(talk_options.before(crate::ui_view::Stepped));
+            });
         app.init_resource::<ReplyInput>()
             .init_resource::<Watching>()
             .init_resource::<Called>()

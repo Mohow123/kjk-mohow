@@ -43,6 +43,7 @@ use ui::vm::{
 };
 
 use crate::character::Made;
+use crate::player_screens::{OwnResources, Phase};
 use crate::ui_view::{Ui, UiIntents};
 
 /// Screens the host opened for this player, not yet open.
@@ -53,6 +54,13 @@ pub struct ScriptScreensPlugin;
 
 impl Plugin for ScriptScreensPlugin {
     fn build(&self, app: &mut App) {
+        app.further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems((
+                crate::ui_view::fall.before(crate::character::Viewed),
+                open.after(crate::character::Viewed)
+                    .before(crate::ui_view::Stepped),
+            ));
+        });
         app.init_resource::<Shown>()
             .init_resource::<crate::movie_view::Movies>()
             .add_systems(

@@ -2174,10 +2174,12 @@ pub(crate) fn grab_cursor(
     if talking {
         return;
     }
-    // A screen of the first player's does not free the mouse of a further
-    // player, who turns their view with it.
-    let first_has_mouse = further.is_none_or(|further| further.keys() == 0);
-    let open = first_has_mouse && screens.is_some_and(|screens| screens.0);
+    // Only a screen of the player who has the mouse frees it. Another
+    // player's leaves it turning that player's view.
+    let open = match further.filter(|further| further.keys() != 0) {
+        Some(further) => further.keys_in_menu(),
+        None => screens.is_some_and(|screens| screens.0),
+    };
     // A view mod's free cursor while its combat mode is on (View ABI v3).
     // An open screen, a conversation and photo mode come before it in the
     // cursor stack (`session::view_rig::cursor_owner`). While the mod holds
@@ -3756,7 +3758,7 @@ fn advance(
         ),
         mut ui,
         camera_aim,
-        picture,
+        (picture, menu_holder),
     ): (
         Option<ResMut<crate::loot::Outgoing>>,
         Option<ResMut<crate::loot::Told>>,
@@ -3772,7 +3774,10 @@ fn advance(
         ),
         Option<ResMut<crate::ui_view::Ui>>,
         Res<CameraAim>,
-        Option<Res<crate::lifecycle_view::Picture>>,
+        (
+            Option<Res<crate::lifecycle_view::Picture>>,
+            Option<Res<crate::split_views::MenuHolder>>,
+        ),
     ),
     (
         bar_use,
@@ -4179,10 +4184,11 @@ fn advance(
     // none hushes it.
     let menu_shown = live
         && matches!(authority.driver, Driver::Player(None))
-        && ui.as_deref().is_some_and(|ui| {
-            crate::split_views::menu_whole(ui)
-                || menu_holds_world(authority.solo.shared(), &ui.stack)
-        });
+        && (menu_holder.is_some_and(|holder| holder.0.is_some())
+            || ui.as_deref().is_some_and(|ui| {
+                crate::split_views::menu_whole(ui)
+                    || menu_holds_world(authority.solo.shared(), &ui.stack)
+            }));
     let action_waiting = authority.solo.action_waiting();
     let menu_up = menu_shown && !action_waiting;
     let menu_hushed = menu_hush.step(menu_shown, action_waiting);
@@ -4506,11 +4512,13 @@ fn advance(
     if let Some(shown) = shown.as_deref_mut() {
         shown.0.extend(authority.solo.take_screens());
     }
+    let sounds = authority.solo.take_sounds();
+    let explosions = authority.solo.take_explosions();
     if let Some(heard) = heard.as_deref_mut() {
-        heard.0.extend(authority.solo.take_sounds());
+        heard.0.extend_from_slice(&sounds);
     }
     if let Some(exploded) = exploded.as_deref_mut() {
-        exploded.0.extend(authority.solo.take_explosions());
+        exploded.0.extend_from_slice(&explosions);
     }
     if let Some(mod_notices) = mod_notices.as_deref_mut() {
         mod_notices.set_epoch(authority.solo.epoch());
@@ -4518,10 +4526,29 @@ fn advance(
             mod_notices.push_batch(batch);
         }
     }
-    // What the further players here are told has no screen to go to yet.
+    // What the further players here are told goes to their own screens
+    // (`player_screens`). Everybody here hears the same speakers, so a sound
+    // or an explosion that the first player was told of too plays once.
     for at in 1..authority.solo.players_here() {
-        for text in authority.solo.take_told(at).notices {
-            info!(target: "net", player = at + 1, "told: {text}");
+        let mut news = authority.solo.take_told(at);
+        if let Some(heard) = heard.as_deref_mut() {
+            let theirs = std::mem::take(&mut news.sounds).into_iter();
+            heard
+                .0
+                .extend(theirs.filter(|sound| !sounds.contains(sound)));
+        }
+        if let Some(exploded) = exploded.as_deref_mut() {
+            let theirs = std::mem::take(&mut news.explosions).into_iter();
+            exploded
+                .0
+                .extend(theirs.filter(|mine| !explosions.contains(mine)));
+        }
+        if !news.is_empty() {
+            commands.queue(move |world: &mut World| {
+                let mut waiting =
+                    world.get_resource_or_init::<crate::player_screens::FurtherTold>();
+                waiting.0.entry(at).or_default().append(news);
+            });
         }
     }
     if let Some(further) = further.as_deref_mut() {
@@ -4656,12 +4683,13 @@ fn advance(
             };
             // A further player's shots go where the middle of their own view
             // looks, and their weapon stays out as the first player's does.
+            let lowered = (further.as_deref_mut()).map_or(0, |further| further.lowered(at));
             let shot =
                 (further_shots.as_deref()).and_then(|shots| shots.0.get(at - 1).copied().flatten());
             let command = command.map(|command| Command {
                 aim: shot.map_or([0; 3], |shot| shot.aim),
                 holds: command.holds
-                    | crate::play_view::own_holds(0, shot.is_some_and(|shot| shot.first)),
+                    | crate::play_view::own_holds(lowered, shot.is_some_and(|shot| shot.first)),
                 ..command
             });
             authority.solo.command_of(at, tick, command);
@@ -5265,6 +5293,7 @@ pub(crate) fn uninstall(world: &mut World) {
     // Every controller is the main menu's again, and the next game has one
     // player until it says otherwise.
     crate::split_views::set_players(1);
+    crate::player_screens::uninstall(world);
     if let Some(mut seats) = world.get_resource_mut::<crate::split_input::Seats>() {
         seats.set(&[]);
     }

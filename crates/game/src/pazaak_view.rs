@@ -24,6 +24,8 @@
 //!   status, in the status summary (`progress::Told`).
 
 use bevy::prelude::*;
+
+use crate::player_screens::{OwnResources, Phase as When, fresh};
 use script_ncs::vm::ObjectId;
 use sim::action::Action;
 use sim::pazaak::{Card, Kind, Match, Move, Outcome, Phase};
@@ -139,6 +141,14 @@ pub struct PazaakViewPlugin;
 
 impl Plugin for PazaakViewPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Seated>(fresh)
+            .own_resource::<WatchAsked>(fresh)
+            .further_systems(When::Screens, |schedule| {
+                schedule.add_systems((
+                    (show, heard).before(crate::ui_view::Stepped),
+                    watch.after(crate::ui_view::HudEventsDispatched),
+                ));
+            });
         app.init_resource::<Seated>()
             .init_resource::<WatchAsked>()
             .add_systems(Update, (show, heard).before(crate::ui_view::Stepped))

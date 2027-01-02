@@ -54,7 +54,7 @@ use crate::ui_composite::{UiComposite, UiCompositePlugin};
 use crate::ui_input::{Held, gather};
 use crate::ui_material::{UiMaterial, UiMaterialPlugin, UiParams};
 
-mod further;
+pub(crate) mod further;
 
 /// The screens' render layer: nothing else is on it.
 pub const LAYER: usize = 9;
@@ -111,6 +111,9 @@ pub struct Ui {
     /// The player hid the HUD with the Hide interface key (`play_keys`).
     /// Any open screen shows it again.
     pub(crate) hud_hidden: bool,
+    /// Another player's menu fills the window, so this player's HUD is hidden
+    /// until it closes (`split_views::MenuHolder`).
+    covered: bool,
     /// Photo mode's corner lines while photo mode is on (`photo_mode`).
     /// The rest of the interface is hidden meanwhile, and the player's own
     /// Hide interface choice is kept for after.
@@ -216,6 +219,7 @@ impl Ui {
             summary_closed: false,
             headless,
             hud_hidden: false,
+            covered: false,
             photo: None,
             all_saves: Vec::new(),
             saves_for: None,
@@ -335,6 +339,16 @@ type InGame<'w> = (
     Option<Res<'w, crate::pad::Actions>>,
     Option<Res<'w, InGameScreens>>,
     MessageWriter<'w, MenuKeyPressed>,
+    OtherPlayers<'w>,
+);
+
+/// What the other players on this machine take from the first player's
+/// screens: the keyboard with the mouse, the rest of the window, or all of it
+/// for a menu.
+type OtherPlayers<'w> = (
+    Option<Res<'w, crate::split_input::Seats>>,
+    Option<Res<'w, crate::split_views::Parts>>,
+    Option<Res<'w, crate::split_views::MenuHolder>>,
 );
 
 /// Which of kjk's own in-game screens the player may open in play. A game
@@ -977,6 +991,8 @@ impl<H: crate::model_spawn::RenderHub> Plugin for UiViewPlugin<H> {
         .init_resource::<Drawn>()
         .own_resource::<Drawn>(fresh)
         .further_systems(Phase::Screens, |schedule| {
+            schedule.configure_sets(HudEventsDispatched.after(Stepped));
+            schedule.add_systems(further::requests.before(Stepped));
             schedule.add_systems(
                 (further::own_settings, crate::pad::pad_names)
                     .run_if(resource_exists::<Ui>)
@@ -985,12 +1001,19 @@ impl<H: crate::model_spawn::RenderHub> Plugin for UiViewPlugin<H> {
         })
         .further_systems(Phase::View, |schedule| {
             schedule.add_systems(
-                (further::make, further::compose, draw, rest_screens)
+                (
+                    further::make,
+                    unclaimed,
+                    further::compose,
+                    draw,
+                    rest_screens,
+                )
                     .chain()
                     .run_if(resource_exists::<Ui>)
                     .in_set(Floated),
             );
         })
+        .init_resource::<further::Requests>()
         .init_resource::<CampaignSwitch>();
         if let Some(pending) = pending {
             app.insert_resource(PendingScreens(std::sync::Mutex::new(Some(pending))));
@@ -1070,13 +1093,14 @@ fn host_composite(
         Has<CompositeHost>,
         Has<crate::pipelines::PrewarmCamera>,
         Has<crate::pipelines::MenuPrewarmCamera>,
+        Has<crate::hud::FurtherCamera>,
     )>,
     shown: Query<(&RenderLayers, &InheritedVisibility), With<Mesh3d>>,
 ) {
     let Some(ui) = drawn.camera else {
         return;
     };
-    let Ok((_, camera, layers, target, Some(composite), _, _, _)) = cameras.get(ui) else {
+    let Ok((_, camera, layers, target, Some(composite), _, _, _, _)) = cameras.get(ui) else {
         return;
     };
     let (order, target, composite) = (camera.order, target.cloned(), composite.clone());
@@ -1088,19 +1112,22 @@ fn host_composite(
         .then(|| {
             cameras
                 .iter()
-                .filter(|(entity, camera, _, at, _, _, prewarm, menu_prewarm)| {
-                    *entity != ui
-                        && !prewarm
-                        && !menu_prewarm
-                        && camera.is_active
-                        && camera.order < order
-                        && same_target(*at, target.as_ref())
-                })
+                .filter(
+                    |(entity, camera, _, at, _, _, prewarm, menu_prewarm, further)| {
+                        *entity != ui
+                            && !further
+                            && !prewarm
+                            && !menu_prewarm
+                            && camera.is_active
+                            && camera.order < order
+                            && same_target(*at, target.as_ref())
+                    },
+                )
                 .max_by_key(|(_, camera, ..)| camera.order)
                 .map(|(entity, ..)| entity)
         })
         .flatten();
-    for (entity, mut camera, _, _, held, hosting, _, _) in &mut cameras {
+    for (entity, mut camera, _, _, held, hosting, ..) in &mut cameras {
         if entity == ui {
             let active = host.is_none();
             if camera.is_active != active {
@@ -1167,7 +1194,7 @@ fn place_of_power(ui: &mut Ui, row: &str) -> Option<usize> {
 fn requests(
     mut ui: ResMut<Ui>,
     mut pending: ResMut<UiRequests>,
-    mut intents: ResMut<UiIntents>,
+    (mut intents, mut further): (ResMut<UiIntents>, ResMut<further::Requests>),
     (mut shown, mut security, mut uses, mut dressing, mut acted, mut calls, mut picked, mut pinned): (
         ResMut<crate::script_screens::Shown>,
         ResMut<crate::lock_view::Asked>,
@@ -1218,13 +1245,19 @@ fn requests(
         }
     };
     for request in std::mem::take(&mut pending.0) {
+        if screen_request(ui, &request) {
+            continue;
+        }
         let words: Vec<&str> = request.iter().map(String::as_str).collect();
         match words.as_slice() {
-            ["open", name] => {
-                if !ui.stack.open(name, &ui.vm) {
-                    warn!(target: "console", "ui: no screen {name}");
+            // `player 2 open inventory`: for a further player's screens.
+            ["player", n, asked @ ..] if !asked.is_empty() => match n.parse::<usize>() {
+                Ok(n @ 2..=crate::split_views::MOST_PLAYERS) => {
+                    let asked = asked.iter().map(|word| (*word).to_string()).collect();
+                    further.0.push((n - 1, asked));
                 }
-            }
+                _ => warn!(target: "console", "ui player: {n} is not a further player's number"),
+            },
             ["show", layout] => ui
                 .stack
                 .push(Box::new(ui::screens::Layout(layout.to_string()))),
@@ -1254,19 +1287,12 @@ fn requests(
                     Err(why) => warn!(target: "console", "ui capture: {why}"),
                 }
             }
-            ["press", tag] => press(&mut ui.stack, tag, None),
-            ["press", tag, after] => press(&mut ui.stack, tag, Some(after)),
-            ["double", tag, row] => match row.parse() {
-                Ok(row) => ui.stack.double(tag, row),
-                Err(_) => warn!(target: "console", "ui double: {row} is not a row's number"),
-            },
             ["power", row] => match place_of_power(ui, row) {
                 Some(place) => ui.stack.click_row(ABILITIES, place),
                 None => {
                     warn!(target: "console", "ui power: the list of Force powers is not open, or it has no power of the row {row}");
                 }
             },
-            ["close"] => ui.stack.pop(),
             ["key" | "wheel" | "look" | "stick", ..] => {
                 if !picking.script(&words) {
                     warn!(target: "console", "ui: {words:?} is no key, wheel or look request");
@@ -1311,22 +1337,9 @@ fn requests(
                 Some(screen) => shown.0.push(screen),
                 None => warn!(target: "console", "ui script: {what:?} is not a script's screen"),
             },
-            [
-                "nav" | "type" | "back" | "pointer" | "click" | "raw" | "down" | "drag" | "up"
-                | "turn",
-                ..,
-            ] => {
-                ui.scripted.push(request);
-            }
             ["security"] => security.0.push(None),
             ["security", spike] => security.0.push(Some(spike.to_string())),
             ["act"] => acted.0 = true,
-            ["hotkey", name]
-                if *name == HIDE_INTERFACE
-                    || HOTKEYS.iter().any(|(_, _, screen)| screen == name) =>
-            {
-                ui.hotkeys.push(name.to_string());
-            }
             ["pad", "off"] => world_pad.0 = None,
             ["pad", kind] => match crate::pad::PadKind::named(kind) {
                 Some(kind) => world_pad.0 = Some(kind),
@@ -1438,6 +1451,38 @@ fn requests(
             other => warn!(target: "console", "ui: {other:?} is not a ui request"),
         }
     }
+}
+
+/// The requests that a player's own screens take by themselves: a screen
+/// opened or closed, a control pressed, and the keys and the pointer of a
+/// run's commands. Whether `request` is one of them.
+fn screen_request(ui: &mut Ui, request: &[String]) -> bool {
+    let words: Vec<&str> = request.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["open", name] => {
+            if !ui.stack.open(name, &ui.vm) {
+                warn!(target: "console", "ui: no screen {name}");
+            }
+        }
+        ["press", tag] => press(&mut ui.stack, tag, None),
+        ["press", tag, after] => press(&mut ui.stack, tag, Some(after)),
+        ["double", tag, row] => match row.parse() {
+            Ok(row) => ui.stack.double(tag, row),
+            Err(_) => warn!(target: "console", "ui double: {row} is not a row's number"),
+        },
+        ["close"] => ui.stack.pop(),
+        [
+            "nav" | "type" | "back" | "pointer" | "click" | "raw" | "down" | "drag" | "up" | "turn",
+            ..,
+        ] => ui.scripted.push(request.to_vec()),
+        ["hotkey", name]
+            if *name == HIDE_INTERFACE || HOTKEYS.iter().any(|(_, _, screen)| screen == name) =>
+        {
+            ui.hotkeys.push(name.to_string());
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The console's `ui press TAG [AFTER]`: `tag` pressed on the top screen
@@ -1577,7 +1622,7 @@ fn step(
     ),
     mut heard: Option<ResMut<crate::ui_sounds::Heard>>,
     mut last_hud_hover: Local<Option<String>>,
-    (presented, actions, screens, mut menu_key): InGame,
+    (presented, actions, screens, mut menu_key, (seats, parts, holder)): InGame,
     (
         showing,
         splash,
@@ -1599,7 +1644,9 @@ fn step(
     // with them, while it is open (`console_view`).
     let movie = showing.is_some_and(|showing| showing.0) || splash.is_some_and(|splash| splash.0);
     let console = ui.vm.console.is_some();
-    let blind = movie || console || scenes.is_some_and(|scenes| scenes.holding());
+    // Another player's menu that fills the window takes it from this one.
+    let covered = holder.is_some_and(|holder| holder.0.is_some_and(|at| at != 0));
+    let blind = movie || console || covered || scenes.is_some_and(|scenes| scenes.holding());
     let (keys, mouse) = if blind { (None, None) } else { (keys, mouse) };
     let window = windows.iter().next();
     let camera = cameras.iter().next();
@@ -1648,7 +1695,9 @@ fn step(
         &mut wheel,
         pads,
         pad_map.as_deref(),
-        window,
+        // A further player who has the mouse points at their own screens.
+        crate::split_views::pointer(window, parts.as_deref(), 0)
+            .filter(|_| seats.is_none_or(|seats| seats.keys() == 0)),
         size,
         time.delta_secs(),
         &mut held,
@@ -1813,40 +1862,11 @@ fn step(
     ui.floating.window = window;
     let mut composed = ui::over_play::Composed::default();
     if presented.is_some() {
-        let screens = ui.stack.screens().zip(ui.stack.layouts());
-        let mut screens: Vec<_> = (screens.zip(std::mem::take(&mut layers)))
-            .map(|((screen, layout), list)| ui::over_play::Shown {
-                role: ui::over_play::LayerRole::Screen,
-                screen: screen.0.to_string(),
-                layout: layout.to_string(),
-                list,
-            })
-            .collect();
-        screens.extend(
-            page_fading_over_datapad
-                .take()
-                .map(|list| ui::over_play::Shown {
-                    role: ui::over_play::LayerRole::Screen,
-                    screen: PAGE_FADING.into(),
-                    layout: String::new(),
-                    list,
-                }),
-        );
-        let corner = ui.corner_notices();
         let hover_pointer = ui
             .float_pointer
             .filter(|_| !ui.stack.is_open() && !talking && !minigame && !faded);
         let Ui {
-            over,
-            assets,
-            vm,
-            stack,
-            scale_factor,
-            settings_revision,
-            floating,
-            photo,
-            hud_hidden,
-            ..
+            over, assets, vm, ..
         } = &mut *ui;
         if let Some(assets) = assets.as_mut() {
             over.hud.set_hover(assets, vm, window, hover_pointer);
@@ -1860,35 +1880,9 @@ fn step(
             }
             *last_hud_hover = now_hover;
         }
-        let state = ui::over_play::PlayState {
-            talking,
-            minigame,
-            faded,
-            // The HUD hides behind a docked menu, as behind any menu, until
-            // it fades in as the datapad leaves for play.
-            hidden: *hud_hidden
-                || stack.docked_width(window).is_some()
-                    && stack.motion().is_none_or(|motion| motion.hud <= 0.0),
-            photo: photo.as_ref(),
-            corner,
-            clock: stack.clock(),
-            floating: Some(ui::over_play::Floating {
-                block: floating.block.as_ref(),
-                words: floating.words.as_ref(),
-            }),
-        };
-        if let Some(mut frame) = drawing((assets, vm, stack), (*scale_factor, *settings_revision)) {
-            composed = over.compose(&mut frame, window, state, screens);
-        }
-        if let Some(hud) = stack.motion().map(|motion| motion.hud) {
-            for layer in composed
-                .layers
-                .iter_mut()
-                .filter(|layer| layer.screen == ui::over_play::HUD_LAYER)
-            {
-                ui::motion::fade(&mut layer.list, hud);
-            }
-        }
+        let lists = (std::mem::take(&mut layers), page_fading_over_datapad.take());
+        ui.covered = covered;
+        composed = over_play(ui, lists, window, [talking, minigame, faded], true);
         layer_roles.clear();
         for shown in composed.layers.drain(..) {
             layer_roles.push(shown.role);
@@ -2034,6 +2028,74 @@ fn step(
         states.0.insert(format!("ui_{}", screen.0), true);
     }
     states.0.insert("ui".into(), open.0);
+}
+
+/// One player's frame over play: the HUD, and over it the open screens'
+/// `layers` and the page that fades out over them, if one does. `floats` is
+/// whether the floating target block and the floating words are put in here.
+/// `[talking, minigame, faded]` is what else the window shows.
+fn over_play(
+    ui: &mut Ui,
+    (layers, fading): (Vec<DrawList>, Option<DrawList>),
+    window: (f32, f32),
+    [talking, minigame, faded]: [bool; 3],
+    floats: bool,
+) -> ui::over_play::Composed {
+    let shown = |screen: &str, layout: &str, list| ui::over_play::Shown {
+        role: ui::over_play::LayerRole::Screen,
+        screen: screen.to_string(),
+        layout: layout.to_string(),
+        list,
+    };
+    let screens = ui.stack.screens().zip(ui.stack.layouts()).zip(layers);
+    let mut screens: Vec<_> = screens
+        .map(|((screen, layout), list)| shown(screen.0, layout, list))
+        .collect();
+    screens.extend(fading.map(|list| shown(PAGE_FADING, "", list)));
+    let corner = ui.corner_notices();
+    let Ui {
+        over,
+        assets,
+        vm,
+        stack,
+        scale_factor,
+        settings_revision,
+        floating,
+        photo,
+        hud_hidden,
+        covered,
+        ..
+    } = ui;
+    let state = ui::over_play::PlayState {
+        talking,
+        minigame,
+        faded,
+        // The HUD hides behind a docked menu, as behind any menu, until
+        // it fades in as the datapad leaves for play.
+        hidden: *hud_hidden
+            || *covered
+            || stack.docked_width(window).is_some()
+                && stack.motion().is_none_or(|motion| motion.hud <= 0.0),
+        photo: photo.as_ref(),
+        corner,
+        clock: stack.clock(),
+        floating: floats.then_some(ui::over_play::Floating {
+            block: floating.block.as_ref(),
+            words: floating.words.as_ref(),
+        }),
+    };
+    let mut composed = ui::over_play::Composed::default();
+    if let Some(mut frame) = drawing((assets, vm, stack), (*scale_factor, *settings_revision)) {
+        composed = over.compose(&mut frame, window, state, screens);
+    }
+    if let Some(hud) = stack.motion().map(|motion| motion.hud) {
+        let huds =
+            (composed.layers.iter_mut()).filter(|layer| layer.screen == ui::over_play::HUD_LAYER);
+        for layer in huds {
+            ui::motion::fade(&mut layer.list, hud);
+        }
+    }
+    composed
 }
 
 /// What is drawn over play, with its layouts as read, and what a frame of

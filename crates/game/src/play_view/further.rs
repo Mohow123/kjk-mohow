@@ -15,9 +15,8 @@
 //! `View::look_further`), and only their own camera leaves out the head of
 //! their character (`first_person::camera_layers`).
 //!
-//! In third person the character of a further player always faces where
-//! their camera looks. Lock-on and turning the camera around a standing
-//! character are still the first player's alone.
+//! Their keys turn and zoom it, and their lock-on turns it, as the first
+//! player's do (`own_keys`).
 
 use super::*;
 
@@ -114,6 +113,8 @@ pub(super) struct Eye {
     was_armed: bool,
     item_kept_ms: Option<f32>,
     own: OwnTimeline,
+    following: bool,
+    own_eyes: bool,
 }
 
 impl Eye {
@@ -153,6 +154,8 @@ impl Eye {
             was_armed: false,
             item_kept_ms: None,
             own: OwnTimeline::default(),
+            following: false,
+            own_eyes: false,
         }
     }
 
@@ -205,6 +208,8 @@ impl Eye {
             was_armed,
             item_kept_ms,
             own,
+            following,
+            own_eyes,
         );
     }
 }
@@ -217,11 +222,7 @@ fn own_aim(
         Option<Res<FurtherShots>>,
     ),
     (presented, seat): (Res<PresentedSnapshot>, Res<OwnSeat>),
-    (mut aim, mut eyes, mut look_turn): (
-        ResMut<Aim>,
-        ResMut<first_person::Eyes>,
-        ResMut<crate::target_view::LookTurn>,
-    ),
+    (mut aim, mut eyes): (ResMut<Aim>, ResMut<first_person::Eyes>),
     fire: Option<ResMut<crate::shots::OwnFire>>,
 ) {
     let shot = shots.and_then(|shots| shots.0.get(running.0 - 1).copied().flatten());
@@ -232,13 +233,34 @@ fn own_aim(
     eyes.0 = shot
         .filter(|shot| shot.first)
         .and_then(|_| cast::me(presented.0.current(), seat.0));
-    // Nothing turns their view onto what they step to (`target_view`), so
-    // no turn is under way.
-    *look_turn = crate::target_view::LookTurn::default();
     if let Some(mut fire) = fire {
         fire.reticle_input = shot.and_then(|shot| shot.gun);
         fire.reticle = None;
     }
+}
+
+/// A further player's keys, orbit and lock move their camera, as `view_keys`
+/// has the first player's move the view's own.
+fn own_keys(
+    mut keys: ViewKeys,
+    (running, look_turn): (
+        Res<crate::player_screens::Running>,
+        Option<Res<crate::target_view::LookTurn>>,
+    ),
+    view: Option<ResMut<View>>,
+) {
+    let Some(mut view) = view else {
+        return;
+    };
+    let view = &mut *view;
+    let mut further = std::mem::take(&mut view.further);
+    if let Some(eye) = further.get_mut(running.0 - 1) {
+        eye.swap(view);
+        keys.take(view, running.0);
+        view.snap_camera = look_turn.is_some_and(|turn| turn.0.is_some() || turn.1 > 0.0);
+        eye.swap(view);
+    }
+    view.further = further;
 }
 
 /// What a further player's systems read of their camera is their own.
@@ -248,6 +270,19 @@ pub(super) fn register(app: &mut App) {
         .own_resource::<CameraTaken>(fresh)
         .own_resource::<first_person::Eyes>(fresh)
         .own_resource::<crate::shots::OwnFire>(fresh)
+        .own_resource::<crate::camera_tune::Orbit>(fresh)
+        .own_resource::<crate::camera_tune::CameraTune>(|world| {
+            crate::player_screens::own_settings(world).camera()
+        })
+        .further_systems(Phase::Input, |schedule| {
+            schedule.add_systems((
+                crate::camera_tune::steer
+                    .in_set(crate::camera_tune::Steered)
+                    .after(crate::hud_api::Picked)
+                    .after(crate::hud_api::BarUsed),
+                own_keys.after(crate::split_input::OwnRead),
+            ));
+        })
         .further_systems(Phase::View, |schedule| {
             schedule.add_systems(own_aim.in_set(Drawn));
         });
@@ -325,6 +360,7 @@ impl View {
         commands: &mut Commands,
     ) -> Vec<Option<first_person::Planning>> {
         self.cast.further_eyes.clear();
+        self.cast.further = self.further.iter().map(|eye| eye.me).collect();
         let mut further = std::mem::take(&mut self.further);
         let plans = (further.iter_mut())
             .map(|eye| {
@@ -380,6 +416,20 @@ impl View {
             if shot.is_none() {
                 self.first.show(commands);
             }
+            self.own_eyes = shot.is_some();
+            self.following = shot.is_none()
+                && self.me.is_some()
+                && self.watched == self.me
+                && self.camera_mode == CameraMode::Third
+                && self.history.last().is_some_and(|newest| {
+                    let talks = eye
+                        .seat
+                        .is_some_and(|seat| talk_shown(self, seat).is_some());
+                    newest.minigame.is_none() && !talks
+                });
+            if !self.following {
+                self.clear_owed();
+            }
             through.extend(self.me.filter(|_| shot.is_some()));
             eye.swap(self);
             eye.through = shot;
@@ -387,6 +437,13 @@ impl View {
         }
         self.further = further;
         through
+    }
+
+    /// The view that the camera of further player `at` (0 is the second) was
+    /// built from this frame (`View::drawn_view`).
+    pub(super) fn further_view(&self, at: usize) -> Option<[f32; 3]> {
+        let eye = self.further.get(at)?;
+        cast::blended(&self.history, eye.watched?, self.render_ms).map(|at| at.view)
     }
 
     /// Where the further players' cameras stand (the game's space, metres),
@@ -413,8 +470,14 @@ impl View {
                 return None;
             }
             let soles = cast::soles(at.origin);
+            // Free of the character or locked on, the camera aims along its
+            // own line, as the first player's does (`place_camera`).
+            let orbit = match eye.loose || eye.locked {
+                true => [0.0; 2],
+                false => eye.orbit,
+            };
             let ((eye_at, angles, fov), look) = camera_shot(
-                (&eye.camera, [0.0; 2], CameraMode::Third),
+                (&eye.camera, orbit, CameraMode::Third),
                 (None, None, eye.through),
                 (soles, eye.fov()),
             );

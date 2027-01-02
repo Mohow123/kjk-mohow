@@ -9,6 +9,8 @@
 //! swap button is the screen's own (`GameAction::SwitchWeapons`).
 
 use bevy::prelude::*;
+
+use crate::player_screens::{OwnResources, Phase};
 use sim::action::Action;
 
 use crate::leader_view::{Busy, busy};
@@ -21,7 +23,10 @@ pub struct WeaponSetViewPlugin;
 
 impl Plugin for WeaponSetViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, swap.after(crate::ui_view::HudEventsDispatched));
+        app.add_systems(Update, swap.after(crate::ui_view::HudEventsDispatched))
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(swap.after(crate::ui_view::HudEventsDispatched));
+            });
     }
 }
 

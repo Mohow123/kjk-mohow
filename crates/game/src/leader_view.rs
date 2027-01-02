@@ -27,6 +27,7 @@ use sim::Seat;
 use sim::action::Action;
 
 use crate::loot::Outgoing;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::sim_host::{OwnSeat, PresentedSnapshot};
 use crate::ui_view::Ui;
 
@@ -48,6 +49,11 @@ pub struct LeaderViewPlugin;
 
 impl Plugin for LeaderViewPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Picked>(fresh)
+            .own_resource::<SoloAsked>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(lead.after(crate::ui_view::HudEventsDispatched));
+            });
         app.init_resource::<Picked>()
             .init_resource::<SoloAsked>()
             .add_systems(Update, lead.after(crate::ui_view::HudEventsDispatched));

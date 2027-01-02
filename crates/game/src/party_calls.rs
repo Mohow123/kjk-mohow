@@ -19,6 +19,7 @@ use sim::{ReadyCheck, Seat, Snapshot};
 use ui::vm::{BreakButton, CallsView};
 
 use crate::loot::Outgoing;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::sim_host::{OwnSeat, PresentedSnapshot};
 use crate::ui_view::Ui;
 
@@ -37,6 +38,15 @@ pub struct PartyCallsPlugin;
 
 impl Plugin for PartyCallsPlugin {
     fn build(&self, app: &mut App) {
+        app.own_resource::<Asked>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems((
+                    show.before(crate::ui_view::Stepped),
+                    (keys, send)
+                        .chain()
+                        .after(crate::ui_view::HudEventsDispatched),
+                ));
+            });
         app.init_resource::<Asked>().add_systems(
             Update,
             (
@@ -179,6 +189,7 @@ fn show(
     mut states: ResMut<console::States>,
     mut facts: ResMut<console::DumpFacts>,
     mut seen: Local<Seen>,
+    running: Option<Res<crate::player_screens::Running>>,
 ) {
     let rejoining = joined.as_deref().is_some_and(|j| j.rejoining);
     let mut calls = presented
@@ -201,7 +212,8 @@ fn show(
     if let Some(mut ui) = ui {
         ui.vm.calls = calls;
     }
-    let Some(presented) = presented else {
+    // Every player here is told the same, and the log has it once.
+    let Some(presented) = presented.filter(|_| running.is_none()) else {
         return;
     };
     let snapshot = presented.0.current();
