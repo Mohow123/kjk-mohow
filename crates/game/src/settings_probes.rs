@@ -7,6 +7,7 @@ use sim::probe::check;
 pub(super) fn checks() -> sim::probe::Checks {
     vec![
         ("input names", input_names()),
+        ("each player's controls", player_controls()),
         ("chord names", chord_names()),
         ("chords read", chords_read()),
         ("reversed mouse", reversed_mouse()),
@@ -1684,6 +1685,54 @@ fn next_feat_style() -> Result<String, String> {
         format!(
             "style button sent by the next-feat key with one blade, with anything else, \
              by the saber style key with one blade, with anything else: {seen:?}"
+        ),
+    )
+}
+
+/// Each player on this machine has controls of their own, kept in the file:
+/// - The second player starts with a copy of the first player's.
+/// - A control one of them changes changes nobody else's.
+/// - They are the same after the game is closed and started again.
+/// - A setting that is no control is everybody's.
+fn player_controls() -> Result<String, String> {
+    use bevy::input::gamepad::GamepadButton;
+    let folder = std::env::temp_dir().join(format!("kjk-player-controls-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).map_err(|why| why.to_string())?;
+    let file = folder.join("settings.json");
+    let mut settings = Settings::load_from(Some(file.clone()));
+    settings.apply("pad.jump", "North");
+    settings.seat_player(1);
+    let copied = settings.of_player(1).pads() == settings.pads();
+    settings.apply_for(1, "pad.jump", "East");
+    settings.apply_for(1, "pad.invert", "true");
+    settings.apply("pad.use", "RightThumb");
+    settings.apply_for(1, "game.autosave", "false");
+    let again = Settings::load_from(Some(file));
+    let jump = |settings: &Settings| {
+        settings
+            .pads()
+            .chord(Action::Jump)
+            .map(|chord| chord.button)
+    };
+    let uses = |settings: &Settings| settings.pads().chord(Action::Use).map(|chord| chord.button);
+    let (first, second) = (again.of_player(0), again.of_player(1));
+    let jumps = [jump(&first), jump(&second)];
+    let used = [uses(&first), uses(&second)];
+    let inverted = [first.pad().invert, second.pad().invert];
+    let third = again.of_player(2).pads() == first.pads();
+    let shared = again.value("game.autosave") == Some("false");
+    let _ = std::fs::remove_dir_all(&folder);
+    check(
+        copied
+            && jumps == [Some(GamepadButton::North), Some(GamepadButton::East)]
+            && used[0] == Some(GamepadButton::RightThumb)
+            && used[1] != used[0]
+            && inverted == [false, true]
+            && third
+            && shared,
+        format!(
+            "copied {copied}; loaded again, jump {jumps:?}, use {used:?}, inverted {inverted:?}; \
+             a third player has the first's {third}; the autosave is everybody's {shared}"
         ),
     )
 }

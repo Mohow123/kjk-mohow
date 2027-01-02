@@ -271,6 +271,15 @@ impl StepPolicy {
     }
 }
 
+/// How a further player on this machine plays (`SimSetup::others`).
+#[derive(Debug, Clone)]
+pub enum Further {
+    /// By a script, as `--moves` plays the first player.
+    Script(Script),
+    /// With a controller of their own (`split_input`).
+    Pad,
+}
+
 /// What `kjk sim view` and `kjk play` run.
 pub struct SimSetup {
     pub setup: Setup,
@@ -279,10 +288,9 @@ pub struct SimSetup {
     /// Seat 0's script looks at the nearest creature with this tag, the
     /// living first (`kjk play --aim`).
     pub aim: Option<String>,
-    /// The further players on this machine (splitscreen), each with a
-    /// script for its seat (`kjk play --split`), from seat 1 up. The world
-    /// needs a seat for each.
-    pub others: Vec<Script>,
+    /// The further players on this machine (splitscreen, `kjk play
+    /// --split`), from seat 1 up. The world needs a seat for each.
+    pub others: Vec<Further>,
     /// Played back instead of live input when present.
     pub recording: Option<Recording>,
     /// A world already made (a module's first install) instead of a new one
@@ -1164,8 +1172,10 @@ struct Authority {
     setup: Setup,
     driver: Driver,
     aim: Option<String>,
-    /// The further players' scripts (`SimSetup::others`).
-    others: Vec<Script>,
+    /// The further players here (`SimSetup::others`), and whether the
+    /// first was told that one's controller is missing.
+    others: Vec<Further>,
+    told_lost: bool,
     look: Look,
     controls: Controls,
     last: Arc<Snapshot>,
@@ -1433,6 +1443,7 @@ impl Plugin for SimHostPlugin {
         // The keys and the pads play reads (`pad::Actions`), with or
         // without the screens (`kjk sim view` drives seat 0 by them).
         app.add_plugins((crate::pad::PadPlugin, crate::camera_tune::CameraTunePlugin))
+            .add_plugins(crate::split_input::SplitInputPlugin)
             .init_resource::<Waited>()
             .init_resource::<CameraAim>()
             .init_resource::<crate::preload::PreloadIntent>()
@@ -1794,6 +1805,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             driver,
             aim,
             others,
+            told_lost: false,
             look: Look::resumed(&last, seat, setup.world.yaw),
             controls: Controls::default(),
             last,
@@ -3542,7 +3554,7 @@ const LIVE_SCREENS: [&str; 5] = [
 /// What fills the screen that the host's player shares with `others`, the
 /// further players on this machine: conversations and computers' screens. Off
 /// with nobody else here, also for a save made in a splitscreen game.
-fn one_screen(others: &[Script]) -> sim::script::dialogue::OneScreen {
+fn one_screen(others: &[Further]) -> sim::script::dialogue::OneScreen {
     use sim::script::dialogue::OneScreen;
     match others {
         [] => OneScreen::Off,
@@ -3746,6 +3758,7 @@ fn advance(
         last_cam,
         mod_cursor,
         preload_intent,
+        mut further,
     ): (
         Option<Res<crate::hud_api::BarUse>>,
         Option<Res<crate::hud_api::ActionWheelState>>,
@@ -3756,6 +3769,7 @@ fn advance(
         Option<Res<crate::view_mods::LastSceneCamera>>,
         Option<Res<crate::view_mods::ModCursor>>,
         Option<Res<crate::preload::PreloadIntent>>,
+        Option<ResMut<crate::split_input::Seats>>,
     ),
 ) {
     let authority = &mut *authority;
@@ -4159,7 +4173,24 @@ fn advance(
         && authority.last.paused_by.is_none()
         && authority.declined.is_empty();
     let held_at = held_tick.0.filter(|_| !authority.solo.hosting());
-    let mut waiting = movie_up || on_break || summary_up || menu_up || unseen || photo_up;
+    // A further player's controller missing holds the world until it is back.
+    let plays: Vec<bool> = (authority.others.iter())
+        .map(|player| matches!(player, Further::Pad))
+        .collect();
+    let lost = further.as_deref_mut().filter(|_| live).and_then(|further| {
+        further.set(&plays);
+        further.lost()
+    });
+    if let Some(at) = lost.filter(|_| !authority.told_lost) {
+        let text = format!("Connect a controller for player {} to go on.", at + 1);
+        info!(target: "pad", "{text}");
+        if let Some(told) = told.as_deref_mut() {
+            told.0.push(text);
+        }
+    }
+    authority.told_lost = lost.is_some();
+    let lost = lost.is_some();
+    let mut waiting = lost || movie_up || on_break || summary_up || menu_up || unseen || photo_up;
     let installing_or_held_up = installing || held_up || authority.job.is_some();
     let eligible_for_async = policy.async_queue
         && can_batch
@@ -4182,7 +4213,7 @@ fn advance(
             &mut held_up,
         );
         on_break = live && authority.on_break();
-        waiting = movie_up || on_break || summary_up || menu_up || unseen || photo_up;
+        waiting = lost || movie_up || on_break || summary_up || menu_up || unseen || photo_up;
     }
     let installing = authority.job.is_some();
     authority.solo.hold(waiting);
@@ -4459,6 +4490,11 @@ fn advance(
             info!(target: "net", player = at + 1, "told: {text}");
         }
     }
+    if let Some(further) = further.as_deref_mut() {
+        for at in 1..=authority.others.len() {
+            further.turn(at, &authority.last, authority.solo.seat_of(at));
+        }
+    }
     let mut orders = Vec::new();
     let due_len = due.len();
     let last_due = due.last().map(|(tick, _)| *tick);
@@ -4569,8 +4605,17 @@ fn advance(
             }),
             (_, _, own) => own,
         };
-        for (at, script) in (1..).zip(&authority.others) {
-            let command = live.then(|| script.command(start_ms));
+        for (at, player) in (1..).zip(&authority.others) {
+            let command = match player {
+                _ if !live => None,
+                Further::Script(script) => Some(script.command(start_ms)),
+                Further::Pad => (further.as_deref().zip(authority.solo.seat_of(at))).and_then(
+                    |(further, seat)| {
+                        let world = (&*authority.last, authority.world.level());
+                        further.command(at, world, seat)
+                    },
+                ),
+            };
             authority.solo.command_of(at, tick, command);
         }
         authority.solo.command(tick, own);

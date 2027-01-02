@@ -94,6 +94,14 @@ share one screen (`DIALOGUE.md`, "One screen").
 further player, three at most. The script moves the player as `--moves` moves
 the first. Only the first player's view is drawn so far.
 
+`kjk play --split pad` adds a player with a controller of their own
+(`game::split_input`). With one controller connected, the second player has it
+and the first plays with the keyboard and the mouse. With two, each player has
+one. The first player's game does not see the other player's controller at
+all, so no menu, conversation or action of one player can hear the other. A
+player whose controller is unplugged gets it back when it is connected again.
+The game waits until then.
+
 ## The remote droid
 Design: `docs/superpowers/specs/2026-10-29-remote-droid-design.md`; its
 numbers: `data/rules/remote.toml` (`kjk rules`).

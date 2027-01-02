@@ -3,6 +3,7 @@
 
 use std::process::ExitCode;
 
+use kjk_game::sim_host::Further;
 use sim::moves::Script;
 
 use crate::{by_hand, discover, installs, launch, persona, play, play_view};
@@ -26,11 +27,11 @@ pub(crate) struct PlayArgs {
     /// named script: `course`
     #[arg(long)]
     moves: Option<String>,
-    /// Splitscreen's further players: a script for each, as `--moves`
-    /// takes (an empty one stands still). Repeat it for a third and a fourth
-    /// player. On a module they play the party's companions. Their own
-    /// views are not drawn yet
-    #[arg(long, value_name = "SCRIPT", conflicts_with = "replay")]
+    /// Splitscreen's further players: for each, `pad` (a controller of
+    /// their own) or a script as `--moves` takes (an empty one stands
+    /// still). Repeat it for a third and a fourth player. On a module they
+    /// play the party's companions. Their own views are not drawn yet
+    #[arg(long, value_name = "PLAYER", conflicts_with = "replay")]
     split: Vec<String>,
     /// `third` (JA's camera), `first` (the player's own eyes; F1 turns
     /// between them), `side` to film the gait from 3 m, `arc` the same
@@ -523,7 +524,13 @@ pub(crate) fn run(
     // character was made, the stage is an arena, `--class` is a droid, or
     // `@ROW` picked the weapon in hand.
     let kit = !arena && made.is_none() && kit_class(&class);
-    let others = match split.iter().map(|text| Script::parse(text)).collect() {
+    let others = match (split.iter())
+        .map(|text| match text.as_str() {
+            "pad" => Ok(Further::Pad),
+            script => Script::parse(script).map(Further::Script),
+        })
+        .collect()
+    {
         Ok(others) if split.len() < usize::from(sim::MAX_SEATS).min(4) => others,
         Ok::<Vec<_>, _>(_) => {
             eprintln!("--split: at most 3 further players");

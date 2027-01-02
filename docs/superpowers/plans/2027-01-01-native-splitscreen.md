@@ -176,6 +176,8 @@ This phase touches only the simulation and can run beside Phases 1, 3 and 4.
 3. Keep key bindings, look speed, inverted look and vibration for each player.
 4. Pause and show a message when an assigned gamepad disconnects.
 
+Steps 1, 2 and 4 are done (`game::split_input`). Step 3 is done for the bindings and the stick settings (`Settings::of_player` and `Settings::apply_for`). The settings file keeps them for each player (`p2.pad.jump`). The menu page for them is part of Phase 6. Vibration for each player needs the player state of Phase 4.
+
 **Done when** probes show that no button on one gamepad changes the other player's command, and that two gamepads work with no keyboard.
 
 ### Phase 4. Player state
@@ -209,8 +211,9 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 3. Fix the screens that the window check of Phase 0 found hard to read. Only the height is a problem. Each half is 540 pixels high on a 1080p screen and 400 on a Steam Deck. Use the text scale first, and scrolling where that is not enough.
 4. Define what happens when both players act on shared things. Credits and items belong to the party, so the simulation decides in seat order, and the other player's open menu refreshes.
 5. Keep saving, loading, the galaxy map and party selection with player 1. Player 2 sees them greyed.
-6. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
-7. Show shared messages once, and personal messages only in the half of the player they concern.
+6. Give each player a Controls page of their own, opened from their own menu in their own half. It covers the button bindings, the stick speed, the inverted look, the dead zone and the vibration. A further player starts with a copy of the first player's controls, and changing one player's controls changes nobody else's. The controls of each player are saved.
+7. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
+8. Show shared messages once, and personal messages only in the half of the player they concern.
 
 **Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Computer terminals are checked in Phase 7. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
@@ -231,16 +234,17 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 
 1. Play each world sound once, from the position of the nearer player. Play music, conversations and menu sounds once.
 2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
-3. Pazaak opens in the half of the player who plays it.
-4. Split swoop races. The simulation already gives each seat its own race on the same track.
+3. Add a Devices screen, which shows players 1 to 4 and every connected device. Each controller, and the keyboard with the mouse, can be given to any player. A device belongs to one player at a time, so giving it to another player takes it from the first. Pressing a button on a device marks it on the screen, so that two controllers of the same kind can be told apart. The screen opens from the join screen and from the pause menu. The assignment is saved. Without one, the second player has the last controller connected, and the first player has the keyboard, the mouse and the remaining controllers.
+4. Pazaak opens in the half of the player who plays it.
+5. Split swoop races. The simulation already gives each seat its own race on the same track.
    - Each half shows its own player's swoop, camera, HUD and speed blur, and the other swoop as a ghost. The same swoop is solid in one half and a ghost in the other, so each view needs its own copy of it.
    - A player who finishes first keeps their half until the race ends. The existing wait of up to 20 seconds for the other player stays.
    - Play the engine sounds of both swoops, and the music and the countdown once.
-5. Split turret sections. The simulation already gives each seat its own gun on the same ship.
+6. Split turret sections. The simulation already gives each seat its own gun on the same ship.
    - Each half shows its own player's gun, aim, compass and radar. Both halves show the same fighters, every bolt and the ship's shared hit points.
    - The gun model follows a different aim in each half, so each view needs its own copy of it.
-6. Extend `kjk play --split` to run a race and a turret section with one script for each seat.
-7. Write the player guide, and add splitscreen to the README and the options help.
+7. Extend `kjk play --split` to run a race and a turret section with one script for each seat.
+8. Write the player guide, and add splitscreen to the README and the options help.
 
 **Done when** two people can start, join, play, save and quit using only the menus. Both games' swoop races and turret sections must also be finished in splitscreen, each player seeing their own swoop or gun.
 
@@ -307,5 +311,7 @@ The first version that two people can try is the end of Phase 5. It has two play
 - A thin black line separates the halves, and it covers no part of a HUD. The owner asked to follow what other games do. Ready-made splitscreen kits for Unity and Unreal draw a thin line between the views. Players of Call of Duty: Black Ops III on PC reported that its bar hid the timer, so the line here has pixels of its own. Our sources did not describe the line of other big games (2027-01-01).
 - The halves do not merge when the two characters stand close together, as they do in Baldur's Gate 3 since its Patch 7. Each player here turns their own camera behind their character, and a merged view would take that away from one of them (2027-01-01).
 - The conversation screen can also draw in one half, so that later work can add separate conversations for two players at once. Every conversation still takes the whole screen by default (owner, 2027-01-02).
+- Each player can set their own controls in the menu (owner, 2027-01-02).
+- Each controller, and the keyboard with the mouse, can be given to any player from 1 to 4 (owner, 2027-01-02).
 - Menus leave the world running (owner, 2027-01-01).
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).

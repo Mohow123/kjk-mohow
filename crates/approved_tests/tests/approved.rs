@@ -631,6 +631,24 @@ fn input_devices() {
     probed("input devices", &kjk_game::input_devices::probes(), 7);
 }
 
+/// The controllers of several players on one machine
+/// (`kjk_game::split_input::probes`, also `kjk sim probes --only "split
+/// input"`). Every button and both sticks of three controllers each reach
+/// the player who has that controller and nobody else, and nothing the
+/// first player's menus and play read sees the others' controllers. With
+/// one controller the second player has it and the keyboard is the first
+/// player's. A player whose controller is unplugged waits for it, and has
+/// it back when it is connected again. With one player here, every
+/// controller is theirs, as before. Needs `--features rig`; no installs
+/// (proposed 2027-01-02 with splitscreen).
+#[test]
+fn split_input() {
+    #[cfg(not(feature = "rig"))]
+    println!("split_input skipped: run with --features rig (builds the game's library)");
+    #[cfg(feature = "rig")]
+    probed("split input", &kjk_game::split_input::probes(), 5);
+}
+
 /// The draw or holster key (`kjk_game::holster_view::probes`, also `kjk sim
 /// probes --only "holster key"`). A tap asks for the low ready, holding the
 /// key puts the weapon away, and a press with the weapon away draws it. The

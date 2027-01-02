@@ -41,6 +41,7 @@ const GROUPS: &[Group] = &[
     ("menu figure", kjk_game::menu_figure_probes),
     ("sound groups", asset_odyssey::sound::group_probes),
     ("pad", kjk_game::pad::probes),
+    ("split input", kjk_game::split_input::probes),
     ("input devices", kjk_game::input_devices::probes),
     #[cfg(feature = "combat-action")]
     ("aim assist", game_action_hud::aim_assist::probes),

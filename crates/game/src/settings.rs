@@ -1349,6 +1349,16 @@ impl Default for MouseFeel {
     }
 }
 
+/// What the keys of a controller's controls begin with: its bindings
+/// (`pad.<action>`) and how it feels.
+const PAD: &str = "pad.";
+
+/// What the keys of player `at`'s own controls begin with in the file (1 is
+/// the second player: `p2.pad.jump`). The first player's have no prefix.
+fn player_prefix(at: usize) -> String {
+    format!("p{}.", at + 1)
+}
+
 /// The settings, by key, as kept in the file.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -2605,6 +2615,69 @@ impl Settings {
             }
         }
         self.save();
+    }
+
+    /// The settings as player `at` on this machine plays with them (0 is the
+    /// first, 1 the second): everybody's, with that player's own controller
+    /// controls in place of the first player's. A player with none of their
+    /// own yet has the first player's. Not kept in a file: `apply_for`
+    /// changes a player's.
+    pub fn of_player(&self, at: usize) -> Settings {
+        let mut settings = Settings {
+            path: None,
+            ..self.clone()
+        };
+        let prefix = player_prefix(at);
+        if at == 0 || !self.has_controls(at) {
+            return settings;
+        }
+        settings.values.retain(|key, _| !key.starts_with(PAD));
+        let own = self.values.iter().filter_map(|(key, value)| {
+            let key = key.strip_prefix(&prefix)?;
+            Some((key.to_string(), value.clone()))
+        });
+        settings.values.extend(own);
+        settings
+    }
+
+    /// Whether player `at` has controls of their own.
+    fn has_controls(&self, at: usize) -> bool {
+        let pad = format!("{}{PAD}", player_prefix(at));
+        self.values.keys().any(|key| key.starts_with(&pad))
+    }
+
+    /// Player `at` plays here: the first time, a copy of the first player's
+    /// controller controls becomes their own, and is kept in the file.
+    pub fn seat_player(&mut self, at: usize) {
+        if at > 0 && !self.has_controls(at) {
+            let first = self.of_player(0);
+            self.keep_controls(at, &first);
+            self.save();
+        }
+    }
+
+    /// Player `at` sets `key` to `value`: a controller control (`pad.…`)
+    /// for that player alone, kept in the file, and anything else for
+    /// everybody (`apply`).
+    pub fn apply_for(&mut self, at: usize, key: &str, value: &str) {
+        if at == 0 || !key.starts_with(PAD) {
+            return self.apply(key, value);
+        }
+        // The same checks and the same clearing of a chord another action
+        // had, among this player's own controls.
+        let mut own = self.of_player(at);
+        own.apply(key, value);
+        self.keep_controls(at, &own);
+        self.save();
+    }
+
+    /// Player `at`'s controls are those of `own`.
+    fn keep_controls(&mut self, at: usize, own: &Settings) {
+        let prefix = player_prefix(at);
+        self.values.retain(|key, _| !key.starts_with(&prefix));
+        let pads = own.values.iter().filter(|(key, _)| key.starts_with(PAD));
+        self.values
+            .extend(pads.map(|(key, value)| (format!("{prefix}{key}"), value.clone())));
     }
 
     /// Whether setting `key` is `true`.
