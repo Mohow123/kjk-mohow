@@ -119,11 +119,13 @@ impl Font {
         }
     }
 
+    #[inline]
     pub fn glyph(&self, byte: u8) -> Option<&Glyph> {
         self.glyphs.get(usize::from(byte))
     }
 
     /// How far a byte moves the pen.
+    #[inline]
     pub fn advance(&self, byte: u8) -> f32 {
         let glyph = self.glyph(byte).or_else(|| self.glyph(b'm'));
         glyph.map_or(0.0, |glyph| glyph.width) + self.spacing_r
@@ -134,6 +136,7 @@ impl Font {
         self.height + self.spacing_b
     }
 
+    #[inline]
     pub fn measure(&self, text: &[u8]) -> f32 {
         text.iter().map(|&byte| self.advance(byte)).sum()
     }

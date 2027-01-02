@@ -3,7 +3,8 @@
 //!
 //! Each player here has a view of the world in their own part of the
 //! window: two players one above the other or side by side (`SIDE_BY_SIDE`),
-//! three and four in a quarter each. The first player's view is the scene's
+//! three with the top half and the two quarters below it or with two
+//! quarters above one in the middle (`THREE_EQUAL`), and four in a quarter each (`Layout`). The first player's view is the scene's
 //! own camera. Each further player's is a copy of it that stands where that
 //! player's camera stands (`play_view::further`). Every camera draws into an
 //! image the size of its part, and so do the HUD and the menus of the player
@@ -43,6 +44,7 @@ use bevy::asset::uuid_handle;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::camera::{
     CameraMainTextureUsages, CameraUpdateSystems, Hdr, ImageRenderTarget, RenderTarget,
+    RenderTargetInfo,
 };
 use bevy::ecs::component::ComponentId;
 use bevy::mesh::MeshVertexBufferLayoutRef;
@@ -65,7 +67,7 @@ use crate::video_effect::VideoGrade;
 const SHADER: Handle<Shader> = uuid_handle!("5b0c7f0e-6a55-4a0e-9d55-2f6f3c1f9a47");
 
 /// The render layer of the quads that show the images.
-const LAYER: usize = crate::gui_scene::END_LAYER;
+const LAYER: usize = 55;
 
 /// The order of the camera that puts the images on the screen. In the test
 /// it draws after the views and before the first overlay (`fade_view`, at
@@ -74,13 +76,20 @@ const LAYER: usize = crate::gui_scene::END_LAYER;
 const TEST_ORDER: isize = 4;
 const SCREEN_ORDER: isize = 14;
 
-/// On a camera that draws over the first player's view: the HUD, the menus,
-/// a fade or a loading screen. While the window is split it draws into the
+/// On a camera that draws over the view of player `.0` (0 is the first): the
+/// HUD, the menus, a fade or a loading screen. While the window is split it draws into the
 /// same image as that view. Its picture then has the size of that player's
 /// part, and the HUD and the menus are laid out in it as they are in a window
-/// of that size. Once one view fills the window again, it draws to the window.
+/// of that size. Once one view fills the window again, the first player's draws to
+/// the window, and a further player's draws nothing.
 #[derive(Component)]
-pub(crate) struct PlayerScreen;
+pub(crate) struct PlayerScreen(pub(crate) usize);
+
+/// On the camera that puts the players' images on the window. It draws
+/// nothing but those, so it has no samples and no texture in common with the
+/// cameras of the world (`temporal`).
+#[derive(Component)]
+pub(crate) struct ShowsViews;
 
 /// The image that the first player's view, HUD and menus draw to while the
 /// window is split.
@@ -105,7 +114,14 @@ static DRAWN: AtomicU32 = AtomicU32::new(1);
 /// Whether two players' views are side by side now.
 static BESIDE: AtomicBool = AtomicBool::new(false);
 
-pub use ui::screens::options::{SPLIT_SIDE_BY_SIDE as SIDE_BY_SIDE, SPLIT_SWAPPED as SWAPPED};
+/// The shape of each player's part now, two bits for each player from the
+/// first (`Shape`).
+static SHAPES: AtomicU32 = AtomicU32::new(0);
+
+pub use ui::screens::options::{
+    SPLIT_MENUS_WHOLE as MENUS_WHOLE, SPLIT_SIDE_BY_SIDE as SIDE_BY_SIDE,
+    SPLIT_THREE_EQUAL as THREE_EQUAL,
+};
 
 /// The thickness of the line between two players' views on a window 1080
 /// pixels high. It is a plain black line, as thin as that of Halo Infinite's
@@ -157,32 +173,113 @@ pub fn asked() -> Option<u32> {
 pub fn parts_high() -> Option<f32> {
     let views = DRAWN.load(Ordering::Relaxed);
     let split = test().is_none() && views > 1;
-    split.then(|| grid(views, BESIDE.load(Ordering::Relaxed)).y as f32)
+    split.then(|| {
+        if BESIDE.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            2.0
+        }
+    })
 }
 
-/// The angle from the bottom to the top of a player's view, in degrees, of
-/// a camera that has `fov` when it fills the window. One view above another
-/// narrows it, and one beside another widens it, zoomed in or not
-/// (`HALF_FOV`, `BESIDE_FOV`). Quarters have the
-/// window's own shape and keep it.
-pub(crate) fn split_fov(fov: f32) -> f32 {
+/// The shape of a player's part of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The window's own: a quarter of it, or the whole.
+    Window = 0,
+    /// Half as high as the window.
+    Wide = 1,
+    /// Half as wide as the window.
+    Tall = 2,
+}
+
+/// How the window is split into parts. Part 0 is at the top left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Whole,
+    /// Two halves, one above the other.
+    Stacked,
+    /// Two halves side by side.
+    Beside,
+    /// The top half, and the two quarters below it.
+    WideTop,
+    /// Two quarters, and one below them in the middle.
+    ThreeEqual,
+    Quarters,
+}
+
+impl Layout {
+    /// The layout for `views` views. Two are `beside` each other or not, and
+    /// three have parts of the same size (`equal`) or not.
+    fn of(views: u32, beside: bool, equal: bool) -> Layout {
+        match views {
+            0 | 1 => Layout::Whole,
+            2 if beside => Layout::Beside,
+            2 => Layout::Stacked,
+            3 if equal => Layout::ThreeEqual,
+            3 => Layout::WideTop,
+            _ => Layout::Quarters,
+        }
+    }
+
+    /// The shape of part `part`.
+    fn shape(self, part: usize) -> Shape {
+        match (self, part) {
+            (Layout::Beside, _) => Shape::Tall,
+            (Layout::Stacked, _) | (Layout::WideTop, 0) => Shape::Wide,
+            _ => Shape::Window,
+        }
+    }
+
+    /// The parts of a screen of `screen` pixels, in pixels, with lines `gap`
+    /// pixels thick between them. With an odd number of pixels to split, the
+    /// line is one thicker, so that every part is whole pixels and both sides
+    /// of a line have as many.
+    fn areas(self, screen: UVec2, gap: u32) -> Vec<URect> {
+        let half = (screen.saturating_sub(UVec2::splat(gap)) / 2).max(UVec2::ONE);
+        let far = screen.saturating_sub(half);
+        let (left, right, across) = ((0, half.x), (far.x, screen.x), (0, screen.x));
+        let (top, bottom, down) = ((0, half.y), (far.y, screen.y), (0, screen.y));
+        let inset = (screen.x - half.x.min(screen.x)) / 2;
+        let middle = (inset, inset + half.x);
+        let parts: &[_] = match self {
+            Layout::Whole => &[(across, down)],
+            Layout::Stacked => &[(across, top), (across, bottom)],
+            Layout::Beside => &[(left, down), (right, down)],
+            Layout::WideTop => &[(across, top), (left, bottom), (right, bottom)],
+            Layout::ThreeEqual => &[(left, top), (right, top), (middle, bottom)],
+            Layout::Quarters => &[(left, top), (right, top), (left, bottom), (right, bottom)],
+        };
+        (parts.iter())
+            .map(|(x, y)| URect::new(x.0, y.0, x.1, y.1))
+            .collect()
+    }
+}
+
+/// The angle from the bottom to the top of the view of player `at` (0 is the
+/// first), in degrees, for a camera that has `fov` when it fills the window.
+/// A wide part narrows it, and a tall one widens it, zoomed in or not
+/// (`HALF_FOV`, `BESIDE_FOV`). Quarters have the window's own shape and keep
+/// it.
+pub(crate) fn split_fov(at: usize, fov: f32) -> f32 {
     if test().is_some() {
         return fov;
     }
-    let (views, beside) = (
-        DRAWN.load(Ordering::Relaxed),
-        BESIDE.load(Ordering::Relaxed),
-    );
-    fov_of(fov, views, beside)
+    match SHAPES.load(Ordering::Relaxed) >> (2 * at as u32) & 3 {
+        1 => fov_of(fov, Shape::Wide),
+        2 => fov_of(fov, Shape::Tall),
+        _ => fov,
+    }
 }
 
-/// `split_fov` with `views` drawn, two of them `beside` each other or not.
-fn fov_of(fov: f32, views: u32, beside: bool) -> f32 {
-    if views != 2 {
-        return fov;
-    }
+/// `split_fov` in a part of `shape`.
+fn fov_of(fov: f32, shape: Shape) -> f32 {
+    let split = match shape {
+        Shape::Window => return fov,
+        Shape::Wide => HALF_FOV,
+        Shape::Tall => BESIDE_FOV,
+    };
     let tangent = |degrees: f32| (degrees.to_radians() / 2.0).tan();
-    let split = if beside { BESIDE_FOV } else { HALF_FOV };
     let scaled = tangent(fov) * tangent(split) / tangent(WHOLE_FOV);
     (2.0 * scaled.atan()).to_degrees()
 }
@@ -207,17 +304,6 @@ fn turn(views: u32) -> f32 {
         .unwrap_or(360.0 / views as f32)
 }
 
-/// How many views stand beside each other and above each other.
-fn grid(views: u32, beside: bool) -> UVec2 {
-    if views > 2 {
-        UVec2::new(2, 2)
-    } else if beside && views == 2 {
-        UVec2::new(2, 1)
-    } else {
-        UVec2::new(1, views)
-    }
-}
-
 /// The line between two players' views on a screen of `screen` pixels: an
 /// even number of pixels, so that it takes as many from each. None in the
 /// test.
@@ -228,35 +314,18 @@ fn gap(screen: UVec2) -> u32 {
     2 * ((LINE / 2.0 * screen.y as f32 / 1080.0).round() as u32).max(1)
 }
 
-/// The size of each view on a screen of `screen` pixels, with lines `gap`
-/// pixels thick between them.
-fn view_size(screen: UVec2, grid: UVec2, gap: u32) -> UVec2 {
-    (screen.saturating_sub((grid - UVec2::ONE) * gap) / grid).max(UVec2::ONE)
+/// The middle and the half size of `area` of a screen of `screen` pixels, in
+/// clip space.
+fn place(area: URect, screen: UVec2) -> Vec4 {
+    let (area, screen) = (area.as_rect(), screen.max(UVec2::ONE).as_vec2());
+    let middle = area.center() / screen * 2.0 - Vec2::ONE;
+    let half = area.size() / screen;
+    Vec4::new(middle.x, -middle.y, half.x, half.y)
 }
 
-/// Which part of the screen view `index` of `views` has, 0 for the top left
-/// one. Two players can change places (`SWAPPED`).
-fn part(index: u32, views: u32, swapped: bool) -> u32 {
-    match swapped && views == 2 {
-        true => 1 - index,
-        false => index,
-    }
-}
-
-/// The middle and the half size of the screen's part `index` in clip space.
-/// Part 0 is at the top left.
-fn place(index: u32, grid: UVec2, screen: UVec2, gap: u32) -> Vec4 {
-    let line = gap as f32 / screen.max(UVec2::ONE).as_vec2();
-    let half = (Vec2::ONE - line * (grid - UVec2::ONE).as_vec2()) / grid.as_vec2();
-    let column = (index % grid.x) as f32;
-    let row = (index / grid.x) as f32;
-    Vec4::new(
-        -1.0 + half.x * (2.0 * column + 1.0) + 2.0 * line.x * column,
-        1.0 - half.y * (2.0 * row + 1.0) - 2.0 * line.y * row,
-        half.x,
-        half.y,
-    )
-}
+/// The further players' cameras stand where they draw from this frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CopiesPlaced;
 
 pub struct SplitViewsPlugin;
 
@@ -279,7 +348,13 @@ impl Plugin for SplitViewsPlugin {
         .init_resource::<FirstImage>()
         // A camera given another target takes its size the same frame
         // (`aim`).
-        .add_systems(PostUpdate, split.before(CameraUpdateSystems))
+        // The play camera reads how wide its view is (`split_fov`).
+        .add_systems(
+            PostUpdate,
+            split
+                .before(CameraUpdateSystems)
+                .before(crate::play_view::Drawn),
+        )
         .add_systems(Last, publish);
         if views == 1 {
             return;
@@ -290,6 +365,7 @@ impl Plugin for SplitViewsPlugin {
             .add_systems(
                 PostUpdate,
                 follow
+                    .in_set(CopiesPlaced)
                     .after(TransformSystems::Propagate)
                     .after(CameraUpdateSystems)
                     .before(VisibilitySystems::UpdateFrusta),
@@ -320,10 +396,14 @@ struct Drawn {
     quads: Vec<Entity>,
     images: Vec<Handle<Image>>,
     places: Vec<Handle<SplitViewMaterial>>,
-    size: UVec2,
-    grid: UVec2,
-    /// Two players' views have changed places (`SWAPPED`).
-    swapped: bool,
+    /// The size of the window, how many logical pixels one of its pixels is
+    /// of, and the part of it that each view has.
+    whole: UVec2,
+    scale: Option<f32>,
+    areas: Vec<URect>,
+    layout: Layout,
+    /// Which part of the screen each view has (`ui::screens::places::of`).
+    parts: Vec<usize>,
     /// What the scene's camera drew to before.
     target: RenderTarget,
     /// The components the scene's camera had when it was last copied.
@@ -334,7 +414,7 @@ struct Drawn {
 
 /// On each copy of the scene's camera: its view's number, from 1.
 #[derive(Component)]
-pub(crate) struct SplitView(u32);
+pub(crate) struct SplitView(pub(crate) u32);
 
 /// Shows one view's image in its part of the screen.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -396,27 +476,25 @@ fn split(world: &mut World) {
             split.waited = 0;
         }
         let Some(main) = main else { return };
-        if test().is_none() {
-            show_heads(world, main, &split);
-        }
         if test().is_none() && whole(world) {
             if let Some(drawn) = split.drawn.take() {
                 join(world, main, &drawn);
             }
+            show_heads(world, main, &split);
             return;
         }
-        let on = |key: &str| {
-            test().is_none()
-                && world
-                    .get_resource::<crate::settings::Settings>()
-                    .is_some_and(|settings| settings.on(key))
-        };
-        let (beside, swapped) = (on(SIDE_BY_SIDE), on(SWAPPED));
-        BESIDE.store(beside, Ordering::Relaxed);
-        let grid = grid(split.views, beside);
+        let on = |key| test().is_none() && on(world, key);
+        let (beside, equal) = (on(SIDE_BY_SIDE), on(THREE_EQUAL));
+        let layout = Layout::of(split.views, beside, equal);
+        let views = split.views as usize;
+        let text = world
+            .get_resource::<crate::settings::Settings>()
+            .and_then(|settings| settings.value(ui::screens::places::setting(views)));
+        let parts = ui::screens::places::of(views, text);
+        BESIDE.store(layout == Layout::Beside, Ordering::Relaxed);
         // The players changed how the window is split.
         if (split.drawn.as_ref())
-            .is_some_and(|drawn| (drawn.grid, drawn.swapped) != (grid, swapped))
+            .is_some_and(|drawn| (drawn.layout, &drawn.parts) != (layout, &parts))
             && let Some(drawn) = split.drawn.take()
         {
             join(world, main, &drawn);
@@ -429,14 +507,10 @@ fn split(world: &mut World) {
         let all = split.copying > 0;
         split.copying = split.copying.saturating_sub(1);
         if let Some(drawn) = split.drawn.as_mut() {
-            resize(world, drawn, grid);
+            resize(world, drawn);
             copy_components(world, drawn, all);
-            if test().is_none() {
-                let scale = world
-                    .get::<Camera>(drawn.screen)
-                    .and_then(Camera::target_scaling_factor);
-                aim_screens(world, &image_target(&drawn.images[0], scale));
-            }
+            aim_all(world, drawn);
+            show_heads(world, main, &split);
             return;
         }
         let loading = world
@@ -460,13 +534,26 @@ fn split(world: &mut World) {
             }
             return;
         }
-        split.drawn = begin(world, main, split.views, (grid, swapped));
+        split.drawn = begin(world, main, split.views, (layout, parts));
         if let Some(drawn) = &split.drawn {
             let first = drawn.images[0].id();
             world.insert_resource(FirstImage(Some(first)));
             DRAWN.store(split.views, Ordering::Relaxed);
+            let shapes = (drawn.parts.iter().enumerate()).fold(0, |all, (at, part)| {
+                all | (layout.shape(*part) as u32) << (2 * at)
+            });
+            SHAPES.store(shapes, Ordering::Relaxed);
+            aim_all(world, drawn);
         }
+        show_heads(world, main, &split);
     });
+}
+
+/// Whether the setting `key` is on.
+fn on(world: &World, key: &str) -> bool {
+    world
+        .get_resource::<crate::settings::Settings>()
+        .is_some_and(|settings| settings.on(key))
 }
 
 /// Each player's camera draws the heads of the characters that the other
@@ -474,6 +561,9 @@ fn split(world: &mut World) {
 /// (`first_person::camera_layers`). The scene's camera is left as it is
 /// while a loading screen holds it back.
 fn show_heads(world: &mut World, main: Entity, split: &Split) {
+    if test().is_some() {
+        return;
+    }
     if world.entity(main).contains::<crate::lifecycle_view::Held>() {
         return;
     }
@@ -492,9 +582,38 @@ fn show_heads(world: &mut World, main: Entity, split: &Split) {
 /// menus draw to it as they do for one player.
 fn join(world: &mut World, main: Entity, drawn: &Drawn) {
     aim(world, main, &drawn.target);
-    aim_screens(world, &drawn.target);
+    aim_screens(world, std::slice::from_ref(&drawn.target));
     end(world, drawn);
     DRAWN.store(1, Ordering::Relaxed);
+    SHAPES.store(0, Ordering::Relaxed);
+}
+
+/// Every camera of a player draws to that player's image, with as many
+/// pixels to a logical pixel as the window has now. Cameras that draw to one
+/// image at different scales would not draw on each other's picture.
+fn aim_all(world: &mut World, drawn: &Drawn) {
+    if test().is_some() {
+        return;
+    }
+    let targets: Vec<RenderTarget> = (drawn.images.iter())
+        .map(|image| image_target(image, drawn.scale))
+        .collect();
+    let views = std::iter::once(&drawn.main).chain(&drawn.copies);
+    for (&camera, target) in views.zip(&targets) {
+        if (world.get::<RenderTarget>(camera)).is_none_or(|at| !same_target(at, target)) {
+            aim(world, camera, target);
+        }
+    }
+    aim_screens(world, &targets);
+}
+
+/// Whether two targets are the same image at the same scale.
+fn same_target(one: &RenderTarget, other: &RenderTarget) -> bool {
+    let image = |target: &RenderTarget| match target {
+        RenderTarget::Image(image) => Some((image.handle.id(), image.scale_factor.to_bits())),
+        _ => None,
+    };
+    image(one) == image(other)
 }
 
 /// A camera's target that is `image`, which has as many pixels to a logical
@@ -507,19 +626,25 @@ fn image_target(image: &Handle<Image>, scale: Option<f32>) -> RenderTarget {
     })
 }
 
-/// The first player's HUD and menus draw to `target`.
-fn aim_screens(world: &mut World, target: &RenderTarget) {
-    let image = |target: &RenderTarget| match target {
-        RenderTarget::Image(image) => Some((image.handle.id(), image.scale_factor.to_bits())),
-        _ => None,
-    };
-    let screens: Vec<Entity> = world
-        .query_filtered::<(Entity, &RenderTarget), With<PlayerScreen>>()
-        .iter(world)
-        .filter(|(_, at)| image(at) != image(target))
-        .map(|(entity, _)| entity)
-        .collect();
-    for screen in screens {
+/// Each player's HUD and menus draw to their own of `targets`. Those of a
+/// player without one draw nothing.
+fn aim_screens(world: &mut World, targets: &[RenderTarget]) {
+    let mut moved = Vec::new();
+    for (entity, at, player, mut camera) in world
+        .query::<(Entity, &RenderTarget, &PlayerScreen, &mut Camera)>()
+        .iter_mut(world)
+    {
+        let target = targets.get(player.0);
+        // Whether the first player's draw is for others to say
+        // (`ui_view::host_composite`).
+        if player.0 > 0 && camera.is_active != target.is_some() {
+            camera.is_active = target.is_some();
+        }
+        if let Some(target) = target.filter(|target| !same_target(at, target)) {
+            moved.push((entity, target));
+        }
+    }
+    for (screen, target) in moved {
         aim(world, screen, target);
     }
 }
@@ -535,9 +660,18 @@ fn aim(world: &mut World, camera: Entity, target: &RenderTarget) {
     }
 }
 
+/// Whether a menu open in `ui` takes the whole window and holds the game for
+/// all the players here (`MENUS_WHOLE`).
+pub(crate) fn menu_whole(ui: &crate::ui_view::Ui) -> bool {
+    players() > 1
+        && (ui.vm.settings.get(MENUS_WHOLE)).is_some_and(|on| on == "true")
+        && crate::sim_host::menu_holds_world(false, &ui.stack)
+}
+
 /// Whether one view fills the window for every player here: a conversation,
 /// a movie, a script's fade, photo mode, a swoop race, a turret or a loading
-/// screen has it, or no game is played.
+/// screen has it, or no game is played. So does a menu, when the players
+/// have set that (`MENUS_WHOLE`).
 fn whole(world: &World) -> bool {
     use crate::play_view::further::FurtherSeats;
     let Some(presented) = world.get_resource::<crate::sim_host::PresentedSnapshot>() else {
@@ -554,7 +688,9 @@ fn whole(world: &World) -> bool {
     let movie = world.get_resource::<crate::movie_view::Showing>();
     let loading = world.get_resource::<crate::sim_host::Loading>();
     let photo = world.get_resource::<crate::photo_mode::PhotoMode>();
+    let ui = world.get_resource::<crate::ui_view::Ui>();
     further.is_none()
+        || ui.is_some_and(menu_whole)
         || crate::fade_view::covered(&presented.0) > 0.0
         || photo.is_some_and(|photo| photo.is_on())
         || now.minigame.is_some()
@@ -579,20 +715,20 @@ fn begin(
     world: &mut World,
     main: Entity,
     views: u32,
-    (grid, swapped): (UVec2, bool),
+    (layout, parts): (Layout, Vec<usize>),
 ) -> Option<Drawn> {
     let camera = world.entity(main);
     let lens = camera.get::<Camera>()?;
     let (whole, scale) = (lens.physical_target_size()?, lens.target_scaling_factor());
-    let gap = gap(whole);
-    let size = view_size(whole, grid, gap);
+    let by_part = layout.areas(whole, gap(whole));
+    let areas: Vec<URect> = parts.iter().map(|part| by_part[*part]).collect();
     let target = camera.get::<RenderTarget>()?.clone();
     let msaa = camera.get::<Msaa>().copied().unwrap_or_default();
     let usages = *camera.get::<CameraMainTextureUsages>()?;
     let hdr = camera.contains::<Hdr>();
 
-    let images: Vec<Handle<Image>> = (0..views)
-        .map(|_| {
+    let images: Vec<Handle<Image>> = (areas.iter().map(URect::size))
+        .map(|size| {
             world
                 .resource_mut::<Assets<Image>>()
                 .add(Image::new_target_texture(
@@ -619,24 +755,31 @@ fn begin(
         encoded_view(),
         RenderLayers::layer(LAYER),
         OverlayCamera,
+        target.clone(),
+    ));
+    if test().is_some() {
         // The HUD draws on top of this camera's texture only while both
         // ask for the same one.
-        (target.clone(), msaa, usages),
-    ));
-    if hdr {
-        screen.insert(Hdr);
+        screen.insert((msaa, usages));
+        if hdr {
+            screen.insert(Hdr);
+        }
+    } else {
+        // It draws a few upright rectangles of finished pixels, and the HUD
+        // is among them.
+        screen.insert((Msaa::Off, ShowsViews));
     }
     let screen = screen.id();
 
     let quad = world
         .resource_mut::<Assets<Mesh>>()
         .add(Rectangle::new(2.0, 2.0));
-    let parts: Vec<(Vec4, Handle<Image>)> = (0..views)
-        .map(|index| place(part(index, views, swapped), grid, whole, gap))
+    let shown: Vec<(Vec4, Handle<Image>)> = (areas.iter())
+        .map(|area| place(*area, whole))
         .zip(images.iter().cloned())
         .collect();
     let mut places = Vec::new();
-    let quads = parts
+    let quads = shown
         .into_iter()
         .map(|(part, image)| {
             let material = world
@@ -664,9 +807,11 @@ fn begin(
         quads,
         images,
         places,
-        size,
-        grid,
-        swapped,
+        whole,
+        scale,
+        areas,
+        layout,
+        parts,
         target,
         components: BTreeSet::new(),
         missing: Vec::new(),
@@ -674,8 +819,7 @@ fn begin(
     copy_components(world, &mut drawn, true);
     info!(
         views,
-        width = size.x,
-        height = size.y,
+        areas = ?drawn.areas,
         "the window is split"
     );
     Some(drawn)
@@ -697,31 +841,34 @@ fn end(world: &mut World, drawn: &Drawn) {
 
 /// Gives the images the size of their part of the screen again after the
 /// screen changed its own.
-fn resize(world: &mut World, drawn: &mut Drawn, grid: UVec2) {
-    let Some(whole) = world
-        .get::<Camera>(drawn.screen)
-        .and_then(Camera::physical_target_size)
-    else {
+fn resize(world: &mut World, drawn: &mut Drawn) {
+    let Some((whole, scale)) = world.get::<Camera>(drawn.screen).and_then(|camera| {
+        Some((
+            camera.physical_target_size()?,
+            camera.target_scaling_factor(),
+        ))
+    }) else {
         return;
     };
-    let gap = gap(whole);
-    let size = view_size(whole, grid, gap);
-    if size == drawn.size {
+    drawn.scale = scale;
+    if whole == drawn.whole {
         return;
     }
-    drawn.size = size;
+    drawn.whole = whole;
+    let by_part = drawn.layout.areas(whole, gap(whole));
+    drawn.areas = drawn.parts.iter().map(|part| by_part[*part]).collect();
     let mut materials = world.resource_mut::<Assets<SplitViewMaterial>>();
-    let views = drawn.images.len() as u32;
-    let swapped = drawn.swapped;
-    let parts = (0..views).map(|index| place(part(index, views, swapped), grid, whole, gap));
-    for (part, material) in parts.zip(&drawn.places) {
+    for (area, material) in drawn.areas.iter().zip(&drawn.places) {
         if let Some(mut material) = materials.get_mut(material) {
-            material.place = part;
+            material.place = place(*area, whole);
         }
     }
     let mut images = world.resource_mut::<Assets<Image>>();
-    for image in &drawn.images {
-        if let Some(mut image) = images.get_mut(image) {
+    for (area, image) in drawn.areas.iter().zip(&drawn.images) {
+        let size = area.size();
+        if (images.get(image)).is_some_and(|image| image.size() != size)
+            && let Some(mut image) = images.get_mut(image)
+        {
             image.resize(Extent3d {
                 width: size.x,
                 height: size.y,
@@ -767,6 +914,7 @@ fn copy_components(world: &mut World, drawn: &mut Drawn, all: bool) {
         world.register_component::<UiComposite>(),
         world.register_component::<VideoGrade>(),
         world.register_component::<RtGiEnabled>(),
+        world.register_component::<RenderLayers>(),
     ]
     .into();
     for (&copy, image) in drawn.copies.iter().zip(&drawn.images[1..]) {
@@ -777,10 +925,14 @@ fn copy_components(world: &mut World, drawn: &mut Drawn, all: bool) {
                 // `RenderTarget`, which `Camera` requires, is copied and
                 // then replaced below.
                 builder.deny::<(FlyCamera, crate::room_queries::QueryView, Children)>();
+                // Which heads a player sees is their own (`show_heads`).
+                if test().is_none() {
+                    builder.deny::<RenderLayers>();
+                }
             });
         world
             .entity_mut(copy)
-            .insert((RenderTarget::Image(image.clone().into()), OverlayCamera))
+            .insert((image_target(image, drawn.scale), OverlayCamera))
             .remove::<(UiComposite, VideoGrade, RtGiEnabled)>();
         // Bevy's own marker cannot be cloned.
         if now.contains(&direct) {
@@ -832,6 +984,9 @@ fn follow(
     let Ok((camera, at, lens, samples)) = main.single() else {
         return;
     };
+    let Some(drawn) = &split.drawn else {
+        return;
+    };
     for (view, mut copy, mut transform, mut global, mut projection, mut msaa) in &mut copies {
         *copy = Camera {
             // Each copy draws after the scene's camera and before the
@@ -855,12 +1010,25 @@ fn follow(
             if let Some(shot) = shot {
                 *transform = crate::play_view::camera_at(shot.eye, shot.angles, origin.as_deref());
                 if let Projection::Perspective(perspective) = &mut *projection {
-                    perspective.fov = split_fov(shot.fov).to_radians();
+                    perspective.fov = split_fov(view.0 as usize, shot.fov).to_radians();
                     perspective.near = shot.near;
                 }
             } else {
                 *transform = *at;
             }
+        }
+        // Bevy has worked the lens out before this, for the first player's.
+        if test().is_none()
+            && let Some(area) = drawn.areas.get(view.0 as usize)
+        {
+            let info = RenderTargetInfo {
+                physical_size: area.size(),
+                scale_factor: drawn.scale.unwrap_or(1.0),
+            };
+            let size = info.physical_size.as_vec2();
+            projection.update(size.x, size.y);
+            copy.computed.target_info = Some(info);
+            copy.computed.clip_from_view = projection.get_clip_from_view();
         }
         *global = GlobalTransform::from(*transform);
         msaa.set_if_neq(*samples);
@@ -884,7 +1052,7 @@ fn publish(
         serde_json::json!({
             "asked": split.views,
             "views": views,
-            "size": drawn.map(|drawn| drawn.size.to_array()),
+            "size": drawn.map(|drawn| drawn.areas[0].size().to_array()),
             "turn": split.turn,
             "upscaler": split.refused,
             "missing": drawn.map(|drawn| &drawn.missing),

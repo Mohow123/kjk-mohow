@@ -2,6 +2,7 @@
 //! through their own devices alone.
 
 use super::*;
+use crate::input_devices::InputDevices;
 use crate::settings::Action;
 use sim::probe::check;
 
@@ -118,8 +119,12 @@ pub fn probes() -> sim::probe::Checks {
         ("split_view_key", view_key()),
         ("split_pad_replaced", replaced()),
         ("split_like_pads", like_pads()),
+        ("split_keyboard_only", keyboard_only()),
+        ("split_given_last", given_last()),
+        ("split_same_frame", same_frame()),
         ("split_given_another_pad", given_another()),
         ("split_devices_listed", devices_listed()),
+        ("split_devices_time", devices_time()),
     ]
 }
 
@@ -318,7 +323,7 @@ fn given_another() -> Result<String, String> {
     table.plug();
     table.plug();
     let before = table.jumpers();
-    let other = table.seats(|seats| (seats.pads().iter()).find(|(_, at)| *at == 0).cloned());
+    let other = table.seats(|seats| (seats.pads.iter()).find(|(_, at)| *at == 0).cloned());
     let (other, _) = other.ok_or("the first player has no controller")?;
     table.give(Some(&other), 1);
     let after = table.jumpers();
@@ -443,6 +448,45 @@ fn devices_listed() -> Result<String, String> {
     )
 }
 
+/// What the splitscreen menus take of every frame: nothing worth measuring
+/// while they are closed, and little with the Assign Controllers page open
+/// and three controllers connected. The check fails at `MENU_TIME`.
+fn devices_time() -> Result<String, String> {
+    const RUNS: usize = 400;
+    let mut table = Table::new(1).with_settings();
+    for _ in 0..3 {
+        table.plug();
+    }
+    let world = table.app.world_mut();
+    let took = [false, true].map(|open| {
+        let mut stack = ui::screen::Stack::new(ui::screens::open);
+        if open {
+            stack.open(ui::screens::devices::NAME, &ui::vm::ViewModel::default());
+        }
+        let vm = ui::vm::ViewModel::default();
+        world.insert_resource(crate::ui_view::Ui::new(stack, None, vm, true));
+        let mut took: Vec<std::time::Duration> = (0..RUNS)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let ran = world.run_system_cached(show_devices);
+                debug_assert!(ran.is_ok());
+                start.elapsed()
+            })
+            .collect();
+        took.sort();
+        took[RUNS / 2]
+    });
+    let listed = (world.resource::<crate::ui_view::Ui>().vm.split.devices).len();
+    check(
+        listed == 4 && took.iter().all(|took| *took < MENU_TIME),
+        format!("{listed} devices; closed and open {took:?}"),
+    )
+}
+
+/// The owner's limit for a whole menu is 0.02 ms (2027-01-02). A slow machine
+/// that runs the checks may take longer.
+const MENU_TIME: std::time::Duration = std::time::Duration::from_micros(50);
+
 impl Table {
     /// With settings kept in no file, as `give` changes them.
     fn with_settings(mut self) -> Table {
@@ -452,7 +496,8 @@ impl Table {
 
     fn give(&mut self, pad: Option<&str>, at: usize) {
         let mut settings = self.app.world_mut().resource_mut::<Settings>();
-        give(&mut settings, pad, at);
+        let key = pad.map_or_else(|| KEYS.to_string(), |pad| format!("{DEVICE}{pad}"));
+        settings.apply(&key, &(at + 1).to_string());
         // Given in the first frame, connected where it went in the next.
         self.app.update();
         self.app.update();
@@ -481,6 +526,11 @@ impl Table {
         self.app.update();
     }
 
+    /// Every controller's name in the settings.
+    fn names(&mut self) -> Vec<String> {
+        self.seats(|seats| seats.pads.iter().map(|(name, _)| name.clone()).collect())
+    }
+
     /// Who jumps by the jump button of each controller.
     fn jumpers(&mut self) -> Vec<Vec<bool>> {
         (0..self.pads.len())
@@ -502,11 +552,8 @@ fn devices_given() -> Result<String, String> {
     for _ in 0..4 {
         table.plug();
     }
-    let names: Vec<String> = table.seats(|seats| {
-        (seats.pads().iter())
-            .map(|(name, _)| name.clone())
-            .collect()
-    });
+    let names: Vec<String> =
+        table.seats(|seats| (seats.pads.iter()).map(|(name, _)| name.clone()).collect());
     let wanted = [2, 0, 3, 1];
     table.button(0, GamepadButton::South, true);
     for (pad, at) in wanted.into_iter().enumerate() {
@@ -565,6 +612,62 @@ fn keyboard_given() -> Result<String, String> {
              the controller plays {by_pad:?}"
         ),
     )
+}
+
+/// "Keyboard and Mouse Only" leaves the first player their controller while
+/// the second player has the keyboard. The second player, who never had a
+/// controller, has settings of their own.
+fn keyboard_only() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    table.app.insert_resource(InputDevices::KeysAndMouse);
+    table.plug();
+    table.give(None, 1);
+    let plays = table.jumpers();
+    let own = table.app.world().resource::<Settings>().has_own(1);
+    check(
+        plays == [[true, false]] && own,
+        format!("the controller plays {plays:?}, the second player has settings {own}"),
+    )
+}
+
+/// A second controller given to a player takes the place of the first one,
+/// and plays for them when the first one is unplugged.
+fn given_last() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    for _ in 0..3 {
+        table.plug();
+    }
+    let names = table.names();
+    table.give(Some(&names[0]), 1);
+    let first = table.jumpers();
+    table.give(Some(&names[1]), 1);
+    let second = table.jumpers();
+    check(
+        first == [[false, true], [true, false], [true, false]]
+            && second == [[true, false], [false, true], [true, false]],
+        format!("each controller plays for {first:?}, after the second is given {second:?}"),
+    )
+}
+
+/// A button that is reported in this frame, by a system that was added before
+/// the controllers are given out, plays in the same frame.
+fn same_frame() -> Result<String, String> {
+    #[derive(Resource)]
+    struct Sends(Entity);
+    fn send(sends: Option<Res<Sends>>, mut events: MessageWriter<RawGamepadEvent>) {
+        if let Some(sends) = sends {
+            let event = RawGamepadButtonChangedEvent::new(sends.0, GamepadButton::South, 1.0);
+            events.write(event.into());
+        }
+    }
+    let mut table = Table::new(1);
+    table.app.add_systems(PreUpdate, send.before(InputSystems));
+    table.plug();
+    let pad = table.pads[0];
+    table.app.insert_resource(Sends(pad));
+    table.app.update();
+    let held = table.held(Action::Jump);
+    check(held == [false, true], format!("the players jump {held:?}"))
 }
 
 /// The key for first or third person changes the camera of the player who

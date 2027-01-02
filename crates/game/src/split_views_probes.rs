@@ -34,15 +34,17 @@ fn menu_of_one() -> Result<String, String> {
     let copy = world.spawn(SplitView(1)).id();
     let screen = world.spawn_empty().id();
     let mut drawn = Drawn {
-        swapped: false,
+        parts: vec![0, 1],
         main,
         copies: vec![copy],
         screen,
         quads: Vec::new(),
         images: vec![Handle::default(); 2],
         places: Vec::new(),
-        size: UVec2::new(1920, 539),
-        grid: UVec2::new(1, 2),
+        whole: UVec2::new(1920, 1080),
+        scale: Some(1.25),
+        areas: Layout::Stacked.areas(UVec2::new(1920, 1080), 2),
+        layout: Layout::Stacked,
         target: RenderTarget::default(),
         components: BTreeSet::new(),
         missing: Vec::new(),
@@ -65,16 +67,32 @@ fn menu_of_one() -> Result<String, String> {
         refused: false,
         copying: 0,
     });
+    let angle = 0.5;
+    world.insert_resource(crate::play_view::further::FurtherShots(vec![Some(
+        crate::play_view::further::FurtherShot {
+            fov: f32::to_degrees(angle),
+            ..crate::play_view::further::FurtherShot::still()
+        },
+    )]));
     world
         .run_system_once(follow)
         .map_err(|error| error.to_string())?;
     let camera = world.get::<Camera>(copy).ok_or("the copy has no camera")?;
     let (draws, moved) = (camera.is_active, camera.sub_camera_view.is_some());
+    // The picture is drawn through the second player's own lens, at the
+    // window's scale.
+    let lens = world
+        .get::<Projection>(copy)
+        .ok_or("the copy has no lens")?;
+    let clip = camera.computed.clip_from_view;
+    let own_lens = clip == lens.get_clip_from_view()
+        && (clip.y_axis.y - 1.0 / (angle / 2.0).tan()).abs() < 0.01
+        && camera.target_scaling_factor() == Some(1.25);
     check(
-        !hud && !probes && samples == Some(Msaa::Sample4) && draws && !moved,
+        own_lens && !hud && !probes && samples == Some(Msaa::Sample4) && draws && !moved,
         format!(
             "the second view has the first's HUD {hud}, works out the light probes {probes}, \
-             samples {samples:?}; under the first's menu it draws {draws} and moved {moved}"
+             samples {samples:?}, its own lens {own_lens}; under the first's menu it draws {draws} and moved {moved}"
         ),
     )
 }
@@ -100,45 +118,54 @@ fn edges(at: Vec4, screen: UVec2) -> [f32; 4] {
     ]
 }
 
-/// Every layout's parts stay on the window, have the same size, which is
-/// that of their images, and are apart by the line's thickness.
+/// Every layout's parts stay on the window, are exactly the size of their
+/// images, and are apart by the line's thickness.
 fn parts() -> Result<String, String> {
     let mut wrong = Vec::new();
     let mut seen = Vec::new();
-    // Two players can change places. Three and four keep theirs.
-    let places =
-        |views, swapped| -> Vec<u32> { (0..views).map(|at| part(at, views, swapped)).collect() };
-    if [places(2, false), places(2, true), places(4, true)]
-        != [vec![0, 1], vec![1, 0], vec![0, 1, 2, 3]]
+    // The players have the parts that the settings say. An arrangement that
+    // no page sets is the usual one.
+    let places = |players, text| ui::screens::places::of(players, Some(text));
+    let given = [places(2, "21"), places(3, "132"), places(4, "4231")];
+    let refused = [places(2, "13"), places(3, "143"), places(4, "1123")];
+    if given != [vec![1, 0], vec![0, 2, 1], vec![3, 1, 2, 0]]
+        || refused != [vec![0, 1], vec![0, 1, 2], vec![0, 1, 2, 3]]
     {
-        return Err("the players are not in their places".into());
+        return Err(format!("given {given:?}, refused {refused:?}"));
     }
     for screen in SCREENS {
-        for (views, beside) in [(2, false), (2, true), (3, false), (4, false)] {
-            let (grid, gap) = (grid(views, beside), gap(screen));
-            let size = view_size(screen, grid, gap).as_vec2();
-            let parts: Vec<[f32; 4]> = (0..views)
-                .map(|at| edges(place(at, grid, screen, gap), screen))
+        for layout in [
+            Layout::Stacked,
+            Layout::Beside,
+            Layout::WideTop,
+            Layout::ThreeEqual,
+            Layout::Quarters,
+        ] {
+            let gap = gap(screen);
+            let areas = layout.areas(screen, gap);
+            let parts: Vec<[f32; 4]> = (areas.iter())
+                .map(|area| edges(place(*area, screen), screen))
                 .collect();
             for (at, [left, top, right, bottom]) in parts.iter().copied().enumerate() {
                 let fits = left >= -0.01
                     && top >= -0.01
                     && right <= screen.x as f32 + 0.01
                     && bottom <= screen.y as f32 + 0.01;
-                // An odd number of pixels leaves half a pixel for each part.
+                let size = areas[at].size().as_vec2();
                 let sized =
-                    (right - left - size.x).abs() < 1.0 && (bottom - top - size.y).abs() < 1.0;
+                    (right - left - size.x).abs() < 0.01 && (bottom - top - size.y).abs() < 0.01;
                 let apart = parts[..at].iter().all(|other| {
                     let across = (left - other[2]).max(other[0] - right);
                     let down = (top - other[3]).max(other[1] - bottom);
-                    (across.max(down) - gap as f32).abs() < 0.01
+                    // An odd pixel goes to the line.
+                    (-0.01..1.01).contains(&(across.max(down) - gap as f32))
                 });
                 if !(fits && sized && apart) {
-                    wrong.push((screen, views, beside, at));
+                    wrong.push((screen, layout, at));
                 }
             }
             if screen == SCREENS[0] {
-                seen.push((views, size));
+                seen.push((layout, areas));
             }
         }
     }
@@ -166,16 +193,17 @@ fn angle() -> Result<String, String> {
         (2.0 * ((tall.to_radians() / 2.0).tan() * shape).atan()).to_degrees()
     };
     let whole = across(WHOLE_FOV, 16.0 / 9.0);
-    let above = across(fov_of(WHOLE_FOV, 2, false), 32.0 / 9.0);
-    let beside = across(fov_of(WHOLE_FOV, 2, true), 8.0 / 9.0);
+    let above = across(fov_of(WHOLE_FOV, Layout::Stacked.shape(1)), 32.0 / 9.0);
+    let beside = across(fov_of(WHOLE_FOV, Layout::Beside.shape(0)), 8.0 / 9.0);
     let plain = across(WHOLE_FOV, 8.0 / 9.0);
-    let quarter = fov_of(WHOLE_FOV, 4, false);
-    let one = fov_of(WHOLE_FOV, 1, false);
+    let quarter = fov_of(WHOLE_FOV, Layout::WideTop.shape(1));
+    let one = fov_of(WHOLE_FOV, Layout::WideTop.shape(0));
     check(
         above > whole
             && above < 120.0
             && beside > plain + 10.0
-            && (quarter, one) == (WHOLE_FOV, WHOLE_FOV),
+            && quarter == WHOLE_FOV
+            && one == fov_of(WHOLE_FOV, Shape::Wide),
         format!(
             "across: one view {whole:.0}, a half above {above:.0}, a half beside {beside:.0} \
              (unchanged {plain:.0})"
@@ -191,14 +219,14 @@ fn hud_corner() -> Result<String, String> {
         let to = crate::hud::corner_from_middle(Vec2::new(width, height));
         [to.x.round(), to.y.round()]
     };
-    // Points of 640 by 480: (1707 by 480), (640 by 720) and (640 by 480).
+    // Points of 640 by 480: (1707 by 480), (600 by 675) and (640 by 480).
     let seen = [
         moved(1280.0, 360.0),
         moved(640.0, 720.0),
         moved(640.0, 480.0),
     ];
     check(
-        seen == [[-533.0, 0.0], [0.0, -120.0], [0.0, 0.0]],
+        seen == [[-533.0, 0.0], [20.0, -97.0], [0.0, 0.0]],
         format!("stacked, beside and 4:3 moved by {seen:?}"),
     )
 }

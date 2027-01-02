@@ -1052,6 +1052,7 @@ impl<H: crate::model_spawn::RenderHub> Plugin for PlayViewPlugin<H> {
         crate::camera_trace::add(app);
         app.add_plugins(crate::loose_parts::LoosePartsPlugin);
         // Empty until a session is installed; the sounds read them meanwhile.
+        further::register(app);
         app.init_resource::<Guns>()
             .init_resource::<crate::headgear::TalkHides>()
             .init_resource::<crate::shadows::Casters>()
@@ -3550,32 +3551,12 @@ fn draw(
         .and_then(|me| own_shooting(view, me));
     // The own blaster's crosshair, through this frame's field of view.
     if let Some(fire) = fire.as_deref_mut() {
-        let own = view
-            .me
-            .filter(|_| !watching && talk.is_none())
-            .and_then(|me| own_at(view, me));
         // Looking around through the own eyes, the crosshair is gone: the
         // gun still aims where the body faces.
         let looking_around = first.is_some() && free_look;
-        fire.reticle_input = own.filter(|_| !looking_around).and_then(|(own, ms)| {
-            let ps = own.player?;
-            let now_ms = ms.max(0.0) as u64;
-            let shooting = own
-                .fighter
-                .filter(|fighter| fighter.alive() && !fighter.weapon_away(now_ms))?
-                .shooting;
-            let blaster = match cast::weapon(own, &objects).delivery {
-                sim::combat::Delivery::Blaster(blaster) => blaster,
-                _ => cast::sheet(own, &objects).hybrid_offhand_blaster()?.1,
-            };
-            Some(crate::shots::ReticleInput {
-                ps,
-                shooting,
-                blaster,
-                now_ms,
-                fov,
-            })
-        });
+        fire.reticle_input = (view.me)
+            .filter(|_| !watching && talk.is_none() && !looking_around)
+            .and_then(|me| view.own_gun(me, crate::split_views::split_fov(0, fov)));
         fire.reticle = None;
     }
     let shaken = camera_turn(
@@ -3884,6 +3865,32 @@ fn rides_head(at: &cast::Blended, ms: f64) -> bool {
         .and_then(|fighter| fighter.acting)
         .is_some_and(|acting| crate::acting::hides_items(&acting, ms));
     at.alive && (sim::motion::tumbles(&at.state) || spins || kneels)
+}
+
+impl View {
+    /// The blaster that `me` has out, for the crosshair's gap through a
+    /// camera of `fov` (degrees).
+    fn own_gun(&self, me: SimId, fov: f32) -> Option<crate::shots::ReticleInput> {
+        let (own, ms) = own_at(self, me)?;
+        let ps = own.player?;
+        let now_ms = ms.max(0.0) as u64;
+        let shooting = own
+            .fighter
+            .filter(|fighter| fighter.alive() && !fighter.weapon_away(now_ms))?
+            .shooting;
+        let objects = sim::Instances::in_snapshot(&self.level, self.history.last()?);
+        let blaster = match cast::weapon(own, &objects).delivery {
+            sim::combat::Delivery::Blaster(blaster) => blaster,
+            _ => cast::sheet(own, &objects).hybrid_offhand_blaster()?.1,
+        };
+        Some(crate::shots::ReticleInput {
+            ps,
+            shooting,
+            blaster,
+            now_ms,
+            fov,
+        })
+    }
 }
 
 /// The own character's shooting as the own time shows it, and that time.
@@ -6717,7 +6724,7 @@ fn place_camera(
             *transform = camera_at(location, angles, origin);
         }
         if let Projection::Perspective(perspective) = &mut *projection {
-            perspective.fov = crate::split_views::split_fov(fov).to_radians();
+            perspective.fov = crate::split_views::split_fov(0, fov).to_radians();
             // Through the own eyes the view starts farther out, so an arm
             // swinging past the eye is not drawn across the screen.
             perspective.near = if own_eyes {
@@ -6812,7 +6819,7 @@ fn aspect_of<'a>(mut lenses: impl Iterator<Item = &'a Projection>) -> f32 {
 /// How far a view of `fov` degrees up and down reaches (`Cast::eye_view`), as
 /// it is drawn in this player's part of the window.
 fn reach_of(fov: f32, aspect: f32) -> [f32; 2] {
-    let fov = crate::split_views::split_fov(fov);
+    let fov = crate::split_views::split_fov(0, fov);
     let tall = (fov / 2.0).to_radians().tan();
     [tall, tall * aspect]
 }

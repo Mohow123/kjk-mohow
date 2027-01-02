@@ -23,7 +23,7 @@ use ui::screens::floaty::{XP_COLOR, XP_LINE};
 use ui::skin::Source;
 
 use crate::cast::Hitboxes;
-use crate::lifecycle_view::SceneCamera;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SceneSwap};
 use crate::ui_view::Ui;
 
@@ -140,6 +140,15 @@ impl Plugin for FloatyViewPlugin {
         // words are drawn where this frame's camera sees their creatures
         // (`ui_view::Floated`).
         app.init_resource::<IncomingModFloatingFeedback>()
+            .own_resource::<IncomingModFloatingFeedback>(fresh)
+            .further_systems(Phase::View, |schedule| {
+                schedule.add_systems(
+                    (show, floor_labels)
+                        .chain()
+                        .run_if(resource_exists::<PresentedSnapshot>)
+                        .before(crate::ui_view::Floated),
+                );
+            })
             .add_systems(
                 PostUpdate,
                 (show, floor_labels)
@@ -157,7 +166,7 @@ fn show(
     (swap, seat): (Option<Res<SceneSwap>>, Option<Res<OwnSeat>>),
     hitboxes: Option<Res<Hitboxes>>,
     places: Query<&GlobalTransform>,
-    cameras: Query<(&GlobalTransform, &Camera), SceneCamera>,
+    cameras: crate::player_screens::OwnCamera,
     mut ui: ResMut<Ui>,
     (mut damages, mut mod_floaties, mut incoming_mod): (
         Local<Damages>,
@@ -247,7 +256,7 @@ fn show(
     let dealt: &[(u32, i32, u64)] = if numbers { &damages.shown } else { &[] };
     let missed: &[(u32, u64)] = if numbers { &damages.missed } else { &[] };
     let (Some(camera), false) = (
-        cameras.single().ok(),
+        cameras.get(),
         kills.is_empty()
             && progress.feedback.is_empty()
             && dealt.is_empty()
@@ -339,14 +348,14 @@ fn show(
 fn floor_labels(
     presented: Res<PresentedSnapshot>,
     (swap, seat): (Option<Res<SceneSwap>>, Option<Res<OwnSeat>>),
-    cameras: Query<(&GlobalTransform, &Camera), SceneCamera>,
+    cameras: crate::player_screens::OwnCamera,
     origin: Option<Res<crate::scene::RenderOrigin>>,
     mut ui: ResMut<Ui>,
 ) {
     if swap.is_none_or(|swap| swap.level.name() != crate::floor_arena::NAME) {
         return;
     }
-    let Ok((place, camera)) = cameras.single() else {
+    let Some((place, camera)) = cameras.get() else {
         return;
     };
     let snapshot = presented.0.current();

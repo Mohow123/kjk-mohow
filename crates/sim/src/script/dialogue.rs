@@ -545,6 +545,10 @@ pub struct Talk {
     /// conversations (not saved: within a step).
     pub hurt: Vec<ObjectId>,
     pub released: Vec<(ObjectId, Release)>,
+    /// In a splitscreen game, the character who began a conversation that the
+    /// first player's then took over, and that conversation (`hand_screen_over`).
+    /// Its scripts go on with this character's skills (`Engine::skilled`).
+    pub skills_of: Option<(u32, ObjectId)>,
     /// The non-silent reply last chosen via `Step::pick`, mirrored into
     /// `Told::picked` for live dialog logging. The script state's bytes do
     /// not carry it. The snapshot does, and `SimWorld::set_script_state`
@@ -578,6 +582,7 @@ pub struct TalkCell {
     pub(super) missed_script: BTreeMap<u32, String>,
     pub(crate) hurt: Vec<ObjectId>,
     pub(crate) released: Vec<(ObjectId, Release)>,
+    pub(super) skills_of: Option<(u32, ObjectId)>,
     pub picked: Option<PickedReply>,
 }
 
@@ -603,6 +608,7 @@ impl Talk {
             missed_script,
             hurt,
             released,
+            skills_of,
             picked,
         } = self;
         (
@@ -627,6 +633,7 @@ impl Talk {
                 missed_script,
                 hurt,
                 released,
+                skills_of,
                 picked,
             },
         )
@@ -655,6 +662,7 @@ impl Talk {
             missed_script,
             hurt,
             released,
+            skills_of,
             picked,
         } = cell;
         Self {
@@ -676,6 +684,7 @@ impl Talk {
             missed_script,
             hurt,
             released,
+            skills_of,
             picked,
         }
     }
@@ -1134,7 +1143,8 @@ impl Talk {
         let bodies = self
             .conversations
             .iter_mut()
-            .flat_map(|c| c.joined.iter_mut().chain([&mut c.listener]));
+            .flat_map(|c| c.joined.iter_mut().chain([&mut c.listener]))
+            .chain(self.skills_of.as_mut().map(|(_, who)| who));
         for body in bodies.filter(|body| **body == from) {
             *body = to;
         }
@@ -1192,6 +1202,9 @@ impl Talk {
         }
         out.u8(u8::from(self.hide_replies));
         out.u8(self.one_screen as u8);
+        let (talk, who) = self.skills_of.unwrap_or((0, ObjectId::INVALID));
+        out.u32(talk);
+        out.u32(who.0);
         out.u32(self.pending_entry.len() as u32);
         for (id, entry) in &self.pending_entry {
             out.u32(*id);
@@ -1263,6 +1276,8 @@ impl Talk {
                 2 => OneScreen::Terminals,
                 _ => return Err(input.invalid("one screen", at)),
             };
+            let skills = (input.u32()?, ObjectId(input.u32()?));
+            talk.skills_of = Some(skills).filter(|(_, who)| *who != ObjectId::INVALID);
         }
         if input.since(crate::since::save::FIX_MANAAN_BUGS) {
             for _ in 0..input.u32()? {

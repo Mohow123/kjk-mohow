@@ -368,7 +368,7 @@ fn fade(
         ResMut<Assets<GlowMaterial>>,
         ResMut<Assets<Image>>,
     ),
-    mut composites: Query<&mut UiComposite>,
+    mut composites: kjk_game::player_screens::OwnComposites,
     (mut cameras, ui): (
         Query<&mut Camera, With<MaskCamera>>,
         Option<Res<kjk_game::ui_view::Ui>>,
@@ -541,7 +541,7 @@ fn fade(
         [red, green, blue, slot.level]
     };
     let now = [shown(&glows.slots[0]), shown(&glows.slots[1])];
-    for mut composite in &mut composites {
+    for mut composite in composites.iter_mut() {
         if composite.glows != now {
             composite.glows = now;
         }

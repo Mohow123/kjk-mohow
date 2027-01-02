@@ -47,6 +47,7 @@ use bevy::window::{
 };
 use ui::vm::DisplayChoice;
 
+use crate::player_screens::{OwnResources, Phase};
 use crate::settings::Settings;
 use crate::temporal::Antialias;
 use crate::ui_composite::UiComposite;
@@ -315,6 +316,9 @@ impl Plugin for DisplayPlugin {
                 PostUpdate,
                 cameras_in_step.before(bevy::camera::CameraUpdateSystems),
             )
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(low_health.after(crate::ui_view::Stepped));
+            })
             .add_systems(Last, (show, trial_settles, brightness, low_health, facts))
             .add_systems(Pace, pace);
         if cfg!(windows) {
@@ -1700,7 +1704,7 @@ impl VignetteFade {
 fn low_health(
     time: Res<Time>,
     (ui, photo): (Option<Res<Ui>>, Option<Res<crate::photo_mode::PhotoMode>>),
-    mut composites: Query<&mut UiComposite>,
+    mut composites: crate::player_screens::OwnComposites,
     (mut facts, dump_due): (ResMut<console::DumpFacts>, Res<console::DumpDue>),
     mut fade: Local<VignetteFade>,
 ) {
@@ -1718,7 +1722,7 @@ fn low_health(
                 })
         });
     let now = fade.step(low, time.delta_secs());
-    for mut composite in &mut composites {
+    for mut composite in composites.iter_mut() {
         if composite.vignette != now {
             composite.vignette = now;
         }

@@ -1101,9 +1101,23 @@ Running and checking:
   last row of the Interface page opens it. It is a list on the Feedback
   page's layout. Its settings apply to everybody who plays on this computer:
   - Split (`display.split_side_by_side`): Top and bottom, which is the
-    default, or Left and right. The change shows at once.
-  - Player 1's half (`display.split_swapped`): Top or left, which is the
-    default, or Bottom or right. Player 2 has the other half.
+    default, or Left and right. It applies to two players. The change shows
+    at once.
+  - Three players (`display.split_three_equal`): One wide view, which is the
+    default, or Equal views. With one wide view, one player has the whole top
+    half and the other two have a quarter each below it. With equal views,
+    each player has a quarter. Two quarters are at the top, and the third is
+    at the bottom in the middle, with black on both sides.
+  - Full-screen menus (`display.split_menus_whole`), off by default. When it
+    is on, an open menu fills the whole window, and the game pauses for
+    everybody until the menu is closed.
+  - Assign Screens opens the page of that name (`options_places`,
+    `screens::places`). Its first row chooses a number of players, two to
+    four, and the rows below say which part of the screen each of them has.
+    A player who takes another's part changes places with them. Each number
+    of players has its own setting (`display.split_places_2`, `_3`, `_4`),
+    with a digit for each player: 1 is the top left part, and the numbers go
+    to the right and then down. The Default button puts all three back.
   - Assign Controllers opens the page of that name (`options_devices`,
     `screens::devices`). It has one row for the keyboard with the mouse, and
     one for each controller connected. The row shows which player has the

@@ -52,7 +52,7 @@ impl Plugin for BlockReticlePlugin {
 /// player does not hold the block button. The verdict on each of the body's
 /// blocks (`block_verdict`) is read from the same snapshot and goes to the
 /// game log.
-fn show(
+pub(crate) fn show(
     presented: Res<PresentedSnapshot>,
     (swap, seat): (Option<Res<SceneSwap>>, Option<Res<OwnSeat>>),
     mut verdicts: ResMut<crate::block_verdict::Verdicts>,

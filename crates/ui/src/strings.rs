@@ -550,13 +550,23 @@ pub const INTERFACE: &str = "Interface";
 pub const SPLITSCREEN: &str = "Splitscreen Settings";
 pub const SPLITSCREEN_HELP: &str = "Choose how the screen is split between two players who play on this computer, and which player has each controller and the keyboard.";
 pub const SPLIT_LAYOUT: &str = "Split";
-pub const SPLIT_LAYOUT_HELP: &str = "How the screen is split between two players.\n\nTop and bottom: One player's half is above the other's. Each half is wide and low.\n\nLeft and right: The halves are side by side. Each half is narrow and high.\n\nThe change shows at once. With three or four players, each player has a quarter of the screen.\n\nDefault: Top and bottom.";
+pub const SPLIT_LAYOUT_HELP: &str = "How the screen is split between two players.\n\nTop and bottom: One player's half is above the other's. Each half is wide and low.\n\nLeft and right: The halves are side by side. Each half is narrow and high.\n\nThe change shows at once. It applies to two players only.\n\nDefault: Top and bottom.";
+pub const SPLIT_THREE: &str = "Three players";
+pub const SPLIT_THREE_HELP: &str = "How the screen is split between three players.\n\nOne wide view: One player has the whole top half of the screen, and the other two have a quarter each below it. Player 1 has the top half, unless Assign Screens says otherwise.\n\nEqual views: Each player has a quarter of the screen. Two of them are at the top, and the third is at the bottom in the middle. The screen stays black on both sides of the third.\n\nThe change shows at once.\n\nDefault: One wide view.";
+pub const SPLIT_THREE_WIDE: &str = "One wide view";
+pub const SPLIT_THREE_SAME: &str = "Equal views";
+pub const SPLIT_MENUS: &str = "Full-screen menus";
+pub const SPLIT_MENUS_HELP: &str = "On: A menu that a player opens fills the whole screen, and the game pauses for everybody until the menu is closed.\n\nOff: A menu fills only the part of the screen that belongs to the player who opened it. The other players keep playing.\n\nDefault: Off.";
 pub const SPLIT_STACKED: &str = "Top and bottom";
 pub const SPLIT_BESIDE: &str = "Left and right";
-pub const SPLIT_SWAP: &str = "Player 1's half";
-pub const SPLIT_SWAP_HELP: &str = "Which half of the screen player 1 has. Player 2 has the other half.\n\nTop or left: Player 1 has the top half, or the left half when the halves are side by side.\n\nBottom or right: Player 1 has the bottom half, or the right half when the halves are side by side.\n\nDefault: Top or left.";
-pub const SPLIT_FIRST: &str = "Top or left";
-pub const SPLIT_SECOND: &str = "Bottom or right";
+pub const PLACES: &str = "Assign Screens";
+pub const PLACES_HELP: &str = "Choose which part of the screen each player has. Press Left or Right, or click the arrows at the ends of a row, to change it.\n\nNumber of players: The rows below it are for a game with this many players. Games of two, three and four players each keep their own arrangement.\n\nA player who takes a part that another player has changes places with that player.\n\nThe change shows at once.\n\nDefault: With two players, player 1 has the top half, or the left half when the halves are side by side. With three players, player 1 has the top half, player 2 the bottom left quarter and player 3 the bottom right. With equal views, player 1 has the top left quarter, player 2 the top right and player 3 the bottom middle. With four players, player 1 has the top left quarter, player 2 the top right, player 3 the bottom left and player 4 the bottom right.";
+pub const PLACES_PLAYERS: &str = "Number of players";
+pub const PLACES_STACKED: [&str; 2] = ["Top", "Bottom"];
+pub const PLACES_BESIDE: [&str; 2] = ["Left", "Right"];
+pub const PLACES_WIDE_TOP: [&str; 3] = ["Top", "Bottom left", "Bottom right"];
+pub const PLACES_EQUAL: [&str; 3] = ["Top left", "Top right", "Bottom middle"];
+pub const PLACES_QUARTERS: [&str; 4] = ["Top left", "Top right", "Bottom left", "Bottom right"];
 pub const DEVICES: &str = "Assign Controllers";
 pub const DEVICES_HELP: &str = "Each row is a device connected to this computer, and the player who has it. Press Left or Right, or click the arrows at the ends of a row, to give the device to another player.\n\nSelect a controller's row to make that controller vibrate, so that you can feel which one you are holding. The box beside a device is also ticked while you hold down a button on it.\n\nIn the main menu, every controller works for everybody. During a splitscreen game, a player who gives away their only device gets one of the other player's devices in exchange. A button must have been pressed on that device first.\n\nAutomatic: The game chooses when a splitscreen game starts. Player 2 then has the last controller that was connected, and player 1 has everything else.\n\nDefault: Automatic for every device.";
 pub const DEVICE_KEYS: &str = "Keyboard and mouse";
@@ -715,7 +725,7 @@ pub fn player(number: usize) -> String {
 /// An option's name and its chosen value as a list's row shows them:
 /// "Menu width: Up to 16:9".
 pub fn option(name: &str, value: &str) -> Vec<u8> {
-    bytes(&format!("{name}: {value}"))
+    [bytes(name).as_slice(), b": ", &bytes(value)].concat()
 }
 
 /// A percentage as an option's row shows it: "100%".
@@ -874,6 +884,10 @@ pub fn lobby_fill(name: &str) -> String {
 
 /// `text` as the game's bytes.
 pub fn bytes(text: &str) -> Vec<u8> {
+    // Most of our words are ASCII, which every code page keeps as it is.
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
     fmt_odyssey::code_page_bytes(text)
 }
 

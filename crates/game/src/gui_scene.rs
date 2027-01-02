@@ -76,6 +76,7 @@ use ui::vm::SceneView;
 use vfs::Game;
 use vfs::resolver::Resolver;
 
+use crate::hud::FurtherCamera;
 use crate::lifecycle_view::{OverlayCamera, PictureWait};
 use crate::lights::{AreaLight, GpuLight, LightList};
 use crate::model_spawn::{Batch, SpawnModels};
@@ -97,9 +98,9 @@ const FIRST_LAYER: usize = 16;
 const MENU_LAYER_K1: usize = 14;
 const MENU_LAYER_K2: usize = 15;
 /// The layers past the last one a view may take. Splitscreen has them
-/// (`split_views`, `first_person::camera_layers`). Bevy builds a single
-/// layer only below 64.
-pub(crate) const END_LAYER: usize = 55;
+/// (`hud::parts_layer`, `split_views`, `first_person::camera_layers`). Bevy
+/// builds a single layer only below 64.
+pub(crate) const END_LAYER: usize = 49;
 /// The layer of the target glow's mask copies (`game_effects::target_glow`).
 /// It lies among the views' layers, and no view takes it: the glow's camera
 /// would draw the view's model into the mask, and the view's camera the
@@ -1467,7 +1468,7 @@ fn want<H: crate::model_spawn::RenderHub>(
     commands: Commands,
     scenes: ResMut<GuiScenes>,
     ui: Option<Res<Ui>>,
-    window: Query<&Camera, With<UiComposite>>,
+    window: Query<&Camera, (With<UiComposite>, Without<FurtherCamera>)>,
     cameras: Query<&mut Camera, Without<UiComposite>>,
     visibilities: Query<&mut Visibility>,
     mut assets: StaticSystemParam<H::Models>,
@@ -1493,7 +1494,7 @@ fn want_with(
     mut commands: Commands,
     mut scenes: ResMut<GuiScenes>,
     ui: Option<Res<Ui>>,
-    window: Query<&Camera, With<UiComposite>>,
+    window: Query<&Camera, (With<UiComposite>, Without<FurtherCamera>)>,
     mut cameras: Query<&mut Camera, Without<UiComposite>>,
     mut visibilities: Query<&mut Visibility>,
     assets: &mut dyn crate::model_spawn::SpawnModels,
@@ -1821,7 +1822,7 @@ fn hold_menu(
     mut scenes: ResMut<GuiScenes>,
     ui: Option<Res<Ui>>,
     (warmup, compiled): (Option<Res<WarmingUp>>, Option<Res<Compiled>>),
-    mut composites: Query<&mut UiComposite>,
+    mut composites: crate::player_screens::OwnComposites,
 ) {
     let scenes = &mut *scenes;
     let menu = ui.as_ref().and_then(|ui| {
@@ -1864,7 +1865,7 @@ fn hold_menu(
     }
     let held = menu.is_some() && !hold.done;
     hold.held = held;
-    for mut composite in &mut composites {
+    for mut composite in composites.iter_mut() {
         if composite.held != held {
             composite.held = held;
         }

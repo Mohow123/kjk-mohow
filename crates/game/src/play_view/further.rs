@@ -32,7 +32,7 @@ pub struct FurtherSeats(pub Vec<Option<sim::Seat>>);
 pub struct FurtherShots(pub Vec<Option<FurtherShot>>);
 
 /// A further player's camera for one frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct FurtherShot {
     /// In the game's space, metres.
     pub eye: [f32; 3],
@@ -46,6 +46,31 @@ pub struct FurtherShot {
     pub aim: [i8; 3],
     /// The camera looks through the character's own eyes.
     pub first: bool,
+    /// What the player aims at is picked along this line (`Aim`), none
+    /// while they fly a droid or watch another character.
+    pub look: Option<sim::target::Look>,
+    /// What their character uses, which says whether the crosshair shows.
+    pub hands: Hands,
+    /// Their gun, for the crosshair's gap.
+    pub gun: Option<crate::shots::ReticleInput>,
+}
+
+#[cfg(feature = "probes")]
+impl FurtherShot {
+    /// At the world's middle, looking ahead.
+    pub fn still() -> FurtherShot {
+        FurtherShot {
+            eye: [0.0; 3],
+            angles: [0.0; 3],
+            fov: 60.0,
+            near: 0.1,
+            aim: [0; 3],
+            first: false,
+            look: None,
+            hands: Hands::Away,
+            gun: None,
+        }
+    }
 }
 
 /// What the view keeps for one player's camera: the fields of `View` of the
@@ -182,6 +207,50 @@ impl Eye {
             own,
         );
     }
+}
+
+/// What a further player aims with this frame, for the systems that find
+/// their target and draw their crosshair (`player_screens::Phase::View`).
+fn own_aim(
+    (running, shots): (
+        Res<crate::player_screens::Running>,
+        Option<Res<FurtherShots>>,
+    ),
+    (presented, seat): (Res<PresentedSnapshot>, Res<OwnSeat>),
+    (mut aim, mut eyes, mut look_turn): (
+        ResMut<Aim>,
+        ResMut<first_person::Eyes>,
+        ResMut<crate::target_view::LookTurn>,
+    ),
+    fire: Option<ResMut<crate::shots::OwnFire>>,
+) {
+    let shot = shots.and_then(|shots| shots.0.get(running.0 - 1).copied().flatten());
+    *aim = Aim(
+        shot.and_then(|shot| shot.look),
+        shot.map_or(Hands::Away, |shot| shot.hands),
+    );
+    eyes.0 = shot
+        .filter(|shot| shot.first)
+        .and_then(|_| cast::me(presented.0.current(), seat.0));
+    // Nothing turns their view onto what they step to (`target_view`), so
+    // no turn is under way.
+    *look_turn = crate::target_view::LookTurn::default();
+    if let Some(mut fire) = fire {
+        fire.reticle_input = shot.and_then(|shot| shot.gun);
+        fire.reticle = None;
+    }
+}
+
+/// What a further player's systems read of their camera is their own.
+pub(super) fn register(app: &mut App) {
+    use crate::player_screens::{OwnResources, Phase, fresh};
+    app.own_resource::<Aim>(fresh)
+        .own_resource::<CameraTaken>(fresh)
+        .own_resource::<first_person::Eyes>(fresh)
+        .own_resource::<crate::shots::OwnFire>(fresh)
+        .further_systems(Phase::View, |schedule| {
+            schedule.add_systems(own_aim.in_set(Drawn));
+        });
 }
 
 impl View {
@@ -332,7 +401,7 @@ impl View {
     /// Each further player's camera at `ms`, none for one with nobody to
     /// follow.
     pub(super) fn further_shots(&self, ms: f64) -> FurtherShots {
-        let shots = self.further.iter().map(|eye| {
+        let shots = (1..).zip(&self.further).map(|(player, eye)| {
             // The droid they fly, else the body they watch (`subject`).
             let droid = (eye.seat).and_then(|seat| cast::remote_in(&self.history, seat, ms));
             let flies = droid.is_some();
@@ -349,16 +418,15 @@ impl View {
                 (None, None, eye.through),
                 (soles, eye.fov()),
             );
-            let aim = look
-                .filter(|_| !flies && eye.watched == eye.me)
-                .map_or([0; 3], |look| {
-                    let player = sim::motion::MotionState {
-                        origin: at.origin,
-                        view: at.view,
-                        ..at.state
-                    };
-                    sim::combat::mind::aim_for(&player, look.from.map(|metres| metres / UNIT))
-                });
+            let look = look.filter(|_| !flies && eye.watched == eye.me);
+            let aim = look.map_or([0; 3], |look| {
+                let player = sim::motion::MotionState {
+                    origin: at.origin,
+                    view: at.view,
+                    ..at.state
+                };
+                sim::combat::mind::aim_for(&player, look.from.map(|metres| metres / UNIT))
+            });
             Some(FurtherShot {
                 eye: eye_at,
                 angles,
@@ -369,6 +437,11 @@ impl View {
                 },
                 aim,
                 first: eye.through.is_some(),
+                look,
+                hands: eye.hands,
+                gun: (look.and(eye.me)).and_then(|me| {
+                    self.own_gun(me, crate::split_views::split_fov(player, eye.fov()))
+                }),
             })
         });
         FurtherShots(shots.collect())

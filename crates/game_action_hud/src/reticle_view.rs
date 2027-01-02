@@ -38,7 +38,7 @@ impl Plugin for ReticleViewPlugin {
 }
 
 /// Computes the raw blaster spread crosshair from the compact inputs written by `play_view`.
-fn compute(modes: Option<Res<ActiveModeCapabilities>>, fire: Option<ResMut<OwnFire>>) {
+pub(crate) fn compute(modes: Option<Res<ActiveModeCapabilities>>, fire: Option<ResMut<OwnFire>>) {
     let Some(mut fire) = fire else {
         return;
     };
@@ -54,7 +54,11 @@ fn compute(modes: Option<Res<ActiveModeCapabilities>>, fire: Option<ResMut<OwnFi
 
 /// Eases the shown blaster reticle spread after `target_view::target` decides
 /// whether the reticle is visible.
-fn ease_shown(ui: Option<ResMut<Ui>>, time: Res<Time<Real>>, mut spread: Local<Option<f32>>) {
+pub(crate) fn ease_shown(
+    ui: Option<ResMut<Ui>>,
+    time: Res<Time<Real>>,
+    mut spread: Local<Option<f32>>,
+) {
     let Some(mut ui) = ui else {
         return;
     };

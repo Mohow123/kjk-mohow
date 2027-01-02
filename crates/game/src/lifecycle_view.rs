@@ -708,7 +708,7 @@ fn loading_screen_with(
             Transform::from_xyz(0.0, 0.0, 100.0),
             RenderLayers::layer(LAYER),
             OverlayCamera,
-            crate::split_views::PlayerScreen,
+            crate::split_views::PlayerScreen(0),
         ));
         if let Some(target) = target {
             camera.insert(target);

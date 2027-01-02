@@ -243,7 +243,8 @@ impl Step<'_> {
     /// Conversation `id`, which fills the one screen the players share, goes
     /// from its listener to the host's player (`hand_to_host`). The main
     /// character comes to stand beside the one who spoke, when it is far off
-    /// and stands. Nobody else is moved.
+    /// and stands. Nobody else is moved. The skills its scripts ask for stay
+    /// those of the one who spoke (`Talk::skills_of`).
     pub(super) fn hand_screen_over(&mut self, id: u32, why: &'static str) {
         let Some(before) = self.hand_to_host(id, why) else {
             return;
@@ -253,6 +254,10 @@ impl Step<'_> {
         };
         let c = &mut self.state.talk.conversations[at];
         let (host, owner) = (c.listener, c.owner);
+        if before != host && self.view.seat_of(before).is_some() {
+            self.state.talk.skills_of = Some((id, before));
+        }
+        let c = &mut self.state.talk.conversations[at];
         // One whose player is gone stands there as nobody's.
         if before != host && self.view.seat_of(before).is_some() && !c.joined.contains(&before) {
             c.joined.push(before);

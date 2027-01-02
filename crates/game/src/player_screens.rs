@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::component::Mutable;
 use bevy::ecs::schedule::ScheduleLabel;
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
 use bevy::prelude::*;
 
@@ -26,11 +27,14 @@ use crate::hud_api::BarUse;
 use crate::loot::Outgoing;
 use crate::pad::{Actions, ModActions, PadFeel, PadMap, PadPresses};
 use crate::play_view::further::FurtherSeats;
+use crate::scene_view::SceneCamera;
 use crate::scripted_input::ScriptedPlayInput;
 use crate::settings::{KeyMap, MouseFeel};
-use crate::sim_host::OwnSeat;
+use crate::sim_host::{OwnSeat, SelectedPower};
 use crate::split_input::Seats;
+use crate::split_views::{CopiesPlaced, PlayerScreen, SplitView};
 use crate::target_view::Targeted;
+use crate::ui_composite::UiComposite;
 use crate::ui_view::Ui;
 
 /// When in the frame a further player's systems run.
@@ -39,8 +43,12 @@ pub enum Phase {
     /// In `PreUpdate`, once everybody's buttons are read and before the
     /// simulation takes them.
     Input,
-    /// In `Update`, after the first player's interface.
+    /// In `Update`, after the first player's interface: what the player's
+    /// HUD says is worked out.
     Screens,
+    /// In `PostUpdate`, once everybody's cameras stand where they draw from:
+    /// what the player looks at, and then the drawing of their HUD.
+    View,
 }
 
 /// The schedule of player `.1` (1 is the second) at `.0`.
@@ -151,6 +159,19 @@ impl OwnResources for App {
     }
 }
 
+/// The game's interface files, which are read once, go from one player's
+/// `Ui` to the other's. Called a second time, it puts them back.
+fn lend_assets(own: &mut World, world: &mut World) {
+    if let (Some(mut kept), Some(mut drawn)) =
+        (own.get_resource_mut::<Ui>(), world.get_resource_mut::<Ui>())
+    {
+        std::mem::swap(
+            &mut kept.bypass_change_detection().assets,
+            &mut drawn.bypass_change_detection().assets,
+        );
+    }
+}
+
 /// Runs the systems of `phase` for each further player who has a seat.
 fn run(world: &mut World, phase: Phase) {
     let playing =
@@ -193,7 +214,9 @@ fn run(world: &mut World, phase: Phase) {
         let swapped: Vec<Option<Tick>> = (registered.own.iter())
             .map(|kind| (kind.swap_in)(own, world))
             .collect();
+        lend_assets(own, world);
         world.run_schedule(FurtherPlayer(phase, at));
+        lend_assets(own, world);
         for (kind, changed) in registered.own.iter().zip(swapped) {
             if let Some(changed) = changed {
                 (kind.swap_out)(own, world, changed);
@@ -231,7 +254,20 @@ impl Plugin for PlayerScreensPlugin {
             .own_resource::<Outgoing>(fresh)
             .own_resource::<BarUse>(fresh)
             .own_resource::<Targeted>(fresh)
-            // Their interface.
+            // Nothing locks on for them yet, and no lock of the first
+            // player's is theirs.
+            .own_resource::<crate::hud_api::ActionLockState>(fresh)
+            .own_resource::<SelectedPower>(fresh)
+            // What shakes their controller. Nothing plays it yet
+            // (`unplayed`).
+            .own_resource::<Messages<crate::pad::Rumble>>(fresh)
+            .further_systems(Phase::View, |schedule| {
+                schedule.add_systems(unplayed.after(crate::ui_view::Floated));
+            })
+            // Their interface, and the duel options that it reads.
+            .own_resource::<crate::settings::DuelOptions>(|world| {
+                world.resource::<crate::settings::DuelOptions>().clone()
+            })
             .own_resource::<Ui>(interface);
         app.add_systems(
             PreUpdate,
@@ -241,7 +277,80 @@ impl Plugin for PlayerScreensPlugin {
                 .after(crate::hud_api::Picked)
                 .after(crate::hud_api::BarUsed)
                 .after(crate::hud_api::WheelReleased),
+        )
+        .add_systems(
+            Update,
+            (|world: &mut World| run(world, Phase::Screens))
+                .in_set(FurtherPlayersRun(Phase::Screens))
+                .after(crate::ui_view::Stepped),
+        )
+        .add_systems(
+            PostUpdate,
+            (|world: &mut World| run(world, Phase::View))
+                .in_set(FurtherPlayersRun(Phase::View))
+                .after(bevy::transform::TransformSystems::Propagate)
+                .after(CopiesPlaced)
+                .after(crate::target_view::TargetViewUpdated)
+                .after(crate::ui_view::Floated)
+                .before(bevy::asset::AssetEventSystems)
+                .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
         );
+    }
+}
+
+/// What would shake a further player's controller is dropped, so that it does
+/// not pile up.
+fn unplayed(shakes: Option<ResMut<Messages<crate::pad::Rumble>>>) {
+    if let Some(mut shakes) = shakes {
+        shakes.bypass_change_detection().clear();
+    }
+}
+
+/// The composites that draw the interface of the player whose systems run
+/// now. The first player's are on the screens' camera and on the camera that
+/// stands in for it (`ui_view::host_composite`).
+#[derive(SystemParam)]
+pub struct OwnComposites<'w, 's> {
+    all: Query<'w, 's, (&'static mut UiComposite, Option<&'static PlayerScreen>)>,
+    running: Option<Res<'w, Running>>,
+}
+
+impl OwnComposites<'_, '_> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = Mut<'_, UiComposite>> {
+        let at = self.running.as_ref().map_or(0, |running| running.0);
+        (self.all.iter_mut())
+            .filter(move |(_, screen)| screen.map_or(0, |screen| screen.0) == at)
+            .map(|(composite, _)| composite)
+    }
+}
+
+/// The camera that the player whose systems run now sees the world through:
+/// the scene's for the first player, and its copy for each of the others
+/// (`split_views`). None while the player's half is not drawn.
+#[derive(SystemParam)]
+pub struct OwnCamera<'w, 's> {
+    scene: Query<'w, 's, (&'static GlobalTransform, &'static Camera), SceneCamera>,
+    copies: Query<
+        'w,
+        's,
+        (
+            &'static GlobalTransform,
+            &'static Camera,
+            &'static SplitView,
+        ),
+    >,
+    running: Option<Res<'w, Running>>,
+}
+
+impl OwnCamera<'_, '_> {
+    pub fn get(&self) -> Option<(&GlobalTransform, &Camera)> {
+        let Some(running) = &self.running else {
+            return self.scene.single().ok();
+        };
+        (self.copies.iter())
+            .find(|(.., view)| view.0 as usize == running.0)
+            .map(|(place, camera, _)| (place, camera))
     }
 }
 

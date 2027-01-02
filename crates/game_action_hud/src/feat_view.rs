@@ -26,7 +26,7 @@ impl Plugin for FeatViewPlugin {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn feat_choice(
+pub(crate) fn feat_choice(
     (actions, bar_use): (Option<Res<Actions>>, Option<Res<BarUse>>),
     // `leader_view::Busy` but the screens, which this names words with.
     (replies, showing): (Option<Res<ReplyInput>>, Option<Res<Showing>>),

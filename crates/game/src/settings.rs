@@ -1457,7 +1457,7 @@ const V0_24_0_EFFECTS: [(&str, &str); 5] = [
     ("display.rt_reflections", "true"),
 ];
 
-const DEFAULTS: [(&str, &str); 98] = [
+const DEFAULTS: [(&str, &str); 102] = [
     ("mouse.sensitivity", "0.50"),
     ("pad.sensitivity", "0.50"),
     (ui::screens::options::ADS_SENSITIVITY, "1"),
@@ -1519,7 +1519,11 @@ const DEFAULTS: [(&str, &str); 98] = [
     (ui::draw::CORNER_NOTICES, "true"),
     (ui::draw::TARGET_TOP, "true"),
     (ui::screens::options::SPLIT_SIDE_BY_SIDE, "false"),
-    (ui::screens::options::SPLIT_SWAPPED, "false"),
+    (ui::screens::options::SPLIT_THREE_EQUAL, "false"),
+    (ui::screens::options::SPLIT_MENUS_WHOLE, "false"),
+    (ui::screens::places::SETTINGS[0], "12"),
+    (ui::screens::places::SETTINGS[1], "123"),
+    (ui::screens::places::SETTINGS[2], "1234"),
     (ui::draw::RETICLE_AWAY, "false"),
     (ui::draw::RETICLE_MELEE, "false"),
     (ui::draw::RETICLE_BLASTER, "true"),
@@ -1887,7 +1891,7 @@ fn reset_pages(page: &str) -> Vec<&str> {
 /// Every page `page_keys` names, for the probe that resets each
 /// (`page_resets_probe`). A page added to `page_keys` belongs here too.
 #[cfg(feature = "probes")]
-const RESET_PAGES: [&str; 17] = [
+const RESET_PAGES: [&str; 18] = [
     "options_gameplay",
     "options_sabers",
     "options_mouse",
@@ -1904,6 +1908,7 @@ const RESET_PAGES: [&str; 17] = [
     "options_health_fx",
     "options_reticle",
     "options_splitscreen",
+    ui::screens::places::NAME,
     "display",
 ];
 
@@ -2020,8 +2025,10 @@ fn page_keys(page: &str) -> &'static [&'static str] {
         ],
         "options_splitscreen" => &[
             ui::screens::options::SPLIT_SIDE_BY_SIDE,
-            ui::screens::options::SPLIT_SWAPPED,
+            ui::screens::options::SPLIT_THREE_EQUAL,
+            ui::screens::options::SPLIT_MENUS_WHOLE,
         ],
+        ui::screens::places::NAME => &ui::screens::places::SETTINGS,
         // The window's mode and size alone: a start that did not get going
         // with them (`crate::display::recover`), `kjk --reset-display`.
         "display" => &["display.mode", "display.size"],
@@ -2514,6 +2521,18 @@ impl Settings {
             }
             return;
         }
+        // A further player has one controller, the one given last.
+        if key.starts_with(crate::split_input::DEVICE)
+            && key != crate::split_input::KEYS
+            && value.parse::<usize>().is_ok_and(|player| player > 1)
+        {
+            self.values.retain(|other, player| {
+                other == key
+                    || other == crate::split_input::KEYS
+                    || !other.starts_with(crate::split_input::DEVICE)
+                    || player != value
+            });
+        }
         if key == "display.preset" {
             if self.apply_graphics_preset(value) || value == "custom" {
                 self.values.insert(key.into(), value.into());
@@ -2710,7 +2729,7 @@ impl Settings {
 
     /// Whether player `at` has settings of their own. The first player's are
     /// the plain ones.
-    fn has_own(&self, at: usize) -> bool {
+    pub(crate) fn has_own(&self, at: usize) -> bool {
         let prefix = player_prefix(at);
         at > 0 && self.values.keys().any(|key| key.starts_with(&prefix))
     }

@@ -48,8 +48,8 @@ use sim::target::Candidate;
 
 use kjk_game::hud_api::{
     ActionLockState, Actions, Aim, CameraSteered, Hands, KeyAction as Action, LookTurn,
-    MovieShowing as Showing, Orbit, OwnSeat, PadSampled, Picked, PresentedDoors, PresentedSnapshot,
-    RenderOrigin, ReplyInput, SceneCamera, SceneSwap, Turning, Ui, game_to_bevy, input_busy,
+    MovieShowing as Showing, Orbit, OwnCamera, OwnSeat, PadSampled, Picked, PresentedDoors,
+    PresentedSnapshot, RenderOrigin, ReplyInput, SceneSwap, Turning, Ui, game_to_bevy, input_busy,
     lock_torso as torso, to_bevy_world, to_game_world, turn_ms,
 };
 
@@ -609,7 +609,7 @@ pub(crate) struct LockWorld<'w, 's> {
     swap: Option<Res<'w, SceneSwap>>,
     doors: Option<Res<'w, PresentedDoors>>,
     origin: Option<Res<'w, RenderOrigin>>,
-    cameras: Query<'w, 's, (&'static GlobalTransform, &'static Camera), SceneCamera>,
+    cameras: OwnCamera<'w, 's>,
 }
 
 /// Each frame, before the camera and the player's command: the Lock-On key
@@ -710,7 +710,7 @@ fn steer_inner(
         note(&mut facts, &dump_due, lock);
         return;
     };
-    let Ok((place, camera)) = world.cameras.single() else {
+    let Some((place, camera)) = world.cameras.get() else {
         return;
     };
     if !lock.on() && !(toggled && !gun) {

@@ -5472,7 +5472,7 @@ pub(super) fn interface_options() -> Vec<Check> {
 /// vibrates the controller.
 pub(super) fn splitscreen_options() -> Vec<Check> {
     use crate::screens::devices;
-    use crate::screens::options::{SPLIT_SIDE_BY_SIDE, SPLIT_SWAPPED};
+    use crate::screens::options::SPLIT_SIDE_BY_SIDE;
     let mut assets = Fake::new();
     assets.layouts.insert("optfeedback", option_list_layout());
     let mut vm = settings_vm(&[]);
@@ -5495,7 +5495,7 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
     };
     let mut page = opened("options_interface", &mut assets, &vm);
     let mut reached = Vec::new();
-    for down in [6, 2] {
+    for down in [6, 4] {
         for _ in 0..down {
             page.step(&mut assets, &vm, &keys(&[Key::Down]));
         }
@@ -5533,6 +5533,7 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
     // of the other player's that somebody has used, or stays.
     vm.split.playing = true;
     let mut locked = Vec::new();
+    let mut left = Vec::new();
     for (row, used) in [(0, true), (0, false), (1, true), (1, false)] {
         vm.split.devices[1 - row].used = used;
         let mut page = opened(devices::NAME, &mut assets, &vm);
@@ -5541,7 +5542,18 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
         }
         let raised = page.step(&mut assets, &vm, &keys(&[Key::Right])).intents;
         locked.push(settings_of(&raised));
+        left.push(page.focused().map(str::to_string));
     }
+    // Of four players, those who have nothing in exchange are passed over.
+    vm.split.players = 4;
+    vm.split.devices[0].used = true;
+    vm.split.devices[1].used = false;
+    vm.split.devices[2].player = Some(2);
+    vm.split.devices[2].used = true;
+    let mut page = opened(devices::NAME, &mut assets, &vm);
+    let raised = page.step(&mut assets, &vm, &keys(&[Key::Right])).intents;
+    let passed = settings_of(&raised);
+    vm.split.players = 2;
     let both = |keys: &str, pad: &str| {
         let set = |key: &str, value: &str| (key.to_string(), value.to_string());
         [set("device.keys", keys), set("device.pad#1", pad)]
@@ -5553,11 +5565,8 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
     let mut page = opened("options_splitscreen", &mut assets, &vm);
     let split = words(&page, &vm);
     let mut set = Vec::new();
-    for _ in 0..2 {
-        let raised = page.step(&mut assets, &vm, &keys(&[Key::Activate])).intents;
-        set.extend(settings_of(&raised));
-        page.step(&mut assets, &vm, &keys(&[Key::Down]));
-    }
+    let raised = page.step(&mut assets, &vm, &keys(&[Key::Activate])).intents;
+    set.extend(settings_of(&raised));
     let on = |key: &str| (key.to_string(), "true".to_string());
     let row = |words: &str, ticked| (words.to_string(), ticked);
     vec![check("splitscreen_options", {
@@ -5571,15 +5580,17 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
                 split
                     == [
                         row("Split: Top and bottom", false),
-                        row("Player 1's half: Top or left", false),
+                        row("Three players: One wide view", false),
+                        row(crate::strings::SPLIT_MENUS, false),
+                        row(crate::strings::PLACES, false),
                         row(crate::strings::DEVICES, false),
                     ],
             )
         })
         .and_then(|()| {
             expect(
-                &format!("the two rows set how the screen is split: {set:?}"),
-                set == [on(SPLIT_SIDE_BY_SIDE), on(SPLIT_SWAPPED)],
+                &format!("the first row sets how the screen is split: {set:?}"),
+                set == [on(SPLIT_SIDE_BY_SIDE)],
             )
         })
         .and_then(|()| {
@@ -5625,7 +5636,159 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
                 reset == [Intent::Setting("reset".into(), devices::NAME.into())],
             )
         })
+        .and_then(|()| {
+            expect(
+                &format!("the focus stays on the list after each press: {left:?}"),
+                left.iter()
+                    .all(|focus| focus.as_deref() == Some("LB_OPTIONS")),
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("a player with nothing to exchange is passed over: {passed:?}"),
+                passed
+                    == [("device.keys", "3"), ("device.pad#2", "1")]
+                        .map(|(key, value)| (key.to_string(), value.to_string())),
+            )
+        })
         .map(|()| "both pages open, their rows, activate, Left, default".into())
+    })]
+}
+
+/// How long the splitscreen pages take of a frame, with the pointer and the
+/// keys at rest and with the focus moving down the rows. The owner's limit is
+/// 0.02 ms on a player's computer (2027-01-02). The machines that run the
+/// checks are of every speed, so the check fails only at `MENU_TIME`, which
+/// no slow machine reaches by itself.
+pub(super) fn splitscreen_menus_time() -> Vec<Check> {
+    use crate::screens::{devices, places};
+    const MENU_TIME: std::time::Duration = std::time::Duration::from_micros(100);
+    const FRAMES: usize = 1000;
+    let mut assets = Fake::new();
+    assets.layouts.insert("optfeedback", option_list_layout());
+    let mut vm = settings_vm(&[]);
+    vm.split.players = 4;
+    vm.split.playing = true;
+    vm.split.devices = (0..5)
+        .map(|at| crate::vm::DeviceView {
+            setting: format!("device.pad#{at}"),
+            name: format!("Xbox Wireless Controller {at}"),
+            player: Some(at % 4),
+            pressed: false,
+            used: true,
+            vibrates: true,
+        })
+        .collect();
+    let took: Vec<(&str, [std::time::Duration; 2])> =
+        ["options_splitscreen", places::NAME, devices::NAME]
+            .into_iter()
+            .map(|name| {
+                let mut page = opened(name, &mut assets, &vm);
+                let took = [keys(&[]), keys(&[Key::Down])].map(|input| {
+                    let mut took: Vec<std::time::Duration> = (0..FRAMES)
+                        .map(|_| {
+                            let start = std::time::Instant::now();
+                            std::hint::black_box(page.step(&mut assets, &vm, &input));
+                            start.elapsed()
+                        })
+                        .collect();
+                    took.sort();
+                    took[FRAMES / 2]
+                });
+                (name, took)
+            })
+            .collect();
+    let told = format!("at rest and moving: {took:?}");
+    let quick = (took.iter().flat_map(|(_, took)| took)).all(|took| *took < MENU_TIME);
+    vec![check(
+        "splitscreen_menus_time",
+        expect(&told, quick).map(|()| told.clone()),
+    )]
+}
+
+/// The Assign Screens page. Its first row goes through two, three and four
+/// players, and a row for each of them sets that player's part of the
+/// screen. A player who takes somebody's part changes places with them.
+pub(super) fn assigned_screens() -> Vec<Check> {
+    use crate::screens::options::SPLIT_SIDE_BY_SIDE;
+    use crate::screens::places;
+    let mut assets = Fake::new();
+    assets.layouts.insert("optfeedback", option_list_layout());
+    let mut vm = settings_vm(&[]);
+    let mut page = opened(places::NAME, &mut assets, &vm);
+    let words = |page: &Stack, vm: &ViewModel| -> Vec<String> {
+        (option_rows(page, vm).iter())
+            .map(|row| String::from_utf8_lossy(&row.text).into_owned())
+            .collect()
+    };
+    let stacked = words(&page, &vm);
+    vm.settings.insert(SPLIT_SIDE_BY_SIDE.into(), "true".into());
+    let beside = words(&page, &vm);
+    let mut set = Vec::new();
+    // Each press is kept, as the game keeps it.
+    let mut press = |page: &mut Stack, vm: &mut ViewModel, pressed: &[Key]| {
+        for key in pressed {
+            let raised = page.step(&mut assets, vm, &keys(&[*key])).intents;
+            for (key, value) in settings_of(&raised) {
+                vm.settings.insert(key.clone(), value.clone());
+                set.push(value);
+            }
+        }
+    };
+    press(
+        &mut page,
+        &mut vm,
+        &[Key::Down, Key::Right, Key::Up, Key::Right],
+    );
+    // Three players: the second goes to the third's part. The third then goes
+    // to the first's part, and on to the second's.
+    press(&mut page, &mut vm, &[Key::Down, Key::Down, Key::Right]);
+    press(&mut page, &mut vm, &[Key::Down, Key::Left, Key::Left]);
+    press(&mut page, &mut vm, &[Key::Up, Key::Up, Key::Up, Key::Right]);
+    press(&mut page, &mut vm, &[Key::Down, Key::Left]);
+    let four = words(&page, &vm);
+    let mut page = opened(places::NAME, &mut assets, &vm);
+    page.step(&mut assets, &vm, &keys(&[Key::Right]));
+    let three = ["false", "true"].map(|equal| {
+        let key = crate::screens::options::SPLIT_THREE_EQUAL;
+        vm.settings.insert(key.into(), equal.into());
+        words(&page, &vm)[1..].join(", ")
+    });
+    vec![check("assigned_screens", {
+        expect(
+            &format!("two players, stacked and beside: {stacked:?} {beside:?}"),
+            stacked == ["Number of players: 2", "Player 1: Top", "Player 2: Bottom"]
+                && beside == ["Number of players: 2", "Player 1: Left", "Player 2: Right"],
+        )
+        .and_then(|()| {
+            expect(
+                &format!("what each press sets: {set:?}"),
+                set == ["21", "132", "231", "213", "4231"],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("four players: {four:?}"),
+                four == [
+                    "Number of players: 4",
+                    "Player 1: Bottom right",
+                    "Player 2: Top right",
+                    "Player 3: Bottom left",
+                    "Player 4: Top left",
+                ],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("three players with one wide view, and with equal ones: {three:?}"),
+                three
+                    == [
+                        "Player 1: Bottom left, Player 2: Top, Player 3: Bottom right",
+                        "Player 1: Top right, Player 2: Top left, Player 3: Bottom middle",
+                    ],
+            )
+        })
+        .map(|()| "two, three and four players given their parts".into())
     })]
 }
 

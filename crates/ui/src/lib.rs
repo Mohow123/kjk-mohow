@@ -3,6 +3,7 @@
 //! the approved test `gui_layouts` runs.
 
 pub mod antialias;
+pub mod arrow_list;
 pub mod assets;
 pub mod bus;
 pub mod catalogue;

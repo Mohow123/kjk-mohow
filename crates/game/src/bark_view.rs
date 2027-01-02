@@ -34,7 +34,7 @@ use sim::{SimId, Snapshot};
 
 use crate::cast::Hitboxes;
 use crate::dialogue_view::{Fill, Screen, node_text, said, speaker_at};
-use crate::lifecycle_view::SceneCamera;
+use crate::player_screens::{OwnResources, Phase};
 use crate::scene::{RenderOrigin, to_bevy_world};
 use crate::sim_host::{PresentedSnapshot, SceneSwap};
 use crate::sound::{Added, Cue, Cues, Forget};
@@ -51,7 +51,13 @@ pub struct BarkViewPlugin;
 
 impl Plugin for BarkViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.further_systems(Phase::View, |schedule| {
+            schedule.add_systems(
+                show.run_if(resource_exists::<PresentedSnapshot>)
+                    .before(crate::ui_view::Floated),
+            );
+        })
+        .add_systems(
             Update,
             show.run_if(resource_exists::<PresentedSnapshot>)
                 .before(crate::ui_view::Stepped)
@@ -141,7 +147,7 @@ fn show(
     swap: Option<Res<SceneSwap>>,
     screen: Option<ResMut<Screen>>,
     places: Query<&GlobalTransform>,
-    cameras: Query<(&GlobalTransform, &Camera), SceneCamera>,
+    cameras: crate::player_screens::OwnCamera,
     mut ui: ResMut<Ui>,
     (mut cues, mut added, mut forget): (ResMut<Cues>, ResMut<Added>, ResMut<Forget>),
     mut heard: Local<Vec<Bark>>,
@@ -151,7 +157,7 @@ fn show(
     own: Option<Res<crate::sim_host::OwnSeat>>,
     session_gen: Option<Res<crate::session_flow::SessionGen>>,
     origin: Option<Res<RenderOrigin>>,
-    mut seen_gen: Local<u64>,
+    (mut seen_gen, running): (Local<u64>, Option<Res<crate::player_screens::Running>>),
 ) {
     let generation = session_gen.map_or(0, |session| session.0);
     if *seen_gen != generation {
@@ -177,6 +183,8 @@ fn show(
         .barks
         .iter()
         .enumerate()
+        // Said aloud once for everybody here.
+        .filter(|_| running.is_none())
         .filter(|(at, bark)| !heard.contains(bark) && !told.barks[..*at].contains(bark));
     for (_, bark) in new {
         let (_, voice) = words(bark, &swap, &screen, fill);
@@ -202,7 +210,7 @@ fn show(
         });
     }
     heard.clone_from(&told.barks);
-    let camera = cameras.single().ok();
+    let camera = cameras.get();
     let shown = told
         .barks
         .last()

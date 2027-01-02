@@ -45,6 +45,7 @@
 //! frame at the extremes; magenta where the camera has no prepass).
 
 use crate::shader_checks::load_internal_asset;
+use crate::split_views::{PlayerScreen, ShowsViews, SplitView};
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::uuid_handle;
 use bevy::camera::CameraMainTextureUsages;
@@ -533,8 +534,8 @@ pub fn own_upscaler(scale: Scale) -> Antialias {
 
 /// Whether a camera draws onto the world's target: the window's, the
 /// headless frame's image, or the first player's image in splitscreen. That
-/// player's HUD and menus draw to the same one. The cameras of the other
-/// players are copies of the scene's (`split_views`).
+/// player's HUD and menus draw to the same one. The other players' cameras
+/// are known by what they are (`split_views::SplitView`, `PlayerScreen`).
 fn on_world_target(
     target: Option<&RenderTarget>,
     capture: Option<&console::CaptureTarget>,
@@ -571,7 +572,12 @@ fn apply(
     mut cameras: Query<(
         Entity,
         &mut Msaa,
-        Option<&RenderTarget>,
+        (
+            Option<&RenderTarget>,
+            Has<PlayerScreen>,
+            Has<SplitView>,
+            Has<ShowsViews>,
+        ),
         Has<Camera3d>,
         Has<OverlayCamera>,
         Has<Hdr>,
@@ -643,7 +649,7 @@ fn apply(
     for (
         entity,
         mut msaa,
-        target,
+        (target, screen, view, shows),
         is_3d,
         overlay,
         has_hdr,
@@ -657,7 +663,8 @@ fn apply(
         sharpened,
     ) in &mut cameras
     {
-        if !on_world_target(target, capture.as_deref(), split.as_deref()) {
+        let drawn = on_world_target(target, capture.as_deref(), split.as_deref());
+        if shows || !(drawn || screen || view) {
             continue;
         }
         if *msaa != used.msaa() {

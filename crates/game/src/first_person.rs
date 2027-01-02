@@ -181,13 +181,13 @@ const UNSEEN: usize = 13;
 /// body, head included, still casts its shadow (a hidden `Visibility` took
 /// the head out of the shadow too).
 fn head_layer(at: usize) -> usize {
-    crate::gui_scene::END_LAYER + 5 + at
+    60 + at
 }
 
 /// The render layer that only the camera of player `at` draws, among several
 /// on this machine: an effect over that player's view alone (`speed_blur`).
 pub(crate) fn own_layer(at: usize) -> usize {
-    crate::gui_scene::END_LAYER + 1 + at
+    56 + at
 }
 
 /// What the scene camera of player `at` draws among `players` on this

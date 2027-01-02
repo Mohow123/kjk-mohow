@@ -33,6 +33,26 @@ const DEFAULT: &str = "allmain,render,graph";
 /// has it for these.
 const SURFACE_ON_MAIN_THREAD: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
+fn single(app: &mut SubApp, label: impl ScheduleLabel) {
+    app.edit_schedule(label, |schedule| {
+        schedule.set_executor(SingleThreadedExecutor::new());
+    });
+}
+
+/// Every schedule of an app's frame runs on one thread.
+pub(crate) fn one_thread(app: &mut SubApp) {
+    let mut labels: Vec<InternedScheduleLabel> = Vec::new();
+    if let Some(order) = app.world().get_resource::<MainScheduleOrder>() {
+        labels.extend(order.labels.iter().copied());
+    }
+    if let Some(order) = app.world().get_resource::<FixedMainScheduleOrder>() {
+        labels.extend(order.labels.iter().copied());
+    }
+    for label in labels {
+        single(app, label);
+    }
+}
+
 pub struct ExecutorsPlugin;
 
 impl Plugin for ExecutorsPlugin {
@@ -43,11 +63,6 @@ impl Plugin for ExecutorsPlugin {
         // measure against.
         let modes = std::env::var("KJK_EXEC").unwrap_or_else(|_| DEFAULT.to_string());
         let has = |mode: &str| modes.split(',').any(|named| named == mode);
-        fn single(app: &mut SubApp, label: impl ScheduleLabel) {
-            app.edit_schedule(label, |schedule| {
-                schedule.set_executor(SingleThreadedExecutor::new());
-            });
-        }
         let windowed = app.is_plugin_added::<WinitPlugin>();
         if has("main") {
             let main = app.main_mut();
@@ -63,17 +78,7 @@ impl Plugin for ExecutorsPlugin {
         // the like. The startup schedules stay multithreaded, because they
         // run once, during loading.
         if has("allmain") {
-            let main = app.main_mut();
-            let mut labels: Vec<InternedScheduleLabel> = Vec::new();
-            if let Some(order) = main.world().get_resource::<MainScheduleOrder>() {
-                labels.extend(order.labels.iter().copied());
-            }
-            if let Some(order) = main.world().get_resource::<FixedMainScheduleOrder>() {
-                labels.extend(order.labels.iter().copied());
-            }
-            for label in labels {
-                single(main, label);
-            }
+            one_thread(app.main_mut());
         }
         let Some(render) = app.get_sub_app_mut(RenderApp) else {
             return;

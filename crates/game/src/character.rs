@@ -43,6 +43,7 @@ use ui::vm::{
     UpgradeItem, UpgradePart, UpgradeSlot,
 };
 
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::rulebook_text;
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SceneSwap};
 use crate::ui_view::Ui;
@@ -65,6 +66,14 @@ impl Plugin for CharacterPlugin {
         app.init_resource::<Made>()
             .init_resource::<KeptItems>()
             .init_resource::<crate::workbench_view::OpenBench>()
+            // The party a further player's HUD shows.
+            .own_resource::<Made>(fresh)
+            .own_resource::<KeptItems>(fresh)
+            .own_resource::<crate::workbench_view::OpenBench>(fresh)
+            .own_resource::<crate::script_screens::Shown>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(show.in_set(Viewed).before(crate::ui_view::Stepped));
+            })
             .add_systems(
                 Update,
                 (show, choices)

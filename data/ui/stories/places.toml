@@ -1,0 +1,7 @@
+# The stories of the screen in crates/ui/src/screens/places.rs (docs/UI-CATALOGUE.md, "UI catalogue").
+status = "not started"
+notes = "Which part of the screen each player has in splitscreen. It opens from the Splitscreen Settings page, a list like the other options pages."
+
+[[story]]
+name = "Four players, the first and the last changed places"
+screen = "options_places"

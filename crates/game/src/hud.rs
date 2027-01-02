@@ -36,6 +36,7 @@ use vfs::{Discovery, Game};
 
 use crate::lifecycle_view::gui_quad;
 use crate::pad::Prompts;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::settings::Action;
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SelectedPower};
 use crate::view_material::ViewMaterial;
@@ -46,6 +47,17 @@ const LAYER: usize = 8;
 /// The fight HUD's own parts, which the same camera draws unless KOTOR's
 /// HUD stands in for them.
 const PARTS: usize = 10;
+
+/// The first of the layers of the further players' parts, one for each.
+const FURTHER_PARTS: usize = crate::gui_scene::END_LAYER;
+
+/// The layer of the parts of player `at` (0 is the first).
+fn parts_layer(at: usize) -> usize {
+    match at.checked_sub(1) {
+        None => PARTS,
+        Some(further) => FURTHER_PARTS + further,
+    }
+}
 /// The bars (left, top, width, height): hit points, the second bar, the
 /// shield.
 const HP: [f32; 4] = [16.0, 438.0, 150.0, 9.0];
@@ -148,7 +160,7 @@ pub(crate) fn uninstall(world: &mut World) {
         }
     }
     let parts: Vec<Entity> = world
-        .query_filtered::<Entity, With<Corner>>()
+        .query_filtered::<Entity, Or<(With<Corner>, With<FurtherCamera>)>>()
         .iter(world)
         .collect();
     for entity in parts {
@@ -170,6 +182,21 @@ impl<M: ViewMaterial> Plugin for HudPlugin<M> {
         ));
         app.init_resource::<crate::progress::Told>()
             .init_resource::<crate::progress::Seen>()
+            // A further player's parts, filled in as the first player's are.
+            .own_resource::<Hud>(without_parts)
+            .own_resource::<crate::ui_view::KotorHud>(fresh)
+            .own_resource::<console::DumpFacts>(|_| console::DumpFacts::unread())
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(
+                    (
+                        spawn_further::<M>,
+                        stand_in_corner,
+                        show::<M>.in_set(HudShown),
+                    )
+                        .chain()
+                        .run_if(resource_exists::<Hud>),
+                );
+            })
             .add_systems(PreUpdate, spawn::<M>.run_if(resource_exists::<Pending>))
             .add_systems(
                 Update,
@@ -190,9 +217,14 @@ impl<M: ViewMaterial> Plugin for HudPlugin<M> {
 #[derive(Resource)]
 struct Pending(Option<BTreeMap<u16, TextureIr>>);
 
-/// The HUD's parts.
-#[derive(Resource)]
+/// The HUD's parts. Each player on this machine has their own
+/// (`player_screens`).
+#[derive(Resource, Clone)]
 pub struct Hud {
+    /// Whose it is: 0 for the first player.
+    at: usize,
+    /// What its parts hang on (`stand_in_corner`).
+    corner: Entity,
     /// Its camera, drawing into what the scene's camera draws into: the
     /// screens' (`ui_view::UiCamera`), else its own (`own`).
     camera: Entity,
@@ -211,6 +243,13 @@ pub struct Hud {
     droid_kit: Kit,
 }
 
+impl Hud {
+    /// The camera that draws it.
+    pub(crate) fn camera(&self) -> Entity {
+        self.camera
+    }
+}
+
 /// A quad, and its own material (its tint changes).
 #[derive(Clone, Copy)]
 struct Part {
@@ -223,6 +262,10 @@ struct Part {
 #[derive(Component)]
 struct Corner;
 
+/// On the camera of a further player's HUD.
+#[derive(Component)]
+pub(crate) struct FurtherCamera;
+
 /// In splitscreen the fight HUD's parts stand in the bottom left corner of
 /// their player's part of the window, where KOTOR's HUD has its portrait,
 /// whatever the part's shape is. With one player they keep their place in
@@ -231,37 +274,41 @@ fn stand_in_corner(
     hud: Res<Hud>,
     cameras: Query<&Camera>,
     further: Option<Res<crate::play_view::further::FurtherSeats>>,
-    mut corner: Query<&mut Transform, With<Corner>>,
+    mut corners: Query<&mut Transform, With<Corner>>,
 ) {
     let split = further.is_some_and(|further| further.0.iter().any(Option::is_some));
     let size = (cameras.get(hud.camera).ok())
         .and_then(Camera::logical_viewport_size)
         .filter(|size| split && size.x >= 1.0 && size.y >= 1.0);
     let to = size.map_or(Vec2::ZERO, corner_from_middle);
-    for mut place in &mut corner {
+    if let Ok(mut place) = corners.get_mut(hud.corner) {
         if place.translation.truncate() != to {
             place.translation = to.extend(0.0);
         }
     }
 }
 
+/// How many points wide a view is at least (`overlay_view`): as many as one
+/// of 5:4, the narrowest screen KOTOR was made for.
+const NARROWEST: f32 = 600.0;
+
 /// From the bottom left corner of the 640 by 480 points in the middle of a
 /// view of `size` to the view's own corner, in those points
 /// (`overlay_view`).
 pub(crate) fn corner_from_middle(size: Vec2) -> Vec2 {
-    let points = size / (size.x / 640.0).min(size.y / 480.0);
+    let points = size / (size.x / NARROWEST).min(size.y / 480.0);
     (Vec2::new(640.0, 480.0) - points) / 2.0
 }
 
 /// The view an overlay camera that draws the HUD looks through: KOTOR's
-/// 480 points high, from in front of its quads. A view narrower than 4:3
-/// is as wide as one of 4:3, so the HUD is whole in it. It is then higher
-/// than 480 points.
+/// 480 points high, from in front of its quads. A view narrower than 5:4,
+/// such as a half beside another, is `NARROWEST` points wide, so the HUD is
+/// whole in it. It is then higher than 480 points.
 pub(crate) fn overlay_view() -> impl Bundle {
     (
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::AutoMin {
-                min_width: 640.0,
+                min_width: NARROWEST,
                 min_height: 480.0,
             },
             ..OrthographicProjection::default_3d()
@@ -270,19 +317,31 @@ pub(crate) fn overlay_view() -> impl Bundle {
     )
 }
 
-/// A camera of the HUD's own, for a run without screens.
-fn own_camera(commands: &mut Commands) -> Entity {
-    commands
+/// A camera of the HUD's own, for a run without screens and for a further
+/// player (`at`). A further player's draws nothing until the window is split
+/// (`split_views`).
+fn own_camera(commands: &mut Commands, at: usize) -> Entity {
+    let (order, layers) = match at {
+        0 => (11, RenderLayers::layer(LAYER).with(PARTS)),
+        _ => (11, RenderLayers::layer(parts_layer(at))),
+    };
+    let mut camera = crate::scene::over_world(order);
+    camera.is_active = at == 0;
+    let camera = commands
         .spawn((
             crate::reshade::overlay_camera(),
-            crate::scene::over_world(11),
+            camera,
             overlay_view(),
             crate::scene::encoded_view(),
-            RenderLayers::layer(LAYER).with(PARTS),
+            layers,
             crate::lifecycle_view::OverlayCamera,
-            crate::split_views::PlayerScreen,
+            crate::split_views::PlayerScreen(at),
         ))
-        .id()
+        .id();
+    if at > 0 {
+        commands.entity(camera).insert(FurtherCamera);
+    }
+    camera
 }
 
 fn spawn<M: ViewMaterial>(
@@ -298,8 +357,72 @@ fn spawn<M: ViewMaterial>(
     };
     let (camera, own) = match screens.iter().next() {
         Some(screens) => (screens, false),
-        None => (own_camera(&mut commands), true),
+        None => (own_camera(&mut commands, 0), true),
     };
+    // Icons are stored bottom row first (TPC): turned over (`build`).
+    let icons = icons
+        .iter()
+        .map(|(row, icon)| {
+            let image = images.add(crate::scene::image(icon));
+            (*row, materials.add(M::overlay(Vec4::ONE, Some(image))))
+        })
+        .collect();
+    let hud = build(
+        &mut commands,
+        (&mut *meshes, &mut *materials),
+        icons,
+        (0, camera, own),
+    );
+    commands.insert_resource(hud);
+    commands.remove_resource::<Pending>();
+}
+
+/// A further player's HUD before its parts are made: the first player's
+/// icons, and no parts.
+fn without_parts(world: &World) -> Hud {
+    let first = world.resource::<Hud>();
+    Hud {
+        corner: Entity::PLACEHOLDER,
+        camera: Entity::PLACEHOLDER,
+        own: true,
+        droid_kit: Kit::default(),
+        ..first.clone()
+    }
+}
+
+/// Makes the parts of a further player's HUD, the first time and after a
+/// session took them away (`uninstall`).
+fn spawn_further<M: ViewMaterial>(
+    mut commands: Commands,
+    mut hud: ResMut<Hud>,
+    running: Res<crate::player_screens::Running>,
+    made: Query<(), With<Corner>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<M>>,
+) {
+    if made.contains(hud.corner) {
+        return;
+    }
+    let camera = own_camera(&mut commands, running.0);
+    let icons = (hud.icons.iter())
+        .map(|(row, icon)| (*row, icon.clone().typed::<M>()))
+        .collect();
+    *hud = build(
+        &mut commands,
+        (&mut *meshes, &mut *materials),
+        icons,
+        (running.0, camera, true),
+    );
+}
+
+/// The parts of player `at`'s HUD, which `camera` draws. `own` says whether
+/// that camera is the HUD's alone.
+fn build<M: ViewMaterial>(
+    commands: &mut Commands,
+    (meshes, materials): (&mut Assets<Mesh>, &mut Assets<M>),
+    icons: BTreeMap<u16, Handle<M>>,
+    (at, camera, own): (usize, Entity, bool),
+) -> Hud {
     let quad = meshes.add(Rectangle::new(1.0, 1.0));
     let corner = commands
         .spawn((Corner, Transform::default(), Visibility::Inherited))
@@ -312,7 +435,7 @@ fn spawn<M: ViewMaterial>(
                 Mesh3d(quad.clone()),
                 MeshMaterial3d(material.clone()),
                 gui_quad(rect, depth),
-                RenderLayers::layer(PARTS),
+                RenderLayers::layer(parts_layer(at)),
                 // Hidden until it has something to show (the bars' shades
                 // are shown at once).
                 if depth == 0.0 {
@@ -357,16 +480,8 @@ fn spawn<M: ViewMaterial>(
             )
         })
     });
-    // Icons are stored bottom row first (TPC): turned over.
     let mut place = gui_quad(POWER, 1.0);
     place.scale.y = -place.scale.y;
-    let icons: BTreeMap<u16, Handle<M>> = icons
-        .iter()
-        .map(|(row, icon)| {
-            let image = images.add(crate::scene::image(icon));
-            (*row, materials.add(M::overlay(Vec4::ONE, Some(image))))
-        })
-        .collect();
     let first = icons
         .values()
         .next()
@@ -378,11 +493,13 @@ fn spawn<M: ViewMaterial>(
             Mesh3d(quad.clone()),
             MeshMaterial3d(first),
             place,
-            RenderLayers::layer(PARTS),
+            RenderLayers::layer(parts_layer(at)),
             Visibility::Hidden,
         ))
         .id();
-    commands.insert_resource(Hud {
+    Hud {
+        at,
+        corner,
         camera,
         own,
         hp,
@@ -397,8 +514,7 @@ fn spawn<M: ViewMaterial>(
         slots,
         pips,
         droid_kit: Kit::default(),
-    });
-    commands.remove_resource::<Pending>();
+    }
 }
 
 /// The icon of the first of `templates` that names an item.
@@ -534,7 +650,7 @@ const DART_WAIT: f32 = 0.5;
 /// What the droid's HUD last saw of its kit: the buttons' ready times, the
 /// slot it last named (its words, since when, seconds), and a stim dart
 /// asked for (since when, its ready time then).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Kit {
     ready: Option<[u64; 3]>,
     named: Option<(usize, &'static [u8], f32)>,
@@ -950,10 +1066,16 @@ fn show_parts(
         }
     }
     if let Ok(mut layers) = cameras.get_mut(hud.camera) {
+        // A conversation, which the first layer is for, has the whole window
+        // and the first player's camera.
+        let shared = match hud.at {
+            0 => RenderLayers::layer(LAYER),
+            _ => RenderLayers::none(),
+        };
         let drawn = if kotor.is_some_and(|kotor| kotor.0) {
-            RenderLayers::layer(LAYER)
+            shared
         } else {
-            RenderLayers::layer(LAYER).with(PARTS)
+            shared.with(parts_layer(hud.at))
         };
         if *layers != drawn {
             *layers = drawn;

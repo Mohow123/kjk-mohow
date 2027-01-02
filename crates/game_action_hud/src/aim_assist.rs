@@ -43,7 +43,7 @@ use kjk_game::hud_api::{
 };
 use kjk_game::hud_api::{
     Actions, AimAssistApply, AimAssistTune, AimLock, AimLockTarget as Lock, Device, InHand,
-    OwnSeat, PlayView as View, PresentedDoors, PresentedSnapshot, RenderOrigin, SceneCamera,
+    OwnCamera, OwnSeat, PlayView as View, PresentedDoors, PresentedSnapshot, RenderOrigin,
     SceneSwap, camera_turn, game_to_bevy, to_bevy_world, to_game_world, weapon_armed,
 };
 
@@ -257,7 +257,7 @@ pub(crate) struct Scene<'w, 's> {
     tune: Option<Res<'w, AimAssistTune>>,
     view: Option<Res<'w, View>>,
     origin: Option<Res<'w, RenderOrigin>>,
-    cameras: Query<'w, 's, (&'static GlobalTransform, &'static Camera), SceneCamera>,
+    cameras: OwnCamera<'w, 's>,
     time: Res<'w, Time>,
 }
 
@@ -414,7 +414,7 @@ fn find(scene: &Scene, tune: &AimAssistTune, kept: &mut Kept, dt: f32) -> Option
     let raised = (channelling && tune.force_ads) || (blaster && fighter.shooting.aim_share() > 0.0);
     let tier = tune.tier(raised);
     let range = tier.range;
-    let (place, _) = scene.cameras.single().ok()?;
+    let (place, _) = scene.cameras.get()?;
     let to_game = game_to_bevy().inverse();
     let origin_ref = scene.origin.as_deref();
     let camera = (

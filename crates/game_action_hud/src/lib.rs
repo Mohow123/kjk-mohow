@@ -91,6 +91,11 @@ impl Plugin for ActionHudPlugin {
         .own_resource::<pick_view::Picking>(fresh)
         .own_resource::<ActionPickState>(fresh)
         .further_systems(PlayerPhase::Input, further_input)
+        .own_resource::<kjk_game::hud_api::ActionDuelBar>(fresh)
+        .further_systems(PlayerPhase::Screens, further_hud)
+        .own_resource::<block_verdict::Verdicts>(fresh)
+        .own_resource::<kjk_game::hud_api::UiIntents>(fresh)
+        .further_systems(PlayerPhase::View, further_view)
         .add_systems(
             Update,
             reset_action_hud_state
@@ -120,6 +125,40 @@ fn further_input(schedule: &mut Schedule) {
         )
             .chain(),
     );
+}
+
+/// The systems that fill a further player's Stamina bar, action bar and
+/// power wheel, as the first player's are filled.
+fn further_hud(schedule: &mut Schedule) {
+    schedule.add_systems(
+        (
+            duel_view::own_bar.before(HudShown),
+            bar_hud::show_bar.after(HudShown).before(UiStepped),
+            wheel_view::show.before(UiStepped),
+            hitmarker_view::show.before(UiStepped),
+            block_reticle_view::show.before(UiStepped),
+            feat_view::feat_choice,
+        )
+            .run_if(kjk_game::hud_api::hud_installed),
+    );
+}
+
+/// The systems that draw what follows a further player's camera: their
+/// blaster's crosshair and the bars over their enemies.
+fn further_view(schedule: &mut Schedule) {
+    use kjk_game::hud_api::{PlayViewDrawn, TargetViewUpdated, UiFloated};
+    schedule.add_systems((
+        reticle_view::compute
+            .after(PlayViewDrawn)
+            .before(TargetViewUpdated),
+        reticle_view::ease_shown
+            .after(TargetViewUpdated)
+            .before(UiFloated),
+        duel_view::overhead
+            .run_if(resource_exists::<kjk_game::hud_api::DuelOptions>)
+            .after(TargetViewUpdated)
+            .before(UiFloated),
+    ));
 }
 
 /// Tears down real-time action HUD resources and spawned shell entities when

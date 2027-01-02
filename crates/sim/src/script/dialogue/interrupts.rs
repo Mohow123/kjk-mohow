@@ -167,7 +167,9 @@ impl Step<'_> {
     /// asker, and a covering fade is lifted as it is when a conversation
     /// starts (`Step::open`).
     ///
-    /// Only a player's own conversation (not the party's) counts, one that
+    /// Only a player's own conversation counts. The party's does not, except
+    /// where the players share one screen, as every conversation is the
+    /// party's there. It is one that
     /// a seat's body asked for and whose listener is no seat's body any
     /// more. Its listener must also be neither of the host's two bodies
     /// (`host`). While the host leads through a companion, a conversation
@@ -187,8 +189,9 @@ impl Step<'_> {
         if self.state.talk.holding(body).is_some() {
             return;
         }
+        let one_screen = self.state.talk.one_screen != OneScreen::Off;
         let Some(c) = self.state.talk.conversations.iter_mut().find(|c| {
-            !c.party
+            (!c.party || one_screen)
                 && c.asker != ObjectId::INVALID
                 && c.asker == c.listener
                 && c.waits_for == ObjectId::INVALID

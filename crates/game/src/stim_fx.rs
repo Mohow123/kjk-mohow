@@ -42,8 +42,8 @@
 
 use bevy::prelude::*;
 
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::sim_host::{OwnSeat, PresentedSnapshot};
-use crate::ui_composite::UiComposite;
 
 /// How long the whole effect runs (seconds). The envelope's phases are
 /// shares of it, so a longer run keeps its shape.
@@ -557,7 +557,12 @@ pub struct StimFxPlugin;
 
 impl Plugin for StimFxPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<StimFx>().add_systems(Last, run);
+        app.init_resource::<StimFx>()
+            .own_resource::<StimFx>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                schedule.add_systems(run.after(crate::ui_view::Stepped));
+            })
+            .add_systems(Last, run);
     }
 }
 
@@ -575,7 +580,7 @@ fn run(
     ),
     (mut fx, heals): (ResMut<StimFx>, Option<Res<crate::power_fx::HealsCast>>),
     live: Option<Res<crate::sim_host::LiveRules>>,
-    mut composites: Query<&mut UiComposite>,
+    mut composites: crate::player_screens::OwnComposites,
     (mut facts, dump_due): (ResMut<console::DumpFacts>, Res<console::DumpDue>),
 ) {
     let on = ui
@@ -626,7 +631,7 @@ fn run(
     } else {
         weights.words(seconds, sparkle_seconds)
     };
-    for mut composite in &mut composites {
+    for mut composite in composites.iter_mut() {
         if composite.stim != words {
             composite.stim = words;
         }

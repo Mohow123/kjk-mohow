@@ -10,7 +10,7 @@
 //! first player's (`pad::sample`) and with that player's own controls
 //! (`Settings::of_player`). So no button of one player can reach another.
 //!
-//! Who has which device: the settings say it (`Devices`, `give`), for each
+//! Who has which device: the settings say it (`Devices`), for each
 //! controller and for the keyboard with the mouse. A further player the
 //! settings give nothing takes the last controller connected that nobody
 //! has (`assign`). With one controller the second player has it, and the
@@ -28,14 +28,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::app::Main;
+use bevy::ecs::change_detection::Tick;
 use bevy::ecs::message::MessageCursor;
 use bevy::input::InputSystems;
 use bevy::input::gamepad::{
     GamepadConnection, GamepadConnectionEvent, GamepadRumbleIntensity, GamepadRumbleRequest,
     RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
+    gamepad_connection_system, gamepad_event_processing_system,
 };
-use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
-use bevy::input::mouse::{AccumulatedMouseMotion, MouseButtonInput, MouseMotion, MouseWheel};
+use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, keyboard_input_system};
+use bevy::input::mouse::{
+    AccumulatedMouseMotion, MouseButtonInput, MouseMotion, MouseWheel,
+    accumulate_mouse_motion_system, accumulate_mouse_scroll_system, mouse_button_input_system,
+};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use sim::Seat;
@@ -45,13 +50,14 @@ use crate::hud_api::BarUse;
 use crate::pad::{Actions, ModActions, PadFeel, PadMap, PadPresses, Settled, SticksPlugin};
 use crate::settings::{MouseFeel, Settings};
 use crate::sim_host::{Controls, InHand, Look, player_command};
+use crate::target_view::Autopilot;
 
 /// The settings that say who has a device begin so.
 pub(crate) const DEVICE: &str = "device.";
 
 /// The setting that says who has the keyboard and the mouse: the player's
 /// number, `1` for the first.
-const KEYS: &str = "device.keys";
+pub(crate) const KEYS: &str = "device.keys";
 
 /// Who the settings give each device to. A player is counted from 0, the
 /// first player. A device nobody was given is given out by `assign`.
@@ -74,14 +80,6 @@ impl Devices {
             pads: pads.collect(),
         }
     }
-}
-
-/// Gives the keyboard and the mouse (`pad` none) or the controller named
-/// `pad` (`Seats::pads`) to player `at`, 0 for the first, and keeps that in
-/// the settings file.
-pub fn give(settings: &mut Settings, pad: Option<&str>, at: usize) {
-    let key = pad.map_or_else(|| KEYS.to_string(), |pad| format!("{DEVICE}{pad}"));
-    settings.apply(&key, &(at + 1).to_string());
 }
 
 /// A controller's entity, which sorts by the order the controllers were
@@ -178,6 +176,8 @@ impl Further {
             .init_resource::<Time>()
             .insert_resource(crate::movie_view::Showing(false))
             .add_systems(PreUpdate, crate::pad::sample.after(Settled));
+        // A few short systems, run by the thread that waits for them.
+        crate::executors::one_thread(app.main_mut());
         app.finish();
         app.cleanup();
         let mut world = std::mem::take(app.world_mut());
@@ -266,12 +266,6 @@ impl Seats {
                 false => *player = None,
             }
         }
-    }
-
-    /// Every controller connected, by the name `give` takes, and the player
-    /// who has it (0 for the first). Empty in a game of one player.
-    pub fn pads(&self) -> &[(String, usize)] {
-        &self.pads
     }
 
     /// Who has the keyboard and the mouse, 0 for the first player.
@@ -372,21 +366,23 @@ impl Seats {
     /// The command of player `at` for a tick, whose seat moves the body it
     /// has in `snapshot`. None while they have no controller.
     pub fn command(
-        &self,
+        &mut self,
         at: usize,
         (snapshot, level): (&Snapshot, &sim::Level),
         seat: Seat,
     ) -> Option<Command> {
-        let player = self.players.get(at.checked_sub(1)?)?.as_ref()?;
+        let player = self.players.get_mut(at.checked_sub(1)?)?.as_mut()?;
         let look = player.look?;
         let bar = (player.world.get_resource::<BarUse>()).cloned();
         let bar = bar.unwrap_or_default();
-        Some(player_command(
-            &player.actions(),
-            look,
-            (&player.controls, &bar),
-            || InHand::of(snapshot, level, seat),
-        ))
+        let keys = player_command(&player.actions(), look, (&player.controls, &bar), || {
+            InHand::of(snapshot, level, seat)
+        });
+        // A walk to a target steers in the player's place, as it does in the
+        // first player's (`target_view`).
+        let mut pilot = player.world.get_resource_mut::<Autopilot>();
+        let look = player.look.as_mut()?;
+        Some(crate::target_view::steer(pilot.as_deref_mut(), keys, look))
     }
 }
 
@@ -514,7 +510,9 @@ fn assign(seats: &mut Seats, world: &mut World) {
         let given_to = given.get(&Nth(held.pad)).copied();
         let another =
             (given.iter()).any(|(pad, to)| *to == at && pad.0 != held.pad && !gone.contains(pad));
-        let mut lets_go = given_to.map_or(seats.devices.keys == at || another, |to| to != at);
+        let mut lets_go = given_to.map_or(seats.devices.keys == at || another, |to| {
+            to != at || (another && !held.plugged)
+        });
         if !held.plugged
             && !lets_go
             && let Some(pad) = stand_ins.next()
@@ -585,6 +583,10 @@ fn give_keys(seats: &mut Seats, world: &mut World) {
     }
     info!(target: "pad", player = now + 1, "the keyboard and the mouse are another player's");
     seats.keys = now;
+    // They may never have a controller, with which `assign` does this.
+    if let Some(mut settings) = world.get_resource_mut::<Settings>() {
+        settings.seat_player(now);
+    }
     let_go(world);
     for (at, player) in (1..).zip(&mut seats.players) {
         if let Some(player) = player {
@@ -660,18 +662,29 @@ const PLAYERS_SHOWN: usize = 2;
 /// How long a controller picked on the Assign Controllers page vibrates.
 const VIBRATES: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// The devices as the Assign Controllers page shows them
-/// (`ui::screens::devices`), while that page is open.
-fn show_devices(world: &mut World) {
-    mark_used(world);
+/// The devices as the pages of the splitscreen settings show them
+/// (`ui::screens::devices`, `ui::screens::places`), while one is open.
+fn show_devices(
+    world: &mut World,
+    pads: &mut QueryState<(Entity, &Gamepad)>,
+    mut before: Local<Option<Seen>>,
+) {
+    mark_used(world, pads);
     let open = world
         .get_resource::<crate::ui_view::Ui>()
         .is_some_and(|ui| {
-            (ui.stack.screens()).any(|screen| screen.0 == ui::screens::devices::NAME)
+            let pages = [ui::screens::devices::NAME, ui::screens::places::NAME];
+            (ui.stack.screens()).any(|screen| pages.contains(&screen.0))
         });
     if !open {
+        *before = None;
         return;
     }
+    let now = seen(world, pads);
+    if *before == now {
+        return;
+    }
+    *before = now;
     let Some(mut seats) = world.get_resource_mut::<Seats>() else {
         return;
     };
@@ -679,6 +692,45 @@ fn show_devices(world: &mut World) {
     let shown = devices_shown(&mut seats, world);
     world.insert_resource(seats);
     world.resource_mut::<crate::ui_view::Ui>().vm.split = shown;
+}
+
+/// What the devices' rows are made from (`show_devices`). While it stays the
+/// same, so do the rows, and they are not made again.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    settings: Option<Tick>,
+    /// Each controller, who has it, whether it is connected, and whether a
+    /// button on it is down.
+    pads: Vec<(Entity, usize, bool, bool)>,
+    /// Who has the keyboard, and whether a key is down for each player.
+    keys: (usize, Vec<bool>),
+    /// How many controllers somebody has used, and whether the keyboard is
+    /// one of the used devices.
+    used: (usize, bool),
+}
+
+fn seen(world: &World, pads: &mut QueryState<(Entity, &Gamepad)>) -> Option<Seen> {
+    let seats = world.get_resource::<Seats>()?;
+    let settings = world.get_resource_ref::<Settings>();
+    let mut listed: Vec<_> = (pads.iter(world))
+        .map(|(pad, gamepad)| (pad, 0, true, pressed(gamepad)))
+        .collect();
+    let mut typed = vec![typing(world)];
+    for (at, player) in (1..).zip(&seats.players) {
+        let Some(player) = player else {
+            typed.push(false);
+            continue;
+        };
+        typed.push(typing(&player.world));
+        let down = player.world.get::<Gamepad>(player.pad).is_some_and(pressed);
+        listed.extend((player.held.as_ref()).map(|held| (held.pad, at, held.plugged, down)));
+    }
+    Some(Seen {
+        settings: settings.map(|settings| settings.last_changed()),
+        pads: listed,
+        keys: (seats.keys, typed),
+        used: (seats.used.0.len(), seats.used.1),
+    })
 }
 
 /// Whether a key or a mouse button that `world` reads is down.
@@ -693,10 +745,10 @@ fn pressed(pad: &Gamepad) -> bool {
     pad.get_pressed().next().is_some()
 }
 
-/// Keeps which devices somebody has pressed a button on.
-fn mark_used(world: &mut World) {
-    let mut down: Vec<Nth> = world
-        .query::<(Entity, &Gamepad)>()
+/// Keeps which devices somebody has pressed a button on. It runs every
+/// frame, so its query is made once (`pads`).
+fn mark_used(world: &mut World, pads: &mut QueryState<(Entity, &Gamepad)>) {
+    let mut down: Vec<Nth> = pads
         .iter(world)
         .filter(|(_, pad)| pressed(pad))
         .map(|(pad, _)| Nth(pad))
@@ -858,7 +910,20 @@ impl Plugin for SplitInputPlugin {
         app.init_resource::<Seats>()
             .add_systems(
                 PreUpdate,
-                (route.before(InputSystems), show_devices.after(InputSystems)),
+                (
+                    // Before Bevy reads any device, and after everything that
+                    // says what the devices sent, which is before the whole
+                    // set.
+                    route
+                        .in_set(InputSystems)
+                        .before(keyboard_input_system)
+                        .before(mouse_button_input_system)
+                        .before(accumulate_mouse_motion_system)
+                        .before(accumulate_mouse_scroll_system)
+                        .before(gamepad_connection_system)
+                        .before(gamepad_event_processing_system),
+                    show_devices.after(InputSystems),
+                ),
             )
             .add_systems(Update, vibrate.after(crate::ui_view::Stepped));
     }

@@ -162,6 +162,8 @@ pub fn all() -> Vec<Check> {
     checks.extend(menus::camera_options());
     checks.extend(menus::reticle_options());
     checks.extend(menus::splitscreen_options());
+    checks.extend(menus::assigned_screens());
+    checks.extend(menus::splitscreen_menus_time());
     checks.extend(menus::saber_options());
     checks.extend(menus::option_list_rows());
     checks.extend(menus::feedback_options());

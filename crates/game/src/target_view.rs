@@ -41,6 +41,7 @@ use crate::loot::{Outgoing, Told, words};
 use asset_odyssey::hooks;
 
 use crate::play_view::Aim;
+use crate::player_screens::{OwnCamera, OwnResources, Phase, fresh};
 use crate::scene::{DormantCell, PrimaryScene, RenderCell, SceneModel};
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SceneSwap};
 use crate::ui_view::Ui;
@@ -209,12 +210,12 @@ const AIM_PASSES: usize = 4;
 pub fn camera_turn(
     middle: [f32; 3],
     pivot: Option<Vec3>,
-    cameras: &Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: &OwnCamera,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> Option<Vec2> {
     use collision::trig::atan2_deg;
     use sim::combat::mind::turn;
-    let (place, _) = cameras.single().ok()?;
+    let (place, _) = cameras.get()?;
     let to_game = crate::scene::game_to_bevy().inverse();
     let angles = |d: Vec3| {
         let flat = d.truncate().length();
@@ -976,7 +977,7 @@ pub(crate) fn project(
         ResMut<LookTurn>,
         ResMut<GlowTarget>,
     ),
-    cameras: Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: OwnCamera,
     (primary, made, roots, origin): (
         PrimaryScene,
         Option<Res<crate::made::Made>>,
@@ -989,13 +990,14 @@ pub(crate) fn project(
         Query<&GlobalTransform>,
     ),
     mut ui: ResMut<Ui>,
-    (mut facts, dump_due, presented, own, lock, modes): (
+    (mut facts, dump_due, presented, own, lock, modes, running): (
         ResMut<DumpFacts>,
         Res<DumpDue>,
         Option<Res<PresentedSnapshot>>,
         Option<Res<OwnSeat>>,
         Option<Res<crate::hud_api::ActionLockState>>,
         Option<Res<crate::combat_modes::ActiveModeCapabilities>>,
+        Option<Res<crate::player_screens::Running>>,
     ),
     (mut last, mut arrow_state, actions, mut swap_seen, real, mut fade): (
         Local<Option<ui::vm::TargetPoint>>,
@@ -1037,7 +1039,10 @@ pub(crate) fn project(
     // The Reticle option "Vanilla Reticle Appearance With Non-enemies".
     // While it is off, such a target has a glow round its outline in the
     // reticle's place (`target_glow`).
-    let vanilla_others = ui::draw::vanilla_reticle(&ui.vm.settings);
+    // The glow shows in the first player's view alone, so a further player
+    // always has the reticle.
+    let glows = running.is_none();
+    let vanilla_others = !glows || ui::draw::vanilla_reticle(&ui.vm.settings);
     let dot_others = ui::draw::interact_dot(&ui.vm.settings);
     let style = ui::draw::enemy_reticle_style(&ui.vm.settings);
     let lock_style = ui::draw::lock_reticle_style(&ui.vm.settings);
@@ -1153,7 +1158,7 @@ pub(crate) fn project(
     // Non-enemies" for a target that is not hostile, and the Glow style of
     // "Enemy reticle style" for a foe.
     let vanilla = if target.hostile {
-        style != ui::vm::ReticleStyle::Glow
+        !glows || style != ui::vm::ReticleStyle::Glow
     } else {
         vanilla_others
     };
@@ -1379,10 +1384,10 @@ fn body_middle(
 /// window's edges.
 fn seen_on_screen(
     middle: [f32; 3],
-    cameras: &Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: &OwnCamera,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> bool {
-    let Ok((place, camera)) = cameras.single() else {
+    let Some((place, camera)) = cameras.get() else {
         return true;
     };
     let at = crate::scene::to_bevy_world(Vec3::from_array(middle), origin);
@@ -1516,11 +1521,11 @@ pub struct ArrowState {
 /// was on, so that the arrow does not jump from one side to the other.
 fn offscreen_arrow(
     middle: [f32; 3],
-    cameras: &Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: &OwnCamera,
     state: &mut ArrowState,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> Option<ui::vm::TargetArrow> {
-    let (place, camera) = cameras.single().ok()?;
+    let (place, camera) = cameras.get()?;
     let at = crate::scene::to_bevy_world(Vec3::from_array(middle), origin);
     // In the camera's own frame, which looks down -z.
     let local = place.affine().inverse().transform_point3(at);
@@ -1571,10 +1576,10 @@ fn offscreen_arrow(
 /// behind the camera, or there is no scene camera.
 fn reticle_on_screen(
     (middle, width): ([f32; 3], f32),
-    cameras: &Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: &OwnCamera,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> Option<ui::vm::TargetReticle> {
-    let (place, camera) = cameras.single().ok()?;
+    let (place, camera) = cameras.get()?;
     let at = crate::scene::to_bevy_world(Vec3::from_array(middle), origin);
     if place.affine().inverse().transform_point3(at).z > 0.0 {
         return None;
@@ -1596,11 +1601,11 @@ fn reticle_on_screen(
 fn on_screen(
     targeted: &Targeted,
     drawn: Option<Vec3>,
-    cameras: &Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: &OwnCamera,
     origin: Option<&crate::scene::RenderOrigin>,
 ) -> Option<ui::vm::TargetPoint> {
     let menu = targeted.menu?;
-    let (place, camera) = cameras.single().ok()?;
+    let (place, camera) = cameras.get()?;
     let at = drawn.unwrap_or_else(|| crate::scene::to_bevy_world(Vec3::from_array(menu), origin));
     let ndc = camera.world_to_ndc(place, at)?;
     let seen = place.affine().inverse().transform_point3(at);
@@ -1642,7 +1647,7 @@ struct FloatCheck {
 #[allow(clippy::type_complexity)]
 fn float_check(
     targeted: Res<Targeted>,
-    cameras: Query<(&GlobalTransform, &Camera), crate::lifecycle_view::SceneCamera>,
+    cameras: OwnCamera,
     (primary, made): (PrimaryScene, Option<Res<crate::made::Made>>),
     (models, children, globals): (
         Query<(Entity, &SceneModel), Without<DormantCell>>,
@@ -1925,7 +1930,25 @@ impl Plugin for TargetViewPlugin {
             .init_resource::<ClassicSelection>()
             .init_resource::<ClassicTargetContext>();
         add_drawn_targets(app);
-        app
+        app.own_resource::<Autopilot>(fresh)
+            .own_resource::<Acted>(fresh)
+            .own_resource::<Pinned>(fresh)
+            .own_resource::<LookTurn>(fresh)
+            .own_resource::<ClassicSelection>(fresh)
+            .own_resource::<ClassicTargetContext>(fresh)
+            .own_resource::<GlowTarget>(fresh)
+            .own_resource::<Told>(fresh)
+            .further_systems(Phase::View, |schedule| {
+                schedule.add_systems(
+                    (
+                        target.in_set(TargetViewUpdated),
+                        project.in_set(TargetViewProjected),
+                        transition,
+                    )
+                        .chain()
+                        .before(crate::ui_view::Floated),
+                );
+            })
             // Photo mode takes the wheel that cycles the targets.
             .add_systems(
                 PostUpdate,

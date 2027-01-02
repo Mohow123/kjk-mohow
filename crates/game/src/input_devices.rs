@@ -224,7 +224,10 @@ type MouseInput<'w> = (
 /// sends (`KeyboardInput`) are kept, so text still reaches a text box, and
 /// `ui_input::gather` drops their moves itself.
 pub(crate) fn lock(
-    devices: Option<Res<InputDevices>>,
+    (devices, seats): (
+        Option<Res<InputDevices>>,
+        Option<Res<crate::split_input::Seats>>,
+    ),
     mut reading: ResMut<Reading>,
     mut pads: Query<&mut Gamepad>,
     mut pad_messages: PadMessages,
@@ -235,7 +238,10 @@ pub(crate) fn lock(
         .as_deref()
         .copied()
         .unwrap_or(InputDevices::Automatic);
-    let now = Reading::of(devices, pads.iter().count());
+    let mut now = Reading::of(devices, pads.iter().count());
+    // The keyboard is another player's in a splitscreen game, so the first
+    // player's controller is all they have.
+    now.pads |= seats.is_some_and(|seats| seats.keys() != 0);
     if *reading != now {
         info!(target: "pad", ?devices, keys = now.keys, pads = now.pads, "input devices read");
         *reading = now;

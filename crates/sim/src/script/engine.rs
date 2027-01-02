@@ -6966,10 +6966,13 @@ impl Engine<'_> {
     /// (K1's `k_con_com32` reads `GetPartyMemberByIndex(0)`, its
     /// `k_con_perseasy` and `k_con_repair` read `GetPCSpeaker()`).
     pub(super) fn skilled(&self, id: ObjectId) -> ObjectId {
-        let Some(user) = self.seated_user() else {
+        let talk = &self.state.talk;
+        let began = talk
+            .skills_of
+            .filter(|(at, who)| talk.current == Some(*at) && self.view.seat_of(*who).is_some());
+        let Some(user) = began.map(|(_, who)| who).or_else(|| self.seated_user()) else {
             return id;
         };
-        let talk = &self.state.talk;
         let stands_in = talk.running == Some(id) || self.party().first() == Some(&id);
         if stands_in { user } else { id }
     }

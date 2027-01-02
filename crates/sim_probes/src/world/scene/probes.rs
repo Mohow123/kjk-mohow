@@ -119,6 +119,10 @@ const PROBES: &[Probe] = &[
     ("scene_fights_same_by_rules", scene_fights_same_by_rules),
     ("talk_moves_leader", talk_moves_leader),
     ("lead_handed_back_in_talk", lead_handed_back_in_talk),
+    (
+        "lead_handed_back_on_one_screen",
+        lead_handed_back_on_one_screen,
+    ),
     ("solo_click_holds", solo_click_holds),
     ("coop_private_free", coop_private_free),
     ("private_talk_kotor_blows", private_talk_kotor_blows),
@@ -4656,16 +4660,30 @@ fn talk_moves_leader() -> Found {
 /// script, four seconds later the player's own character stands in the
 /// conversation and the screen is clear.
 fn lead_handed_back_in_talk() -> Found {
+    lead_handed_back(1)
+}
+
+/// The same in a splitscreen game of two players, where the conversation is
+/// the party's from its start.
+fn lead_handed_back_on_one_screen() -> Found {
+    lead_handed_back(2)
+}
+
+fn lead_handed_back(seats: u8) -> Found {
     let mut found = Vec::new();
     for script in ["probe_hand_back", "probe_hand_back_dark"] {
         let talk = crate::script::dialogue_probes::talking(2, script);
         let mut ground = Ground::staged(
-            1,
+            seats,
             Stage {
                 talk,
                 ..Stage::default()
             },
         )?;
+        if seats > 1 {
+            let fills = crate::script::dialogue::OneScreen::Terminals;
+            ground.world.set_one_screen(fills);
+        }
         let host = ground.body(0)?;
         let buddy = ground.befriend(BUDDY)?;
         ground.put(host, [-7.0, -3.0]);

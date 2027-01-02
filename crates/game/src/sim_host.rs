@@ -1544,6 +1544,12 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             mod_inputs,
             view_profile,
         } = setup;
+        // The further players have their controllers from the first frame on,
+        // so that the game does not ask for one.
+        crate::split_views::set_players(1 + others.len());
+        if let Some(mut seats) = app.get_resource_mut::<crate::split_input::Seats>() {
+            seats.set(&with_pads(&others));
+        }
         let tsl = level.module().is_some_and(|m| m.game == "tsl");
         let mut mod_inputs = mod_inputs;
         mod_inputs.merge_combat_modes(level.combat_modes(), tsl);
@@ -3575,6 +3581,13 @@ fn one_screen(others: &[Further]) -> sim::script::dialogue::OneScreen {
     }
 }
 
+/// Which of `others` play with a controller or the keyboard here.
+fn with_pads(others: &[Further]) -> Vec<bool> {
+    (others.iter())
+        .map(|player| matches!(player, Further::Pad))
+        .collect()
+}
+
 /// Whether the screens open in `stack` hold the world. They do in a game
 /// played alone while any screen is open that is not in `LIVE_SCREENS`,
 /// and never in a game that others play too or can join (`Solo::shared`).
@@ -4166,9 +4179,10 @@ fn advance(
     // none hushes it.
     let menu_shown = live
         && matches!(authority.driver, Driver::Player(None))
-        && ui
-            .as_deref()
-            .is_some_and(|ui| menu_holds_world(authority.solo.shared(), &ui.stack));
+        && ui.as_deref().is_some_and(|ui| {
+            crate::split_views::menu_whole(ui)
+                || menu_holds_world(authority.solo.shared(), &ui.stack)
+        });
     let action_waiting = authority.solo.action_waiting();
     let menu_up = menu_shown && !action_waiting;
     let menu_hushed = menu_hush.step(menu_shown, action_waiting);
@@ -4196,9 +4210,7 @@ fn advance(
         && authority.declined.is_empty();
     let held_at = held_tick.0.filter(|_| !authority.solo.hosting());
     // A further player's controller missing holds the world until it is back.
-    let plays: Vec<bool> = (authority.others.iter())
-        .map(|player| matches!(player, Further::Pad))
-        .collect();
+    let plays = with_pads(&authority.others);
     let lost = further.as_deref_mut().filter(|_| live).and_then(|further| {
         further.set(&plays);
         further.lost()
@@ -4635,7 +4647,7 @@ fn advance(
             let command = match player {
                 _ if !live => None,
                 Further::Script(script) => Some(script.command(start_ms)),
-                Further::Pad => (further.as_deref().zip(authority.solo.seat_of(at))).and_then(
+                Further::Pad => (further.as_deref_mut().zip(authority.solo.seat_of(at))).and_then(
                     |(further, seat)| {
                         let world = (&*authority.last, authority.world.level());
                         further.command(at, world, seat)
@@ -5250,7 +5262,9 @@ pub(crate) fn uninstall(world: &mut World) {
             authority.settle();
         }
     }
-    // Every controller is the main menu's again.
+    // Every controller is the main menu's again, and the next game has one
+    // player until it says otherwise.
+    crate::split_views::set_players(1);
     if let Some(mut seats) = world.get_resource_mut::<crate::split_input::Seats>() {
         seats.set(&[]);
     }

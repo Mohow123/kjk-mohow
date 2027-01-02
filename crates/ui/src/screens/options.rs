@@ -1775,13 +1775,18 @@ const INTERFACE: [Line; 7] = [
 /// The setting that puts two players' halves side by side (`true`) in place
 /// of one above the other (`game::split_views`).
 pub const SPLIT_SIDE_BY_SIDE: &str = "display.split_side_by_side";
-/// The setting that gives the first player the bottom or the right half
-/// (`true`) in place of the top or the left one.
-pub const SPLIT_SWAPPED: &str = "display.split_swapped";
+
+/// The setting that gives three players a quarter each (`true`), in place of
+/// the top half for one of them and a quarter for each of the others.
+pub const SPLIT_THREE_EQUAL: &str = "display.split_three_equal";
+
+/// The setting that gives an open menu the whole window in a splitscreen
+/// game, which then waits for it.
+pub const SPLIT_MENUS_WHOLE: &str = "display.split_menus_whole";
 
 /// The Splitscreen Settings page's rows. Everybody on this computer plays by
 /// them, so none of them is one player's own.
-const SPLITSCREEN: [Line; 3] = [
+const SPLITSCREEN: [Line; 5] = [
     stepped_with_arrows(
         strings::SPLIT_LAYOUT,
         strings::SPLIT_LAYOUT_HELP,
@@ -1792,13 +1797,23 @@ const SPLITSCREEN: [Line; 3] = [
         ]),
     ),
     stepped_with_arrows(
-        strings::SPLIT_SWAP,
-        strings::SPLIT_SWAP_HELP,
-        SPLIT_SWAPPED,
+        strings::SPLIT_THREE,
+        strings::SPLIT_THREE_HELP,
+        SPLIT_THREE_EQUAL,
         Values::Named(&[
-            ("false", strings::SPLIT_FIRST),
-            ("true", strings::SPLIT_SECOND),
+            ("false", strings::SPLIT_THREE_WIDE),
+            ("true", strings::SPLIT_THREE_SAME),
         ]),
+    ),
+    ticked_by(
+        SPLIT_MENUS_WHOLE,
+        strings::SPLIT_MENUS,
+        strings::SPLIT_MENUS_HELP,
+    ),
+    opens(
+        strings::PLACES,
+        strings::PLACES_HELP,
+        crate::screens::places::NAME,
     ),
     opens(
         strings::DEVICES,

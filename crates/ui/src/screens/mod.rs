@@ -41,6 +41,7 @@ pub mod pages;
 pub mod party;
 pub mod pazaak;
 pub mod photo;
+pub mod places;
 pub mod report;
 pub mod save_groups;
 pub mod save_load;
@@ -276,6 +277,7 @@ pub const SCREENS: &[Registered] = &[
     page("options_reticle"),
     page("options_health_fx"),
     page("options_splitscreen"),
+    screen(places::NAME, |_| boxed(places::Places::default())).stands_in(places::stand_in),
     screen(devices::NAME, |_| boxed(devices::Devices::default())).stands_in(devices::stand_in),
     page(crate::feedback::PAGE),
 ];

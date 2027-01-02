@@ -363,7 +363,7 @@ fn bar_view(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_bar(
+pub(crate) fn show_bar(
     presented: Option<Res<PresentedSnapshot>>,
     own: Option<Res<OwnSeat>>,
     swap: Option<Res<SceneSwap>>,

@@ -666,6 +666,12 @@ pub struct CombatModesPlugin;
 
 impl Plugin for CombatModesPlugin {
     fn build(&self, app: &mut App) {
+        use crate::player_screens::{OwnResources, Phase};
+        // The modes are the same for every player here, and each one's
+        // interface reads them from its own data.
+        app.further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems(publish_modes.before(crate::hud::HudShown));
+        });
         app.init_resource::<CombatModeIds>()
             .init_resource::<ActiveCombatModes>()
             .init_resource::<ActiveModeCapabilities>()

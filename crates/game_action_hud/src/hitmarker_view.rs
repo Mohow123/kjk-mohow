@@ -27,7 +27,7 @@ impl Plugin for HitmarkerViewPlugin {
 }
 
 /// The mark showing, from the presented snapshot's fighters' new events.
-fn show(
+pub(crate) fn show(
     presented: Res<PresentedSnapshot>,
     (swap, seat): (Option<Res<SceneSwap>>, Option<Res<OwnSeat>>),
     mut ui: ResMut<Ui>,

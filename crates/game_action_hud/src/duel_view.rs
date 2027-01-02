@@ -27,7 +27,7 @@ use game_render::shell::{
 };
 use kjk_game::hud_api::{
     ActionDuelBar, ActiveModeCapabilities, Body, BodyHeads, BodyHeights, BodyRoots, DuelOptions,
-    HEAD_M, HudShown, OwnSeat, PlayViewDrawn, PresentedSnapshot, RenderOrigin, SWAY, SceneCamera,
+    HEAD_M, HudShown, OwnCamera, OwnSeat, PlayViewDrawn, PresentedSnapshot, RenderOrigin, SWAY,
     SceneSwap, Targeted, Ui, UiFloated, bodies_and_blows, body_sheet, gauges, hostility,
     hud_installed, me as own_me, sheet as cast_sheet, to_bevy_world, weapon as cast_weapon,
 };
@@ -160,7 +160,7 @@ impl Plugin for DuelViewPlugin {
 }
 
 /// Computes the player's own Advanced-rules Stamina bar for `hud::show`.
-fn own_bar(
+pub(crate) fn own_bar(
     presented: Res<PresentedSnapshot>,
     (own, swap): (Option<Res<OwnSeat>>, Option<Res<SceneSwap>>),
     real: Res<Time<Real>>,
@@ -411,7 +411,7 @@ fn on_screen(at: Vec3, (place, camera): (&GlobalTransform, &Camera)) -> Option<[
 /// a Stamina bar over its head, with the option on in a duel mode (suppressed
 /// when a Classic KOTOR HUD or combat mode is active).
 #[allow(clippy::too_many_arguments)]
-fn overhead(
+pub(crate) fn overhead(
     presented: Res<PresentedSnapshot>,
     options: Res<DuelOptions>,
     combat_modes: Option<Res<ActiveModeCapabilities>>,
@@ -424,7 +424,7 @@ fn overhead(
     ),
     (mut followed, mut seen_session): (Local<BTreeMap<SimId, f32>>, Local<u64>),
     places: Query<&GlobalTransform>,
-    cameras: Query<(&GlobalTransform, &Camera), SceneCamera>,
+    cameras: OwnCamera,
     (real, time): (Res<Time<Real>>, Res<Time>),
     mut ui: ResMut<Ui>,
 ) {
@@ -438,10 +438,10 @@ fn overhead(
     let classic_mode = combat_modes.as_deref().is_some_and(|modes| {
         modes.has(sim::hooks::ModeCaps::KOTOR_HUD) || modes.has(sim::hooks::ModeCaps::COMBAT_ACTION)
     });
-    let (true, Some(swap), Ok(camera)) = (
+    let (true, Some(swap), Some(camera)) = (
         !classic_mode && options.bars && rules.block_points(),
         swap.as_ref(),
-        cameras.single(),
+        cameras.get(),
     ) else {
         ui.vm.overhead.clear();
         return;

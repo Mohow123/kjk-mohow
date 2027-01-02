@@ -49,9 +49,12 @@ use ui::vm::ViewModel;
 use console::UiRequests;
 
 use crate::lifecycle_view::OverlayCamera;
+use crate::player_screens::{OwnResources, Phase, fresh};
 use crate::ui_composite::{UiComposite, UiCompositePlugin};
 use crate::ui_input::{Held, gather};
 use crate::ui_material::{UiMaterial, UiMaterialPlugin, UiParams};
+
+mod further;
 
 /// The screens' render layer: nothing else is on it.
 pub const LAYER: usize = 9;
@@ -742,6 +745,8 @@ pub(crate) fn return_to_menu(world: &mut World, notice: Option<String>) {
 #[derive(Resource, Default)]
 pub(crate) struct Drawn {
     camera: Option<Entity>,
+    /// The render layer of the runs.
+    layer: usize,
     /// The screens' camera, its target image, and the transition snapshot image.
     screens: Option<(Entity, Handle<Image>, Handle<Image>)>,
     runs: Vec<Shown>,
@@ -970,6 +975,22 @@ impl<H: crate::model_spawn::RenderHub> Plugin for UiViewPlugin<H> {
         .init_resource::<UiOpen>()
         .add_message::<MenuKeyPressed>()
         .init_resource::<Drawn>()
+        .own_resource::<Drawn>(fresh)
+        .further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems(
+                (further::own_settings, crate::pad::pad_names)
+                    .run_if(resource_exists::<Ui>)
+                    .before(crate::hud::HudShown),
+            );
+        })
+        .further_systems(Phase::View, |schedule| {
+            schedule.add_systems(
+                (further::make, further::compose, draw, rest_screens)
+                    .chain()
+                    .run_if(resource_exists::<Ui>)
+                    .in_set(Floated),
+            );
+        })
         .init_resource::<CampaignSwitch>();
         if let Some(pending) = pending {
             app.insert_resource(PendingScreens(std::sync::Mutex::new(Some(pending))));
@@ -2818,7 +2839,7 @@ fn rest_scene(
             Without<crate::pipelines::MenuPrewarmCamera>,
         ),
     >,
-    mut composites: Query<&mut crate::ui_composite::UiComposite>,
+    mut composites: crate::player_screens::OwnComposites,
     measuring: Option<Res<crate::graphics_guard::Measuring>>,
     mut rest: Local<WorldRest>,
 ) {
@@ -2894,7 +2915,7 @@ fn rest_scene(
             camera.is_active = active;
         }
     }
-    for mut composite in &mut composites {
+    for mut composite in composites.iter_mut() {
         if composite.keep_world != keep
             || composite.show_still != still
             || composite.docked != docked
@@ -3079,6 +3100,42 @@ pub(crate) fn screens_image(image: UVec2, pixels: UVec2) -> Option<UVec2> {
     (!minimized(pixels) && image != pixels).then_some(pixels)
 }
 
+/// The camera that draws the screens on `layer` into an image, that image,
+/// and the one that keeps the screens before a transition. Both images get
+/// their size when the screens are first drawn.
+fn screens_camera(
+    commands: &mut Commands,
+    images: &mut Assets<Image>,
+    layer: usize,
+) -> (Entity, Handle<Image>, Handle<Image>) {
+    let mut target_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8Unorm, None);
+    target_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    let image = images.add(target_image);
+    let mut prev_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8Unorm, None);
+    prev_image.texture_descriptor.usage |= TextureUsages::COPY_DST;
+    let previous = images.add(prev_image);
+    let screens = commands
+        .spawn((
+            Camera3d::default(),
+            Camera {
+                order: 12,
+                clear_color: ClearColorConfig::Custom(Color::NONE),
+                ..default()
+            },
+            RenderTarget::Image(image.clone().into()),
+            Msaa::Off,
+            Projection::Orthographic(OrthographicProjection::default_3d()),
+            Tonemapping::None,
+            DebandDither::Disabled,
+            Transform::from_xyz(0.0, 0.0, 100.0),
+            RenderLayers::layer(layer),
+            OverlayCamera,
+            ScreensCamera,
+        ))
+        .id();
+    (screens, image, previous)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
@@ -3089,7 +3146,7 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     mut scenes: ResMut<crate::gui_scene::GuiScenes>,
     scene: Query<Option<&RenderTarget>, (With<Camera>, Without<OverlayCamera>)>,
-    own: Query<&Camera, With<UiCamera>>,
+    cameras: Query<&Camera>,
     mut projections: Query<&mut Projection, With<ScreensCamera>>,
     mut visibility: Query<&mut Visibility>,
     mut facts: ResMut<console::DumpFacts>,
@@ -3110,31 +3167,7 @@ fn draw(
         let Some(target) = scene.iter().next() else {
             return;
         };
-        let mut target_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8Unorm, None);
-        target_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-        let image = images.add(target_image);
-        let mut prev_image = Image::new_target_texture(1, 1, TextureFormat::Rgba8Unorm, None);
-        prev_image.texture_descriptor.usage |= TextureUsages::COPY_DST;
-        let previous = images.add(prev_image);
-        let screens = commands
-            .spawn((
-                Camera3d::default(),
-                Camera {
-                    order: 12,
-                    clear_color: ClearColorConfig::Custom(Color::NONE),
-                    ..default()
-                },
-                RenderTarget::Image(image.clone().into()),
-                Msaa::Off,
-                Projection::Orthographic(OrthographicProjection::default_3d()),
-                Tonemapping::None,
-                DebandDither::Disabled,
-                Transform::from_xyz(0.0, 0.0, 100.0),
-                RenderLayers::layer(LAYER),
-                OverlayCamera,
-                ScreensCamera,
-            ))
-            .id();
+        let (screens, image, previous) = screens_camera(&mut commands, &mut images, LAYER);
         // It draws the HUD too, under the screens (`hud`): the HUD's view,
         // its layers given it while there is one.
         let mut camera = commands.spawn((
@@ -3145,18 +3178,20 @@ fn draw(
             RenderLayers::none(),
             OverlayCamera,
             UiCamera,
-            crate::split_views::PlayerScreen,
+            crate::split_views::PlayerScreen(0),
             UiComposite::new(image.clone(), previous.clone()),
         ));
         if let Some(target) = target {
             camera.insert(target.clone());
         }
         drawn.camera = Some(camera.id());
+        drawn.layer = LAYER;
         drawn.screens = Some((screens, image, previous));
         drawn.fresh = REDRAWN;
         return;
     }
-    let Some((size, pixels)) = own.iter().next().and_then(|camera| {
+    let camera = (drawn.camera).and_then(|camera| cameras.get(camera).ok());
+    let Some((size, pixels)) = camera.and_then(|camera| {
         Some((
             camera.logical_viewport_size()?,
             camera.physical_viewport_size()?,
@@ -3214,6 +3249,7 @@ fn draw(
     if !minimized(pixels) && drawn.remake(&ui.layers, size) {
         drawn.fresh = REDRAWN;
         if let Some(assets) = &ui.assets {
+            let layer = drawn.layer;
             drawn.paint_runs(
                 &mut commands,
                 &ui.layers,
@@ -3221,7 +3257,7 @@ fn draw(
                 (&mut *meshes, &mut *materials, &mut *images),
                 Some(&mut *scenes),
                 &mut visibility,
-                LAYER,
+                layer,
             );
         }
     }

@@ -40,6 +40,7 @@ pub fn probes() -> sim::probe::Checks {
     vec![
         ("split_screens_apart", apart()),
         ("split_screens_one_player", one_player()),
+        ("split_screens_own_camera", own_camera()),
     ]
 }
 
@@ -126,5 +127,38 @@ fn one_player() -> Result<String, String> {
     check(
         alone == 0 && played == Some(2) && gone && anew == Some(2),
         format!("alone {alone}, then {played:?} runs, gone {gone}, again {anew:?}"),
+    )
+}
+
+/// The same system finds the first player's camera in the scene, and each
+/// further player's in the copy that draws their view. A player without a
+/// view has none.
+fn own_camera() -> Result<String, String> {
+    #[derive(Resource, Default)]
+    struct Found(Vec<Option<f32>>);
+    fn look(camera: OwnCamera, mut found: ResMut<Found>) {
+        found
+            .0
+            .push(camera.get().map(|(place, _)| place.translation().x));
+    }
+    let mut app = game(2);
+    app.init_resource::<Found>()
+        .further_systems(Phase::View, |schedule| {
+            schedule.add_systems(look);
+        })
+        .add_systems(
+            PostUpdate,
+            (look, |world: &mut World| run(world, Phase::View)).chain(),
+        );
+    let at = |x: f32| GlobalTransform::from_translation(Vec3::X * x);
+    app.world_mut()
+        .spawn((Camera3d::default(), Camera::default(), at(1.0)));
+    app.world_mut()
+        .spawn((SplitView(1), Camera::default(), at(2.0)));
+    app.update();
+    let found = &app.world().resource::<Found>().0;
+    check(
+        *found == [Some(1.0), Some(2.0), None],
+        format!("the three players look from {found:?}"),
     )
 }

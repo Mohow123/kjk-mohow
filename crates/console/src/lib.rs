@@ -78,6 +78,11 @@ impl Default for DumpFacts {
 }
 
 impl DumpFacts {
+    /// Facts that no dump is written from.
+    pub fn unread() -> DumpFacts {
+        DumpFacts(BTreeMap::new(), false)
+    }
+
     /// Whether a dump may be written before these facts are next published:
     /// a fact a system writes every frame is built only then.
     pub fn wanted(&self) -> bool {

@@ -148,7 +148,7 @@ fn fade<M: ViewMaterial>(
                 OverlayCamera,
                 // The window is whole while a fade shows, and the fade
                 // covers it (`split_views::join`).
-                crate::split_views::PlayerScreen,
+                crate::split_views::PlayerScreen(0),
                 FadeCamera,
             ))
             .id();

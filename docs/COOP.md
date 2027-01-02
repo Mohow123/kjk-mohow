@@ -96,11 +96,15 @@ the first.
 
 Each player has a view of the world in their own part of the window
 (`game::split_views`, `game::play_view::further`). Two players are one above
-the other, or side by side with the setting `display.split_side_by_side`. The
-world is simulated once and its characters are posed once for all the views.
+the other, or side by side with the setting `display.split_side_by_side`.
+Three have the top half and the two quarters below it. With the setting
+`display.split_three_equal` they have a quarter each, and the third quarter is
+at the bottom in the middle. Four players have a quarter each. The world is simulated once and its characters are posed once for all the views.
 A conversation, a movie, a script's fade, photo mode and a loading screen use
-the whole window. The HUD and the menus of the first player are in the first
-player's part. The other players have no HUD and no menus yet.
+the whole window. Each player's HUD is in their own part, and so are the first
+player's menus. With the setting `display.split_menus_whole`, an open menu
+fills the whole window and holds the game. The other players have no menus
+yet.
 
 Each player has personal settings (`settings::personal`): the bindings and how
 the controls feel, the camera, aim assist, the reticles, the HUD, and the
@@ -114,8 +118,8 @@ chooses first or third person for their own view.
 and the first plays with the keyboard and the mouse. With two, each player has
 one. The first player's game does not see the other player's controller at
 all, so no menu, conversation or action of one player can hear the other. The
-settings can give each controller, and the keyboard with the mouse, to any
-player (`split_input::give`). The keyboard stays with the first player while
+Assign Controllers page can give each controller, and the keyboard with the
+mouse, to any player (`split_input`). The keyboard stays with the first player while
 that player has no controller, so that the menus can always be used. A player
 whose controller is unplugged gets it back when it is connected again. The game
 waits until then.

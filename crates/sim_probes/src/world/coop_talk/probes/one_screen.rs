@@ -6,7 +6,8 @@
 //!   its guest alone answers, skips and leaves, and nobody's reply is marked;
 //! - the host's player taking it over before a story reply is offered, its
 //!   character brought beside the guest's when far off, and left where it is
-//!   when near;
+//!   when near, and the scripts going on with the skills of the guest's
+//!   character;
 //! - a computer's screen in its user's own part, or filling the screen;
 //! - one conversation at a time on the screen;
 //! - a guest who dropped leaving the conversation to the host's player;
@@ -90,6 +91,7 @@ fn takeover() -> Result<Result<String, String>, String> {
     for from in [HOST_FAR, HOST_ASIDE] {
         let mut run = on_one_screen(OneScreen::Terminals)?;
         let (host, guest) = (run.body(0)?, run.body(1)?);
+        let skills = ranks(&mut run, host, guest)?;
         run.put(guest, TALK_FROM);
         run.put(host, from);
         let id = run.start(1, TALKER, "probe_talk")?;
@@ -105,6 +107,13 @@ fn takeover() -> Result<Result<String, String>, String> {
             (Some(a), Some(b)) => apart(a, b),
             _ => f32::MAX,
         };
+        // "Again." runs the line's script once more, for the host's player
+        // now. It still goes by the skills of the guest's character.
+        run.forget_tokens();
+        run.answers(&[(0, Pick::Reply(AGAIN))]);
+        let read = run.last.talk.tokens.get(&SPEAKER_SKILL_TOKEN).cloned();
+        let own_skill = read.is_some() && skills[0] != skills[1] && read == skills[1];
+        run.replies_up();
         // The guest's pick does nothing now, and the host's runs.
         run.answers(&[(1, Pick::Reply(GOODBYE))]);
         let guest_out = state(&run, id).is_some();
@@ -120,13 +129,15 @@ fn takeover() -> Result<Result<String, String>, String> {
             && moved < 0.1
             && guest_out
             && host_ends
-            && near;
+            && near
+            && own_skill;
         found.push((
             ok,
             format!(
                 "the host's character {apart_before:.1} m off, then {apart_after:.1} m; taken \
                  over {taken:?}, a request {asking:?}, the guest moved {moved:.2} m, its pick \
-                 refused {guest_out}, the host's ended it {host_ends}"
+                 refused {guest_out}, the host's ended it {host_ends}; skills \
+                 {skills:?}, its script read {read:?}"
             ),
         ));
     }

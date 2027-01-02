@@ -1967,13 +1967,9 @@ fn marks(run: &mut Run) -> Result<Vec<Case>, String> {
     ])
 }
 
-/// P8: the guest's companion uses the one who talks.
-/// - The conversation's player is the host's character, so
-///   `GetPCSpeaker` is a PC, and the companion is the one who asked.
-/// - The guest's answer ends it.
-fn guest_click(run: &mut Run) -> Result<Vec<Case>, String> {
-    run.forget_tokens();
-    let (host, buddy) = (run.body(0)?, run.body(1)?);
+/// The Computer Use of the host's character and of the guest's, `buddy`,
+/// which differ from now on, as `GetSkillRank` reads them.
+fn ranks(run: &mut Run, host: SimId, buddy: SimId) -> Result<[Option<String>; 2], String> {
     // Both on the host's sheet, the companion's own from now, each with its
     // Computer Use.
     run.rebuilt(|snapshot| {
@@ -1998,7 +1994,17 @@ fn guest_click(run: &mut Run) -> Result<Vec<Case>, String> {
             rank.to_string()
         })
     };
-    let (host_rank, guest_rank) = (rank(host), rank(buddy));
+    Ok([rank(host), rank(buddy)])
+}
+
+/// P8: the guest's companion uses the one who talks.
+/// - The conversation's player is the host's character, so
+///   `GetPCSpeaker` is a PC, and the companion is the one who asked.
+/// - The guest's answer ends it.
+fn guest_click(run: &mut Run) -> Result<Vec<Case>, String> {
+    run.forget_tokens();
+    let (host, buddy) = (run.body(0)?, run.body(1)?);
+    let [host_rank, guest_rank] = ranks(run, host, buddy)?;
     run.put(host, HOST_ASIDE);
     run.click(1, TALK_FROM, 0.0)?;
     let talk = run.talk().cloned();

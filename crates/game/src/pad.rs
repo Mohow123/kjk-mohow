@@ -2126,7 +2126,7 @@ pub(crate) fn aimed_turn(turn: Vec2, raised: f32, ads: f32, zoom: f32) -> Vec2 {
 /// The pad's buttons as the key mapping names them (`South` as `A`,
 /// `Cross`), for the pad played with last (an Xbox pad's until one plays),
 /// and whether a pad is what plays (the key mapping opens on its tab).
-fn pad_names(
+pub(crate) fn pad_names(
     actions: Res<Actions>,
     ui: Option<ResMut<crate::ui_view::Ui>>,
     mut named: Local<Option<(PadKind, bool)>>,

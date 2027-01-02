@@ -1166,9 +1166,9 @@ impl<'a> Painter<'a> {
         let (tw, th) = self.textures.size(id);
         let (du, dv) = (0.5 / tw.max(1) as f32, 0.5 / th.max(1) as f32);
         let pitch = font.line_height().max(1.0);
-        let mut lines = wrap(&font, bytes, w);
+        let lines = wrapped(&font, bytes, w);
         let fit = ((h / pitch).floor() as usize).max(1);
-        lines.truncate(fit);
+        let lines = &lines[..lines.len().min(fit)];
         let n = lines.len() as f32;
         let top = match alignment & align::DOWN {
             align::MIDDLE => t + h / 2.0 - n * pitch / 2.0,
@@ -1180,6 +1180,7 @@ impl<'a> Painter<'a> {
         // text at the display's own resolution.
         let grain = self.textures.sizing().pixel;
         let snap = |at: f32| (at / grain).round() * grain;
+        out.quads.reserve(lines.iter().map(Vec::len).sum());
         for (row, line) in lines.iter().enumerate() {
             let width = font.measure(line);
             let mut x = snap(match alignment & align::ACROSS {
@@ -2366,7 +2367,7 @@ pub fn row_height(
         .border
         .as_ref()
         .map_or(rect, |border| inner(rect, dimension(&*textures, border)));
-    let lines = wrap(&font, text, width).len();
+    let lines = wrapped(&font, text, width).len();
     let frame = rect[3] - inner_height;
     height.max((lines as f32 * font.line_height() + frame).ceil() as i32)
 }
@@ -2453,43 +2454,107 @@ pub fn cut_words(font: &asset_odyssey::font::Font, bytes: &[u8], width: f32) -> 
     lines.join(&b'\n')
 }
 
+/// How many bytes a text must have for its lines to be kept (`wrapped`). A
+/// shorter one is wrapped again as quickly as it is found.
+const KEPT_BYTES: usize = 48;
+
+/// How many texts' lines are kept.
+const KEPT_TEXTS: usize = 32;
+
+/// A text as it was wrapped (`wrapped`).
+struct Wrapped {
+    /// Kept with the lines, so that no other font is ever at its address.
+    font: Arc<Font>,
+    width: u32,
+    text: Vec<u8>,
+    lines: std::rc::Rc<Vec<Vec<u8>>>,
+}
+
+thread_local! {
+    /// The long texts wrapped last, the latest at the end.
+    static WRAPPED: std::cell::RefCell<Vec<Wrapped>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines of `bytes` in a box of `width` (`wrap`). One frame asks for the
+/// lines of a description several times, for the height of its row, its
+/// scroll bar and its letters, and the next frame asks again. The lines of a
+/// long text are therefore kept until other texts take their place.
+fn wrapped(font: &Arc<Font>, bytes: &[u8], width: f32) -> std::rc::Rc<Vec<Vec<u8>>> {
+    if bytes.len() < KEPT_BYTES {
+        return std::rc::Rc::new(wrap(font, bytes, width));
+    }
+    WRAPPED.with_borrow_mut(|kept| {
+        let found = kept.iter().rposition(|one| {
+            one.width == width.to_bits() && Arc::ptr_eq(&one.font, font) && one.text == bytes
+        });
+        if let Some(at) = found {
+            kept[at..].rotate_left(1);
+        } else {
+            if kept.len() == KEPT_TEXTS {
+                kept.remove(0);
+            }
+            kept.push(Wrapped {
+                font: font.clone(),
+                width: width.to_bits(),
+                text: bytes.to_vec(),
+                lines: std::rc::Rc::new(wrap(font, bytes, width)),
+            });
+        }
+        kept[kept.len() - 1].lines.clone()
+    })
+}
+
 /// `bytes` broken into lines no wider than `width`: on new lines, on
 /// spaces between words, and inside a word too long for a line.
 pub fn wrap(font: &asset_odyssey::font::Font, bytes: &[u8], width: f32) -> Vec<Vec<u8>> {
     let mut lines = Vec::new();
+    let after = |from: f32, added: &[u8]| {
+        (added.iter()).fold(from, |across, &byte| across + font.advance(byte))
+    };
     for paragraph in bytes.split(|&byte| byte == b'\n') {
         let mut line: Vec<u8> = Vec::new();
+        // How wide `line` is. It grows with the line, so that a long text
+        // is measured once and not again for each word.
+        let mut across = 0.0;
         for word in paragraph.split(|&byte| byte == b' ') {
             let joined = if line.is_empty() {
                 font.measure(word)
             } else {
-                font.measure(&line) + font.advance(b' ') + font.measure(word)
+                across + font.advance(b' ') + font.measure(word)
             };
             if joined <= width {
                 if !line.is_empty() {
                     line.push(b' ');
+                    across = after(across, b" ");
                 }
                 line.extend_from_slice(word);
+                across = after(across, word);
                 continue;
             }
             if !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
+                across = 0.0;
             }
             for piece in word.split_inclusive(|&byte| byte == b'-') {
-                if font.measure(&line) + font.measure(piece) <= width {
+                let wide = font.measure(piece);
+                if across + wide <= width {
                     line.extend_from_slice(piece);
+                    across = after(across, piece);
                     continue;
                 }
-                if !line.is_empty() && font.measure(piece) <= width {
+                if !line.is_empty() && wide <= width {
                     lines.push(std::mem::take(&mut line));
                     line.extend_from_slice(piece);
+                    across = after(0.0, piece);
                     continue;
                 }
                 for &byte in piece {
-                    if !line.is_empty() && font.measure(&line) + font.advance(byte) > width {
+                    if !line.is_empty() && across + font.advance(byte) > width {
                         lines.push(std::mem::take(&mut line));
+                        across = 0.0;
                     }
                     line.push(byte);
+                    across = after(across, &[byte]);
                 }
             }
         }
