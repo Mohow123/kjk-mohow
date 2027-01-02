@@ -7,7 +7,7 @@ use super::paint::{Fake, button};
 use super::{Check, check, expect};
 use crate::draw::{DrawList, TextureId, Textures};
 use crate::paint::{Painter, Palette};
-use crate::screens::wheel::{ARC_ENTRY, Ring, draw};
+use crate::screens::wheel::{ARC_ENTRY, ENTRY, Ring, draw, unit};
 use crate::skin::Source;
 use crate::vm::{WheelEntry, WheelView};
 
@@ -201,7 +201,7 @@ pub(super) fn all() -> Vec<Check> {
         )
         .map(|()| "stick pointer follows the selected arc item".into()),
     );
-    vec![stick, grey_check, check(
+    vec![fits_its_part(), hud_fits_beside(), stick, grey_check, check(
         "power_wheel_drawn",
         expect(
             &format!(
@@ -213,4 +213,68 @@ pub(super) fn all() -> Vec<Check> {
             "the highlighted entry 1.2 times as large, 5 arc items beyond the ring, the pointer's dot where the player points, the empty wheel its label and the dot, with no key".into()
         }),
     )]
+}
+
+/// In splitscreen the wheel stays inside its player's part of the window and
+/// uses the room there. The windows are 4:3, 16:10, 16:9, 21:9 and 32:9, in
+/// halves one above the other, halves side by side and quarters. The wheels
+/// have 8 entries and the most the ring shows.
+fn fits_its_part() -> Check {
+    let mut wrong = Vec::new();
+    let mut sizes = Vec::new();
+    for shape in [4.0 / 3.0, 1.6, 16.0 / 9.0, 64.0 / 27.0, 32.0 / 9.0] {
+        for (across, down) in [(1.0, 2.0), (2.0, 1.0), (2.0, 2.0)] {
+            let whole = (1080.0 * shape, 1080.0);
+            let part = (whole.0 / across, whole.1 / down);
+            for count in [8, 28] {
+                let ring = Ring::new(&vec![0; count]);
+                let h = unit(part, &ring, Some(down));
+                let reach = 2.0 * h * (ring.arc() + ARC_ENTRY.max(ENTRY) / 2.0);
+                let room = part.0.min(part.1);
+                // As large as the part allows, or as large as for one player.
+                let fills = reach > 0.85 * room || h == whole.1;
+                if reach > room || h > whole.1 || !fills {
+                    wrong.push((part, count, reach));
+                }
+                sizes.push((reach / room * 100.0).round());
+            }
+        }
+    }
+    let alone = unit((1920.0, 1080.0), &Ring::new(&[0; 8]), None);
+    let told = format!(
+        "the part's shorter side taken, in percent: {sizes:?}; wrong {wrong:?};          for one player {alone}"
+    );
+    check(
+        "power_wheel_fits_splitscreen",
+        expect(&told, wrong.is_empty() && alone == 1080.0).map(|()| told.clone()),
+    )
+}
+
+/// Side by side, a player's part is narrower than any screen KOTOR was made
+/// for. The HUD's layout still has the 800 pixels across it that its
+/// narrowest layout needs. Every window of 5:4 or wider is scaled by its
+/// height alone, as before.
+fn hud_fits_beside() -> Check {
+    use crate::draw::{UI_HEIGHT, scale};
+    let parts = [
+        (640.0, 800.0),
+        (960.0, 1080.0),
+        (1280.0, 1440.0),
+        (1920.0, 2160.0),
+    ];
+    let across = parts.map(|part| (part.0 / scale(part)).round());
+    let windows = [
+        (640.0, 480.0),
+        (1280.0, 1024.0),
+        (1920.0, 540.0),
+        (1920.0, 1080.0),
+    ];
+    let scales = windows.map(scale);
+    let before = windows.map(|window| (window.1 / UI_HEIGHT).max(1.0));
+    let told = format!("layout pixels across {parts:?}: {across:?}; {windows:?} scaled {scales:?}");
+    let fits = across.iter().all(|across| *across >= 800.0);
+    check(
+        "hud_fits_splitscreen",
+        expect(&told, fits && scales == before).map(|()| told.clone()),
+    )
 }

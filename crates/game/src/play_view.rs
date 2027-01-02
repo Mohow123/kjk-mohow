@@ -70,6 +70,8 @@ use crate::sound::Cues;
 use crate::weapon_sounds::WeaponSounds;
 use crate::weapons::{Owner, Props};
 
+pub(crate) mod further;
+
 /// The longest step the view takes catching up (a 60 Hz frame).
 const STEP_MS: f64 = 1000.0 / 60.0;
 /// JA's `cg_fov` 80 across a 4:3 screen, as a vertical field of view.
@@ -873,6 +875,8 @@ pub struct View {
     /// The module's creatures gone from the world, their bodies hidden, and
     /// those bodies' roots.
     departed: BTreeMap<u32, Option<Entity>>,
+    /// The cameras of the further players on this machine (`further`).
+    further: Vec<further::Eye>,
     /// What the hidden scenes that the player left keep.
     elsewhere: Left<InScene>,
     /// Stance picks already sent per body (`stance_picks`).
@@ -1239,6 +1243,7 @@ pub fn install(app: &mut World, setup: PlayViewSetup) {
             stunts_heard: StuntsHeard::default(),
             staged: None,
             departed: BTreeMap::new(),
+            further: Vec::new(),
             elsewhere: Left::default(),
             stance_sent: std::collections::BTreeMap::new(),
             dialog_shot: std::sync::Mutex::default(),
@@ -1272,6 +1277,8 @@ pub fn install(app: &mut World, setup: PlayViewSetup) {
 /// returning to the main menu in-process.
 pub(crate) fn uninstall(world: &mut World) {
     world.remove_resource::<View>();
+    world.remove_resource::<further::FurtherSeats>();
+    world.remove_resource::<further::FurtherShots>();
     world.remove_resource::<Hitboxes>();
     world.remove_resource::<crate::armory::Armory>();
     world.remove_resource::<crate::made::Made>();
@@ -2784,11 +2791,13 @@ fn draw(
         Option<Res<crate::bolt_hits::BoltHits>>,
     ),
     (mut rearms, mut retired, mut fire, mut made, mut wardrobe, mut fading): Handovers,
-    (swap, mut request, primary, origin): (
+    (swap, mut request, primary, origin, further, settings): (
         Res<SceneSwap>,
         ResMut<CameraRequest>,
         PrimaryScene,
         Option<Res<crate::scene::RenderOrigin>>,
+        Option<Res<further::FurtherSeats>>,
+        Option<Res<crate::settings::Settings>>,
     ),
     (time, (screen, clash), kotor): Pace,
     mut view: ResMut<View>,
@@ -2957,6 +2966,14 @@ fn draw(
             }
             view.history.push(snapshot.clone());
         }
+    }
+    if let (Some(seats), Some(newest)) = (further.as_deref(), view.history.last().cloned()) {
+        // Read again when they change, and for a player who just came.
+        let came = view.further.len() != seats.0.len();
+        let settings = (settings.as_ref())
+            .filter(|settings| came || settings.is_changed())
+            .map(|settings| &**settings);
+        view.seat_further(seats, settings, &newest);
     }
     let Some(newest) = view.history.last() else {
         return;
@@ -3136,12 +3153,20 @@ fn draw(
         view.me,
         origin.as_deref(),
     );
+    for eye in view.further_eyes() {
+        for id in view.cast.around(&view.history, target, eye) {
+            if !view.close.contains(&id) {
+                view.close.push(id);
+            }
+        }
+    }
     let shown_ms = view.render_ms;
     while view.render_ms + 1e-6 < target {
         let next = (view.render_ms + STEP_MS).min(target);
         let frame = (next - view.render_ms) as f32;
         view.render_ms = next;
         view.advance_remote(next, frame);
+        view.advance_further(next, frame);
     }
     let own_target = view.own.target_ms;
     while view.own.active && view.own.started && view.own.render_ms + 1e-6 < own_target {
@@ -3219,22 +3244,16 @@ fn draw(
         view.first.show(&mut commands);
         None
     };
-    let planned = planning.as_ref().and_then(|planning| {
-        let shown = view.first.plan(planning)?;
-        // The eye keeps far enough from a wall that the corners of the
-        // view's near plane stay out of it (`first_person_box`).
-        let from = planning.eye_height / UNIT;
-        let eye = stop_short_by(
-            (&view.level, view.doors.as_deref()),
-            first_person_box(view.first.near()),
-            from.to_array(),
-            (from + shown / UNIT).to_array(),
-        );
-        let kept = Vec3::from_array(eye) * UNIT - planning.eye_height;
-        view.first.kept(kept);
-        Some(kept)
-    });
+    let planned = planning
+        .as_ref()
+        .and_then(|planning| plan_eye(view, planning));
     view.cast.eye = planned;
+    // The further players here who look through their own eyes, while no
+    // conversation and no photo camera has the whole window.
+    let whole = in_dialogue || view.fixed || photo.is_some();
+    let further_plans =
+        view.plan_further((shown_ms, ms), (time.delta_secs(), !whole), &mut commands);
+    let own = view.own.at(view.me);
     // Sync dismemberment settings & own player id for swing-accurate severing.
     view.cast.ragdolls.dismember_mode = duel_opts
         .as_deref()
@@ -3300,6 +3319,17 @@ fn draw(
             root: root.iter().next(),
         },
     );
+    if !view.further.is_empty() {
+        let aspect = aspect_of(cameras.iter().map(|(_, projection)| projection));
+        let drawn = first_person::Drawn {
+            place: &|entity| first_person::place(entity, &transforms, &parents),
+            hung: &|node| first_person::hung(node, &children, &scene_models),
+            scene,
+        };
+        eyes.1 = view.look_further(&further_plans, &drawn, (ms, aspect), &mut commands);
+        commands.insert_resource(view.further_shots(ms));
+    }
+    let own = view.own.at(view.me);
     // What the bodies play keys their emitters (`own_fx`).
     if let Some(body_clips) = &mut body_clips {
         body_clips.0 = std::mem::take(&mut view.cast.body_clips);
@@ -3471,7 +3501,7 @@ fn draw(
         .me
         .filter(|_| view.camera_mode == CameraMode::First && talk.is_none())
         .filter(|_| !watching && !view.fixed && photo.is_none())
-        .and_then(|me| view.cast.drawn_body(me)?.kotor);
+        .filter(|&me| (view.cast.drawn_body(me)).is_some_and(|body| body.kotor.is_some()));
     // Free look turns the head alone, away from where the body faces and
     // aims (`camera_tune::Orbit::first`).
     let free_look = view.orbit != [0.0; 2];
@@ -3479,10 +3509,8 @@ fn draw(
         .as_deref()
         .and_then(|rig| rig.paused_first_person_view())
         .unwrap_or(at.view);
-    let first = body.and_then(|body| {
+    let first = body.and_then(|_| {
         let planning = planning.as_ref()?;
-        let mut eye_height = at.origin;
-        eye_height[2] += at.state.eye_height;
         let angles = if free_look {
             looked_around(first_view, view.orbit)
         } else {
@@ -3493,31 +3521,8 @@ fn draw(
             hung: &|node| first_person::hung(node, &children, &scene_models),
             scene,
         };
-        let looking = first_person::Looking {
-            body,
-            planning,
-            // The weapons the body holds are not cut near the eye
-            // (`first_person::NEAR_CUT_TAG`).
-            weapons: view
-                .me
-                .map_or_else(Vec::new, |me| view.cast.weapon_roots(me)),
-            under: view.me.map_or(0.0, |me| view.cast.drawn_under(me)),
-        };
-        let (eye, planned) = view.first.eye(&looking, &drawn, &mut commands)?;
-        // A planned eye was kept from the walls before the body was posed.
-        // On the first frame through the eyes it is kept from them here: the
-        // eye keeps far enough from a wall that the corners of the view's
-        // near plane stay out of it (`first_person_box`).
-        if planned {
-            return Some((eye.to_array(), angles));
-        }
-        let eye = stop_short_by(
-            (&view.level, view.doors.as_deref()),
-            first_person_box(view.first.near()),
-            eye_height,
-            (eye / UNIT).to_array(),
-        );
-        Some((eye.map(|x| x * UNIT), angles))
+        let eye = posed_eye(view, planning, &drawn, &at, &mut commands)?;
+        Some((eye, angles))
     });
     if first.is_none() {
         view.first.show(&mut commands);
@@ -3534,14 +3539,8 @@ fn draw(
     // The view looked through, for the blade brought into view on the next
     // frame (`fp_hands::hand_in_view`).
     if first.is_some() {
-        let aspect = (cameras.iter())
-            .find_map(|(_, projection)| match projection {
-                Projection::Perspective(perspective) => Some(perspective.aspect_ratio),
-                _ => None,
-            })
-            .unwrap_or(1.6);
-        let tall = (fov / 2.0).to_radians().tan();
-        view.cast.eye_view = [tall, tall * aspect];
+        let aspect = aspect_of(cameras.iter().map(|(_, projection)| projection));
+        view.cast.eye_view = reach_of(fov, aspect);
     }
     // The own gun's kick turns the view with the line its shots leave
     // along (`sim::combat::bloom`).
@@ -6713,21 +6712,12 @@ fn place_camera(
     // photo camera.
     let shaken = if photo.is_some() { [0.0; 2] } else { shaken };
     let angles = [angles[0] + shaken[0], angles[1] + shaken[1], angles[2]];
-    let rotation = game_to_bevy();
     for (entity, mut projection) in cameras.iter_mut() {
         if let Ok(mut transform) = transforms.get_mut(entity) {
-            let (forward, _, up) = sim::math::angle_vectors(angles);
-            *transform = Transform::from_translation(crate::scene::to_bevy_world(
-                Vec3::from_array(location),
-                origin,
-            ))
-            .looking_to(
-                rotation * Vec3::from_array(forward),
-                rotation * Vec3::from_array(up),
-            );
+            *transform = camera_at(location, angles, origin);
         }
         if let Projection::Perspective(perspective) = &mut *projection {
-            perspective.fov = fov.to_radians();
+            perspective.fov = crate::split_views::split_fov(fov).to_radians();
             // Through the own eyes the view starts farther out, so an arm
             // swinging past the eye is not drawn across the screen.
             perspective.near = if own_eyes {
@@ -6738,6 +6728,93 @@ fn place_camera(
         }
     }
     (Some(shot), aim, mod_active)
+}
+
+/// A camera at `eye` (the game's space, metres) that looks along `angles`
+/// (degrees: pitch, yaw, roll), in Bevy's space.
+pub(crate) fn camera_at(
+    eye: [f32; 3],
+    angles: [f32; 3],
+    origin: Option<&crate::scene::RenderOrigin>,
+) -> Transform {
+    let rotation = game_to_bevy();
+    let (forward, _, up) = sim::math::angle_vectors(angles);
+    let at = crate::scene::to_bevy_world(Vec3::from_array(eye), origin);
+    Transform::from_translation(at).looking_to(
+        rotation * Vec3::from_array(forward),
+        rotation * Vec3::from_array(up),
+    )
+}
+
+/// The eye as planned for this frame, before the body is posed, from the eye
+/// height over the origin (metres). It keeps far enough from a wall that the
+/// corners of the view's near plane stay out of it (`first_person_box`).
+fn plan_eye(view: &mut View, planning: &first_person::Planning) -> Option<Vec3> {
+    let shown = view.first.plan(planning)?;
+    let from = planning.eye_height / UNIT;
+    let eye = stop_short_by(
+        (&view.level, view.doors.as_deref()),
+        first_person_box(view.first.near()),
+        from.to_array(),
+        (from + shown / UNIT).to_array(),
+    );
+    let kept = Vec3::from_array(eye) * UNIT - planning.eye_height;
+    view.first.kept(kept);
+    Some(kept)
+}
+
+/// The own eye once the body `at` is posed (the game's space, metres). None
+/// for a body with no head.
+fn posed_eye(
+    view: &mut View,
+    planning: &first_person::Planning,
+    drawn: &first_person::Drawn,
+    at: &cast::Blended,
+    commands: &mut Commands,
+) -> Option<[f32; 3]> {
+    let me = view.me?;
+    let looking = first_person::Looking {
+        body: view.cast.drawn_body(me)?.kotor?,
+        planning,
+        // The weapons the body holds are not cut near the eye
+        // (`first_person::NEAR_CUT_TAG`).
+        weapons: view.cast.weapon_roots(me),
+        under: view.cast.drawn_under(me),
+    };
+    let (eye, planned) = view.first.eye(&looking, drawn, commands)?;
+    // A planned eye was kept from the walls before the body was posed
+    // (`plan_eye`). On the first frame through the eyes it is kept from
+    // them here in the same way.
+    if planned {
+        return Some(eye.to_array());
+    }
+    let mut eye_height = at.origin;
+    eye_height[2] += at.state.eye_height;
+    let eye = stop_short_by(
+        (&view.level, view.doors.as_deref()),
+        first_person_box(view.first.near()),
+        eye_height,
+        (eye / UNIT).to_array(),
+    );
+    Some(eye.map(|x| x * UNIT))
+}
+
+/// How many times as wide as it is high the scene camera's view is.
+fn aspect_of<'a>(mut lenses: impl Iterator<Item = &'a Projection>) -> f32 {
+    lenses
+        .find_map(|projection| match projection {
+            Projection::Perspective(perspective) => Some(perspective.aspect_ratio),
+            _ => None,
+        })
+        .unwrap_or(1.6)
+}
+
+/// How far a view of `fov` degrees up and down reaches (`Cast::eye_view`), as
+/// it is drawn in this player's part of the window.
+fn reach_of(fov: f32, aspect: f32) -> [f32; 2] {
+    let fov = crate::split_views::split_fov(fov);
+    let tall = (fov / 2.0).to_radians().tan();
+    [tall, tall * aspect]
 }
 
 /// The view angles `view` (degrees: pitch down, yaw left, roll) with the

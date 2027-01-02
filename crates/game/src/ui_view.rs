@@ -3145,6 +3145,7 @@ fn draw(
             RenderLayers::none(),
             OverlayCamera,
             UiCamera,
+            crate::split_views::PlayerScreen,
             UiComposite::new(image.clone(), previous.clone()),
         ));
         if let Some(target) = target {

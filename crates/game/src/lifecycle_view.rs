@@ -218,7 +218,7 @@ pub struct SceneHold(pub bool);
 /// A scene camera that sees only the warm-up's stand-ins, and the layers it
 /// saw before (none: the scene's own).
 #[derive(Component)]
-struct Held(Option<RenderLayers>);
+pub(crate) struct Held(Option<RenderLayers>);
 
 fn holding_scene(warming: bool, committed: Option<Instant>, picture: &Picture) -> bool {
     warming && committed.is_some_and(|committed| !picture.ready(committed))

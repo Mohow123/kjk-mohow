@@ -732,7 +732,7 @@ fn draw(
     place_flashes(
         drawn,
         (now, kotor),
-        (&guns, eyes.0),
+        (&guns, &eyes),
         &places,
         &mut blasters.flashes,
     );
@@ -1538,7 +1538,7 @@ pub fn exchange_shot_probes() -> sim::probe::Checks {
 fn place_flashes(
     drawn: &mut Drawn,
     (now, kotor): (f32, Option<&WeaponSounds>),
-    (guns, eyes): (&Guns, Option<SimId>),
+    (guns, eyes): (&Guns, &kjk_game::first_person::Eyes),
     places: &Query<&GlobalTransform>,
     out: &mut Vec<Flash>,
 ) {
@@ -1553,7 +1553,7 @@ fn place_flashes(
         let at = gun_muzzle(guns, places, (shot.by, shot.hand)).unwrap_or(shot.muzzle);
         let handling = kjk_game::weapons::handling(shot.blaster);
         let eye_flash = handling.eye_flash;
-        let (scale, glow, lasts) = if eyes == Some(shot.by) {
+        let (scale, glow, lasts) = if eyes.through(shot.by) {
             (eye_flash.scale, eye_flash.glow, eye_flash.lasts_ms)
         } else {
             (1.0, MUZZLE_GLOW, None)

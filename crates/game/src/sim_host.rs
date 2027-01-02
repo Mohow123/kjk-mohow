@@ -2113,11 +2113,12 @@ pub(crate) fn grab_cursor(
     mut swallowed: ResMut<crate::swallow::Swallowed>,
     mut cursor_state: ResMut<CursorState>,
     mut windows: Query<&mut CursorOptions, With<PrimaryWindow>>,
-    (photo, overlay, mod_cursor, presented): (
+    (photo, overlay, mod_cursor, presented, further): (
         Option<Res<crate::photo_mode::PhotoMode>>,
         Option<Res<crate::reshade::Overlay>>,
         Option<Res<crate::view_mods::ModCursor>>,
         Option<Res<PresentedSnapshot>>,
+        Option<Res<crate::split_input::Seats>>,
     ),
 ) {
     if headless.0 {
@@ -2158,7 +2159,10 @@ pub(crate) fn grab_cursor(
     if talking {
         return;
     }
-    let open = screens.is_some_and(|screens| screens.0);
+    // A screen of the first player's does not free the mouse of a further
+    // player, who turns their view with it.
+    let first_has_mouse = further.is_none_or(|further| further.keys() == 0);
+    let open = first_has_mouse && screens.is_some_and(|screens| screens.0);
     // A view mod's free cursor while its combat mode is on (View ABI v3).
     // An open screen, a conversation and photo mode come before it in the
     // cursor stack (`session::view_rig::cursor_owner`). While the mod holds
@@ -3759,6 +3763,7 @@ fn advance(
         mod_cursor,
         preload_intent,
         mut further,
+        further_shots,
     ): (
         Option<Res<crate::hud_api::BarUse>>,
         Option<Res<crate::hud_api::ActionWheelState>>,
@@ -3770,6 +3775,7 @@ fn advance(
         Option<Res<crate::view_mods::ModCursor>>,
         Option<Res<crate::preload::PreloadIntent>>,
         Option<ResMut<crate::split_input::Seats>>,
+        Option<Res<crate::play_view::further::FurtherShots>>,
     ),
 ) {
     let authority = &mut *authority;
@@ -4495,6 +4501,10 @@ fn advance(
             further.turn(at, &authority.last, authority.solo.seat_of(at));
         }
     }
+    if !authority.others.is_empty() {
+        let seats = (1..=authority.others.len()).map(|at| authority.solo.seat_of(at));
+        commands.insert_resource(crate::play_view::further::FurtherSeats(seats.collect()));
+    }
     let mut orders = Vec::new();
     let due_len = due.len();
     let last_due = due.last().map(|(tick, _)| *tick);
@@ -4616,6 +4626,16 @@ fn advance(
                     },
                 ),
             };
+            // A further player's shots go where the middle of their own view
+            // looks, and their weapon stays out as the first player's does.
+            let shot =
+                (further_shots.as_deref()).and_then(|shots| shots.0.get(at - 1).copied().flatten());
+            let command = command.map(|command| Command {
+                aim: shot.map_or([0; 3], |shot| shot.aim),
+                holds: command.holds
+                    | crate::play_view::own_holds(0, shot.is_some_and(|shot| shot.first)),
+                ..command
+            });
             authority.solo.command_of(at, tick, command);
         }
         authority.solo.command(tick, own);

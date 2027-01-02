@@ -208,9 +208,28 @@ pub const UI_HEIGHT: f32 = 720.0;
 /// pixels: one, as KOTOR draws its screens, up to `UI_HEIGHT`; above it in
 /// proportion to the height, so the screens look the same size at any
 /// resolution and any desktop scaling.
+///
+/// A window narrower than `NARROWEST`, such as one half of a 16:9 window
+/// split side by side between two players, is scaled as a window of its width
+/// and that shape would be. In proportion to its height alone the HUD would be
+/// wider than it. One less wide than `UI_WIDTH` is scaled below one, as the
+/// layouts are not made for less.
 pub fn scale(window: (f32, f32)) -> f32 {
-    (window.1 / UI_HEIGHT).max(1.0)
+    let (width, height) = window;
+    if width >= height * NARROWEST {
+        return (height / UI_HEIGHT).max(1.0);
+    }
+    (width / NARROWEST / UI_HEIGHT)
+        .max(1.0)
+        .min(width / UI_WIDTH)
 }
+
+/// The narrowest shape (width to height) whose height alone sizes the
+/// interface (`scale`): 5:4, the narrowest screen KOTOR was made for.
+pub const NARROWEST: f32 = 5.0 / 4.0;
+
+/// The least width KOTOR lays out its screens for (layout pixels).
+const UI_WIDTH: f32 = 800.0;
 
 /// The widest shape the text size and the font sheets are picked for. A
 /// window wider than 16:9 picks them as a 16:9 window of its height would.

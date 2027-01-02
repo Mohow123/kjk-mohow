@@ -1349,11 +1349,62 @@ impl Default for MouseFeel {
     }
 }
 
-/// What the keys of a controller's controls begin with: its bindings
-/// (`pad.<action>`) and how it feels.
-const PAD: &str = "pad.";
+/// What the keys of the settings each player on one machine has of their own
+/// begin with: the keyboard's and a controller's bindings and how they feel,
+/// the camera, aim assist, and what the HUD tells.
+const PERSONAL: [&str; 8] = [
+    "key.",
+    "modkey.",
+    "mouse.",
+    "pad.",
+    "modpad.",
+    "camera.",
+    "aim_assist.",
+    "feedback.",
+];
 
-/// What the keys of player `at`'s own controls begin with in the file (1 is
+/// The other settings each player has of their own: the reticles, the
+/// effects on their view, the HUD's layout and text, and how their character
+/// holds a weapon. Every other setting is everybody's, since the players
+/// share the window, the speakers and the world.
+const PERSONAL_ALONE: [&str; 29] = [
+    ui::draw::SmallFonts::SETTING,
+    ui::draw::TextScale::SETTING,
+    ui::draw::MenuWidth::SETTING,
+    ui::draw::IMAGE_ASPECT,
+    ui::draw::CORNER_NOTICES,
+    ui::draw::TARGET_TOP,
+    ui::draw::RETICLE_AWAY,
+    ui::draw::RETICLE_MELEE,
+    ui::draw::RETICLE_BLASTER,
+    ui::draw::RETICLE_BLASTER_ADS,
+    ui::draw::RETICLE_FORCE,
+    ui::draw::RETICLE_GRENADE,
+    ui::draw::RETICLE_FIRST_PERSON,
+    ui::draw::LOW_HEALTH_VIGNETTE,
+    ui::draw::STIM_EFFECT,
+    ui::draw::FORCE_VIGNETTE,
+    ui::draw::INTERACTION_STEPPING,
+    ui::draw::INTERACT_RETICLE,
+    ui::draw::ENEMY_RETICLE,
+    ui::draw::INTERACT_RETICLE_STYLE,
+    ui::draw::ENEMY_RETICLE_STYLE,
+    ui::draw::LOCK_RETICLE_STYLE,
+    DUEL_BARS,
+    DUEL_WARNING,
+    CAMERA_SHAKE,
+    AIM_SIGHTS,
+    PISTOL_GRIP,
+    LOW_READY_AUTO,
+    "game.controls_preset",
+];
+
+/// Whether each player on one machine has `key` of their own.
+fn personal(key: &str) -> bool {
+    PERSONAL.iter().any(|prefix| key.starts_with(prefix)) || PERSONAL_ALONE.contains(&key)
+}
+
+/// What the keys of player `at`'s own settings begin with in the file (1 is
 /// the second player: `p2.pad.jump`). The first player's have no prefix.
 fn player_prefix(at: usize) -> String {
     format!("p{}.", at + 1)
@@ -2618,20 +2669,26 @@ impl Settings {
     }
 
     /// The settings as player `at` on this machine plays with them (0 is the
-    /// first, 1 the second): everybody's, with that player's own controller
-    /// controls in place of the first player's. A player with none of their
-    /// own yet has the first player's. Not kept in a file: `apply_for`
-    /// changes a player's.
+    /// first, 1 the second): everybody's, with that player's own in place of
+    /// the first player's (`personal`). A player with none of their own yet
+    /// has the first player's. Not kept in a file: `apply_for` changes a
+    /// player's.
     pub fn of_player(&self, at: usize) -> Settings {
         let mut settings = Settings {
             path: None,
             ..self.clone()
         };
-        let prefix = player_prefix(at);
-        if at == 0 || !self.has_controls(at) {
+        if !self.has_own(at) {
             return settings;
         }
-        settings.values.retain(|key, _| !key.starts_with(PAD));
+        settings.values.retain(|key, _| !personal(key));
+        // One this player's settings do not name is at its default, not at
+        // the first player's choice.
+        let defaults = Settings::default_values().into_iter();
+        settings
+            .values
+            .extend(defaults.filter(|(key, _)| personal(key)));
+        let prefix = player_prefix(at);
         let own = self.values.iter().filter_map(|(key, value)| {
             let key = key.strip_prefix(&prefix)?;
             Some((key.to_string(), value.clone()))
@@ -2640,44 +2697,45 @@ impl Settings {
         settings
     }
 
-    /// Whether player `at` has controls of their own.
-    fn has_controls(&self, at: usize) -> bool {
-        let pad = format!("{}{PAD}", player_prefix(at));
-        self.values.keys().any(|key| key.starts_with(&pad))
+    /// Whether player `at` has settings of their own. The first player's are
+    /// the plain ones.
+    fn has_own(&self, at: usize) -> bool {
+        let prefix = player_prefix(at);
+        at > 0 && self.values.keys().any(|key| key.starts_with(&prefix))
     }
 
     /// Player `at` plays here: the first time, a copy of the first player's
-    /// controller controls becomes their own, and is kept in the file.
+    /// personal settings becomes their own, and is kept in the file.
     pub fn seat_player(&mut self, at: usize) {
-        if at > 0 && !self.has_controls(at) {
+        if at > 0 && !self.has_own(at) {
             let first = self.of_player(0);
-            self.keep_controls(at, &first);
+            self.keep_own(at, &first);
             self.save();
         }
     }
 
-    /// Player `at` sets `key` to `value`: a controller control (`pad.…`)
-    /// for that player alone, kept in the file, and anything else for
-    /// everybody (`apply`).
+    /// Player `at` sets `key` to `value`: a personal setting (`personal`)
+    /// for that player alone, kept in the file, and any other for everybody
+    /// (`apply`).
     pub fn apply_for(&mut self, at: usize, key: &str, value: &str) {
-        if at == 0 || !key.starts_with(PAD) {
+        if at == 0 || !personal(key) {
             return self.apply(key, value);
         }
-        // The same checks and the same clearing of a chord another action
-        // had, among this player's own controls.
+        // The same checks, presets and clearing of a button another action
+        // had, among this player's own settings.
         let mut own = self.of_player(at);
         own.apply(key, value);
-        self.keep_controls(at, &own);
+        self.keep_own(at, &own);
         self.save();
     }
 
-    /// Player `at`'s controls are those of `own`.
-    fn keep_controls(&mut self, at: usize, own: &Settings) {
+    /// Player `at`'s personal settings are those of `own`.
+    fn keep_own(&mut self, at: usize, own: &Settings) {
         let prefix = player_prefix(at);
         self.values.retain(|key, _| !key.starts_with(&prefix));
-        let pads = own.values.iter().filter(|(key, _)| key.starts_with(PAD));
+        let values = own.values.iter().filter(|(key, _)| personal(key));
         self.values
-            .extend(pads.map(|(key, value)| (format!("{prefix}{key}"), value.clone())));
+            .extend(values.map(|(key, value)| (format!("{prefix}{key}"), value.clone())));
     }
 
     /// Whether setting `key` is `true`.

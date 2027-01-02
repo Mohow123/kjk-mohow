@@ -92,15 +92,33 @@ share one screen (`DIALOGUE.md`, "One screen").
 
 `kjk play --split SCRIPT` adds such a player, and is given once for each
 further player, three at most. The script moves the player as `--moves` moves
-the first. Only the first player's view is drawn so far.
+the first.
+
+Each player has a view of the world in their own part of the window
+(`game::split_views`, `game::play_view::further`). Two players are one above
+the other, or side by side with the setting `display.split_side_by_side`. The
+world is simulated once and its characters are posed once for all the views.
+A conversation, a movie, a script's fade, photo mode and a loading screen use
+the whole window. The HUD and the menus of the first player are in the first
+player's part. The other players have no HUD and no menus yet.
+
+Each player has personal settings (`settings::personal`): the bindings and how
+the controls feel, the camera, aim assist, the reticles, the HUD, and the
+effects on their view. The settings file keeps those of the second player with
+`p2.` before the name. They start as a copy of the first player's. Graphics,
+sound volume and the rules of the game are the same for everybody. Each player
+chooses first or third person for their own view.
 
 `kjk play --split pad` adds a player with a controller of their own
 (`game::split_input`). With one controller connected, the second player has it
 and the first plays with the keyboard and the mouse. With two, each player has
 one. The first player's game does not see the other player's controller at
-all, so no menu, conversation or action of one player can hear the other. A
-player whose controller is unplugged gets it back when it is connected again.
-The game waits until then.
+all, so no menu, conversation or action of one player can hear the other. The
+settings can give each controller, and the keyboard with the mouse, to any
+player (`split_input::give`). The keyboard stays with the first player while
+that player has no controller, so that the menus can always be used. A player
+whose controller is unplugged gets it back when it is connected again. The game
+waits until then.
 
 ## The remote droid
 Design: `docs/superpowers/specs/2026-10-29-remote-droid-design.md`; its

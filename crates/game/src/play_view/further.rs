@@ -1,0 +1,367 @@
+//! The cameras of the further players on this machine (splitscreen).
+//!
+//! `View` draws one world, and has the characters every player here sees.
+//! Its camera is the first player's. Each further player has the same
+//! camera state of their own (`Eye`). For one step of a further player's
+//! camera, `Eye::swap` puts that state in the view in place of the first
+//! player's, the view's own code moves the camera (`View::third_person`),
+//! and a second swap takes it out again. So every rule of the camera is the
+//! same for each player, and the first player's camera moves as it does in
+//! a game of one.
+//!
+//! Each player has first person or third person as their own settings say
+//! (`camera.view`). In first person a further player's eye is planned and
+//! placed by the same code as the first player's (`View::plan_further`,
+//! `View::look_further`), and only their own camera leaves out the head of
+//! their character (`first_person::camera_layers`).
+//!
+//! In third person the character of a further player always faces where
+//! their camera looks. Lock-on and turning the camera around a standing
+//! character are still the first player's alone.
+
+use super::*;
+
+/// The further players here, from the second on: the seat each plays, none
+/// while they have none (`sim_host`).
+#[derive(Resource, Debug, Default, Clone, PartialEq)]
+pub struct FurtherSeats(pub Vec<Option<sim::Seat>>);
+
+/// Where each further player's camera stands this frame, in the order of
+/// `FurtherSeats`.
+#[derive(Resource, Debug, Default, Clone)]
+pub struct FurtherShots(pub Vec<Option<FurtherShot>>);
+
+/// A further player's camera for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FurtherShot {
+    /// In the game's space, metres.
+    pub eye: [f32; 3],
+    /// Pitch, yaw and roll, in degrees.
+    pub angles: [f32; 3],
+    /// From the bottom of the view to its top, in degrees.
+    pub fov: f32,
+    /// How far from the eye the view starts (metres).
+    pub near: f32,
+    /// The line of the crosshair, for the commands (`CameraAim`).
+    pub aim: [i8; 3],
+    /// The camera looks through the character's own eyes.
+    pub first: bool,
+}
+
+/// What the view keeps for one player's camera: the fields of `View` of the
+/// same names.
+pub(super) struct Eye {
+    /// The seat the camera follows, and the world it was started in.
+    seat: Option<sim::Seat>,
+    generation: u32,
+    me: Option<SimId>,
+    watched: Option<SimId>,
+    /// This player's own camera options (`Settings::of_player`).
+    tune: crate::camera_tune::CameraTune,
+    camera: ThirdPerson,
+    camera_mode: CameraMode,
+    first: FirstPerson,
+    /// Where the own eyes are this frame and how they look, while this
+    /// player looks through them.
+    through: Option<EyeShot>,
+    /// How far the view through them reached last frame (`Cast::eye_view`).
+    reach: [f32; 2],
+    orbit: [f32; 2],
+    locked: bool,
+    lock_yaw: Option<f32>,
+    lock_framing: f32,
+    lock_point: Option<[f32; 3]>,
+    lock_reach: f32,
+    recentring: bool,
+    loose: bool,
+    free_heading: Option<f32>,
+    looked: f32,
+    free_orbit: Option<f32>,
+    handed: Option<[f32; 2]>,
+    hold: Option<([f32; 2], f32)>,
+    owed: [f32; 2],
+    seen_view: Option<([f32; 2], [f32; 2])>,
+    swapped: bool,
+    snap_camera: bool,
+    holstered: bool,
+    grenade_kept_ms: Option<f32>,
+    hands: Hands,
+    was_armed: bool,
+    item_kept_ms: Option<f32>,
+    own: OwnTimeline,
+}
+
+impl Eye {
+    /// The camera of player `at` on this machine, 1 for the second.
+    fn new(at: usize, seat: Option<sim::Seat>, generation: u32) -> Eye {
+        Eye {
+            seat,
+            generation,
+            me: None,
+            watched: None,
+            tune: crate::camera_tune::CameraTune::default(),
+            camera: ThirdPerson::default(),
+            camera_mode: CameraMode::Third,
+            first: FirstPerson::of_player(at),
+            through: None,
+            reach: [1.0; 2],
+            orbit: [0.0; 2],
+            locked: false,
+            lock_yaw: None,
+            lock_framing: 0.0,
+            lock_point: None,
+            lock_reach: 1.0,
+            recentring: false,
+            loose: false,
+            free_heading: None,
+            looked: 0.0,
+            free_orbit: None,
+            handed: None,
+            hold: None,
+            owed: [0.0; 2],
+            seen_view: None,
+            swapped: false,
+            snap_camera: false,
+            holstered: true,
+            grenade_kept_ms: None,
+            hands: Hands::Away,
+            was_armed: false,
+            item_kept_ms: None,
+            own: OwnTimeline::default(),
+        }
+    }
+
+    /// How wide this player sees, in degrees up and down.
+    fn fov(&self) -> f32 {
+        let fov = framed_fov(&self.camera, &self.tune);
+        match self.through {
+            Some(_) => fov * self.first.widening(),
+            None => fov,
+        }
+    }
+
+    /// This state and the view's change places.
+    fn swap(&mut self, view: &mut View) {
+        macro_rules! swap {
+            ($($field:ident),+ $(,)?) => {
+                $(std::mem::swap(&mut self.$field, &mut view.$field);)+
+            };
+        }
+        swap!(
+            me,
+            watched,
+            tune,
+            camera,
+            camera_mode,
+            first,
+            orbit,
+            locked,
+            lock_yaw,
+            lock_framing,
+            lock_point,
+            lock_reach,
+            recentring,
+            loose,
+            free_heading,
+            looked,
+            free_orbit,
+            handed,
+            hold,
+            owed,
+            seen_view,
+            swapped,
+            snap_camera,
+            holstered,
+            grenade_kept_ms,
+            hands,
+            was_armed,
+            item_kept_ms,
+            own,
+        );
+    }
+}
+
+impl View {
+    /// A camera for each of `seats`, started over in a new world and for a
+    /// player who changed seats, and whom each follows in `newest`.
+    ///
+    /// Each has the camera options of that player, where the first player's
+    /// stand (`View::tuned`). `settings` are none while they did not change.
+    pub(super) fn seat_further(
+        &mut self,
+        seats: &FurtherSeats,
+        settings: Option<&crate::settings::Settings>,
+        newest: &Snapshot,
+    ) {
+        let generation = self.generation;
+        self.further.truncate(seats.0.len());
+        for (at, &seat) in seats.0.iter().enumerate() {
+            if self.further.len() == at {
+                self.further.push(Eye::new(at + 1, seat, generation));
+            }
+            let eye = &mut self.further[at];
+            if (eye.seat, eye.generation) != (seat, generation) {
+                let (tune, camera_mode) = (eye.tune, eye.camera_mode);
+                // What it hid is still known, and is shown again.
+                let mut first = std::mem::take(&mut eye.first);
+                first.restart();
+                *eye = Eye {
+                    tune,
+                    camera_mode,
+                    first,
+                    ..Eye::new(at + 1, seat, generation)
+                };
+            }
+            if let Some(settings) = settings.filter(|_| self.tuned) {
+                let own = settings.of_player(at + 1);
+                eye.tune = own.camera();
+                eye.camera_mode = if own.first_person() {
+                    CameraMode::First
+                } else {
+                    CameraMode::Third
+                };
+            }
+            eye.me = seat.and_then(|seat| cast::me(newest, seat));
+            let standing = seat
+                .and_then(|seat| newest.standing(seat))
+                .map(|entity| entity.id);
+            // A player whose body is down watches the party, as the first
+            // player does. One with no seat has no view.
+            eye.watched = seat.and_then(|_| camera_subject(newest, standing, 0));
+        }
+    }
+
+    /// One step of each further player's camera to `ms`, `frame_ms` after
+    /// the last.
+    pub(super) fn advance_further(&mut self, ms: f64, frame_ms: f32) {
+        let mut further = std::mem::take(&mut self.further);
+        for eye in &mut further {
+            eye.swap(self);
+            self.third_person(ms, frame_ms);
+            eye.swap(self);
+        }
+        self.further = further;
+    }
+
+    /// The eye of each further player who looks through their own, as planned
+    /// for this frame before the bodies are posed (`first_person`). None of
+    /// them does unless `may`. `dt` is the seconds since the last frame.
+    pub(super) fn plan_further(
+        &mut self,
+        times: (f64, f64),
+        (dt, may): (f32, bool),
+        commands: &mut Commands,
+    ) -> Vec<Option<first_person::Planning>> {
+        self.cast.further_eyes.clear();
+        let mut further = std::mem::take(&mut self.further);
+        let plans = (further.iter_mut())
+            .map(|eye| {
+                let (seat, view) = (eye.seat, eye.reach);
+                eye.swap(self);
+                let through = may
+                    && self.camera_mode == CameraMode::First
+                    && self.me.is_some()
+                    && self.watched == self.me
+                    && seat.is_some_and(|seat| talk_shown(self, seat).is_none());
+                let planning = if through {
+                    own_planning(self, times, None, dt)
+                } else {
+                    self.first.show(commands);
+                    None
+                };
+                let planned = (planning.as_ref()).and_then(|planning| plan_eye(self, planning));
+                if let (Some(me), Some(planned)) = (self.me, planned) {
+                    let through = cast::Through {
+                        eye: planned,
+                        view,
+                        turn: [0.0; 2],
+                    };
+                    self.cast.further_eyes.insert(me, through);
+                }
+                eye.swap(self);
+                planning
+            })
+            .collect();
+        self.further = further;
+        plans
+    }
+
+    /// Places the eye of each further player who looks through their own,
+    /// once the bodies are posed at `ms`, and says whose eyes those are.
+    /// `aspect` is how many times as wide as it is high a player's view is.
+    pub(super) fn look_further(
+        &mut self,
+        plans: &[Option<first_person::Planning>],
+        drawn: &first_person::Drawn,
+        (ms, aspect): (f64, f32),
+        commands: &mut Commands,
+    ) -> Vec<SimId> {
+        let mut through = Vec::new();
+        let mut further = std::mem::take(&mut self.further);
+        for (eye, planning) in further.iter_mut().zip(plans) {
+            eye.swap(self);
+            let shot = planning.as_ref().and_then(|planning| {
+                let at = self.subject(ms, None)?;
+                let angles = looked_around(at.view, self.orbit);
+                Some((posed_eye(self, planning, drawn, &at, commands)?, angles))
+            });
+            if shot.is_none() {
+                self.first.show(commands);
+            }
+            through.extend(self.me.filter(|_| shot.is_some()));
+            eye.swap(self);
+            eye.through = shot;
+            eye.reach = reach_of(eye.fov(), aspect);
+        }
+        self.further = further;
+        through
+    }
+
+    /// Where the further players' cameras stand (the game's space, metres),
+    /// for the characters near them to be posed too.
+    pub(super) fn further_eyes(&self) -> Vec<Vec3> {
+        (self.further.iter())
+            .filter(|eye| eye.camera.started)
+            .map(|eye| Vec3::from_array(eye.camera.shown) * UNIT)
+            .collect()
+    }
+
+    /// Each further player's camera at `ms`, none for one with nobody to
+    /// follow.
+    pub(super) fn further_shots(&self, ms: f64) -> FurtherShots {
+        let shots = self.further.iter().map(|eye| {
+            let at = cast::blended(&self.history, eye.watched?, ms)?;
+            if !eye.camera.started && eye.through.is_none() {
+                return None;
+            }
+            let soles = cast::soles(at.origin);
+            let ((eye_at, angles, fov), look) = camera_shot(
+                (&eye.camera, [0.0; 2], CameraMode::Third),
+                (None, None, eye.through),
+                (soles, eye.fov()),
+            );
+            let aim = look
+                .filter(|_| eye.watched == eye.me)
+                .map_or([0; 3], |look| {
+                    let player = sim::motion::MotionState {
+                        origin: at.origin,
+                        view: at.view,
+                        ..at.state
+                    };
+                    sim::combat::mind::aim_for(&player, look.from.map(|metres| metres / UNIT))
+                });
+            Some(FurtherShot {
+                eye: eye_at,
+                angles,
+                fov,
+                near: match eye.through {
+                    Some(_) => eye.first.near(),
+                    None => crate::scene::view_clip().near,
+                },
+                aim,
+                first: eye.through.is_some(),
+            })
+        });
+        FurtherShots(shots.collect())
+    }
+}

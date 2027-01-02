@@ -223,12 +223,14 @@ struct Part {
 }
 
 /// The view an overlay camera that draws the HUD looks through: KOTOR's
-/// 480 points high, from in front of its quads.
+/// 480 points high, from in front of its quads. A view narrower than 4:3
+/// is as wide as one of 4:3, so the HUD is whole in it.
 pub(crate) fn overlay_view() -> impl Bundle {
     (
         Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::FixedVertical {
-                viewport_height: 480.0,
+            scaling_mode: ScalingMode::AutoMin {
+                min_width: 640.0,
+                min_height: 480.0,
             },
             ..OrthographicProjection::default_3d()
         }),
@@ -246,6 +248,7 @@ fn own_camera(commands: &mut Commands) -> Entity {
             crate::scene::encoded_view(),
             RenderLayers::layer(LAYER).with(PARTS),
             crate::lifecycle_view::OverlayCamera,
+            crate::split_views::PlayerScreen,
         ))
         .id()
 }

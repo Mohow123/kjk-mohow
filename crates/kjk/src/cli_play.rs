@@ -30,7 +30,8 @@ pub(crate) struct PlayArgs {
     /// Splitscreen's further players: for each, `pad` (a controller of
     /// their own) or a script as `--moves` takes (an empty one stands
     /// still). Repeat it for a third and a fourth player. On a module they
-    /// play the party's companions. Their own views are not drawn yet
+    /// play the party's companions. Each player's view has its own part of
+    /// the screen, the HUD and the menus are still the first player's
     #[arg(long, value_name = "PLAYER", conflicts_with = "replay")]
     split: Vec<String>,
     /// `third` (JA's camera), `first` (the player's own eyes; F1 turns
@@ -541,6 +542,7 @@ pub(crate) fn run(
             return ExitCode::from(2);
         }
     };
+    kjk_game::split_views::set_players(1 + others.len());
     let options = play::Options {
         aim: aim.as_deref(),
         stage: &stage,

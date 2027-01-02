@@ -4029,6 +4029,10 @@ pub struct Cast {
     /// (`play_view::camera_turn`). The gun held up before the eyes turns
     /// with it, so it keeps its place in the view (`gun_aim`).
     pub eye_turn: [f32; 2],
+    /// The further players on this machine who look through their own eyes
+    /// (splitscreen), each with what `eye`, `eye_view` and `eye_turn` are
+    /// for the first player.
+    pub(crate) further_eyes: BTreeMap<SimId, Through>,
     /// The floors the scene's rooms draw (`drawn_floor`), found once a
     /// scene (`seed`; the scene's name and room count): what feet stand on
     /// (`foot_plant`).
@@ -4184,6 +4188,7 @@ impl Cast {
             ragdolls: Ragdolls::default(),
             cuts: Vec::new(),
             eye: None,
+            further_eyes: BTreeMap::new(),
             grenade_shown: None,
             embattled_cache: None,
             eye_view: EYE_VIEW,
@@ -5420,7 +5425,8 @@ impl Cast {
                     member.figure.shots = crate::recoil::Shots::NONE;
                 }
                 member.figure.gun_sig = Some(gun_sig);
-                member.figure.looked = own_looked == Some(entity.id);
+                member.figure.looked =
+                    own_looked == Some(entity.id) || self.further_eyes.contains_key(&entity.id);
                 let equipped = held.weapons.iter().any(Option::is_some);
                 member.figure.equipped = equipped;
                 let armed = entity.fighter.as_ref().is_none_or(|f| {
@@ -5544,6 +5550,25 @@ impl Cast {
             .filter_map(|(&id, member)| Some((id, member.as_mut()?)))
             .flat_map(|(id, member)| member.heard.drain(..).map(move |heard| (id, heard)))
             .collect()
+    }
+
+    /// The characters to pose for a further player's camera at `eye` (game
+    /// space, metres): the nearest within `POSE_RANGE`, `POSED` at most,
+    /// whichever way the camera looks.
+    pub fn around(&self, history: &[Arc<Snapshot>], ms: f64, eye: Vec3) -> Vec<SimId> {
+        let mut near: Vec<(f32, SimId)> = self
+            .members
+            .iter()
+            .filter(|(_, member)| member.is_some())
+            .filter_map(|(&id, _)| {
+                let at = Vec3::from_array(origin_at(history, id, ms)?) * UNIT;
+                let distance = at.distance(eye);
+                (distance <= POSE_RANGE).then_some((distance, id))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.truncate(POSED);
+        near.into_iter().map(|(_, id)| id).collect()
     }
 
     /// The characters to pose this frame. The first is the camera's
@@ -6223,7 +6248,8 @@ impl Cast {
                 .map(|newest| {
                     let objects = objects.get_or_init(|| Instances::in_snapshot(level, newest));
                     let is_k1 = level.game() != sim::combat::passive::Game::Tsl;
-                    let free_look = Some(id) == me && self.eye.is_some();
+                    let free_look = (Some(id) == me && self.eye.is_some())
+                        || self.further_eyes.contains_key(&id);
                     odyssey_clips(
                         &mut self.odyssey_anim,
                         (newest, objects),
@@ -6277,6 +6303,7 @@ impl Cast {
             eye: self.eye,
             eye_view: self.eye_view,
             eye_turn: self.eye_turn,
+            further_eyes: &self.further_eyes,
             camera: self.camera,
             drawn_floor: &self.drawn_floor.1,
             holdings: &self.holdings,
@@ -6453,7 +6480,8 @@ impl Cast {
             } else {
                 None
             };
-            let looked_through = Some(id) == me && self.eye.is_some();
+            let looked_through =
+                (Some(id) == me && self.eye.is_some()) || self.further_eyes.contains_key(&id);
             if let (Some(fighter), Some(wielded)) = (&at.fighter, self.holdings.wielded_mut(id)) {
                 let exchanges = newest.map_or(&[][..], |snap| snap.combat_exchanges.as_slice());
                 let snap_ms = newest.map_or(ms as u64, |snap| snap.time_ms);
@@ -6853,6 +6881,14 @@ pub(crate) fn one_shot_weight(
     fade_in.min(fade_out).clamp(0.0, 1.0)
 }
 
+/// The eyes of a further player on this machine (`Cast::further_eyes`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Through {
+    pub eye: Vec3,
+    pub view: [f32; 2],
+    pub turn: [f32; 2],
+}
+
 struct Stage<'a> {
     level: &'a sim::Level,
     states: Option<&'a [u8]>,
@@ -6862,6 +6898,7 @@ struct Stage<'a> {
     eye: Option<Vec3>,
     eye_view: [f32; 2],
     eye_turn: [f32; 2],
+    further_eyes: &'a BTreeMap<SimId, Through>,
     camera: Option<Vec3>,
     drawn_floor: &'a crate::drawn_floor::DrawnFloor,
     holdings: &'a Holdings,
@@ -6967,8 +7004,15 @@ impl Placing<'_> {
         let stands = stands - Vec3::Z * grounding.as_ref().map_or(0.0, |g| g.drop);
         member.figure.under = soles.z - stands.z;
         let own = Some(id) == stage.me;
-        let eye = stage.eye.filter(|_| own);
-        if own {
+        let further = stage.further_eyes.get(&id).filter(|_| !own);
+        let eye = match further {
+            Some(through) => Some(through.eye),
+            None => stage.eye.filter(|_| own),
+        };
+        if let Some(through) = further {
+            member.figure.eye_view = through.view;
+            member.figure.eye_turn = through.turn;
+        } else if own {
             member.figure.eye_view = stage.eye_view;
             member.figure.eye_turn = stage.eye_turn;
         }

@@ -168,17 +168,44 @@ const WIDEN_S: f32 = 0.25;
 /// over its node (metres).
 const EYES_OVER_NODE: f32 = 0.1;
 
-/// The render layer that no camera draws. The meshes of the own head go on
-/// it in first person, so the eye does not see the inside of the head. The
-/// shadow passes draw every shown mesh whatever its layer, so the whole
-/// body, head included, still casts its shadow (a hidden `Visibility` took
-/// the head out of the shadow too).
+/// The render layer that no camera draws, for what another pass than the
+/// scene's drew of a head (the copies of the target's glow).
 const UNSEEN: usize = 13;
 
-/// On a part of the own head that the eye does not see (`FirstPerson::hide`):
-/// its meshes, and those of everything under it, go on `UNSEEN`.
+/// The render layer of the head of player `at` on this machine (0 is the
+/// first) while that player looks through its eyes. The camera of that
+/// player does not draw it, so the eye does not see the inside of the head.
+/// The cameras of the other players here do (`camera_layers`).
+///
+/// The shadow passes draw every shown mesh whatever its layer, so the whole
+/// body, head included, still casts its shadow (a hidden `Visibility` took
+/// the head out of the shadow too).
+fn head_layer(at: usize) -> usize {
+    crate::gui_scene::END_LAYER + 1 + at
+}
+
+/// What the scene camera of player `at` draws among `players` on this
+/// machine: the scene, and the heads that only another player's camera
+/// leaves out.
+pub(crate) fn camera_layers(at: usize, players: usize) -> RenderLayers {
+    (0..players)
+        .filter(|&other| other != at)
+        .fold(RenderLayers::default(), |layers, other| {
+            layers.with(head_layer(other))
+        })
+}
+
+/// Where a mesh that was on `layers` goes to be kept from player `at`'s eye.
+fn hidden_layer(layers: Option<&RenderLayers>, at: usize) -> RenderLayers {
+    let drawn = layers.is_none_or(|layers| layers.intersects(&RenderLayers::default()));
+    RenderLayers::layer(if drawn { head_layer(at) } else { UNSEEN })
+}
+
+/// On a part of a head that the eye of the player here with this number does
+/// not see (`FirstPerson::hide`): its meshes, and those of everything under
+/// it, go on that player's layer (`head_layer`).
 #[derive(Component)]
-pub(crate) struct Unseen;
+pub(crate) struct Unseen(usize);
 
 /// On the head sub-mesh split out of a mixed head+body skinned mesh
 /// (`split_mixed_head_mesh`, e.g. K1 `n_tusken` or TSL `p_mandalorebb`).
@@ -188,9 +215,9 @@ pub struct SplitHeadMesh;
 /// On a body node whose `SplitHeadMesh` descendants are kept from the eye
 /// while its sibling body sub-mesh remains visible.
 #[derive(Component)]
-pub(crate) struct HideSplitHead;
+pub(crate) struct HideSplitHead(usize);
 
-/// On a mesh that `unseen_layers` put on `UNSEEN`: the layers it was on
+/// On a mesh that `unseen_layers` hid: the layers it was on
 /// before, `None` for a mesh with none of its own. The copies the target's
 /// glow makes of a head (`target_glow`) are on the glow's layer. Without it
 /// they would be drawn as part of the scene, black over the head.
@@ -231,12 +258,12 @@ type HideableMesh = (
 );
 
 /// Puts the meshes under each `Unseen` part (and `SplitHeadMesh` meshes under
-/// each `HideSplitHead` node) on `UNSEEN`, a mesh spawned there later too, and
+/// each `HideSplitHead` node) on the layer of a hidden head, a mesh spawned there later too, and
 /// takes back the ones no longer hidden.
 pub(crate) fn unseen_layers(
     mut commands: Commands,
-    parts: Query<Entity, With<Unseen>>,
-    split_parents: Query<Entity, With<HideSplitHead>>,
+    parts: Query<(Entity, &Unseen)>,
+    split_parents: Query<(Entity, &HideSplitHead)>,
     children: Query<&Children>,
     meshes: Query<HideableMesh, With<Mesh3d>>,
     marked: Query<(Entity, &UnseenMesh)>,
@@ -246,7 +273,7 @@ pub(crate) fn unseen_layers(
         return;
     }
     under.clear();
-    for part in &parts {
+    for (part, &Unseen(at)) in &parts {
         for entity in std::iter::once(part).chain(children.iter_descendants(part)) {
             let Ok((already, _, layers)) = meshes.get(entity) else {
                 continue;
@@ -255,11 +282,11 @@ pub(crate) fn unseen_layers(
             if !already {
                 commands
                     .entity(entity)
-                    .try_insert((UnseenMesh(layers.cloned()), RenderLayers::layer(UNSEEN)));
+                    .try_insert((UnseenMesh(layers.cloned()), hidden_layer(layers, at)));
             }
         }
     }
-    for parent in &split_parents {
+    for (parent, &HideSplitHead(at)) in &split_parents {
         for entity in children.iter_descendants(parent) {
             let Ok((already, is_split_head, layers)) = meshes.get(entity) else {
                 continue;
@@ -271,7 +298,7 @@ pub(crate) fn unseen_layers(
             if !already {
                 commands
                     .entity(entity)
-                    .try_insert((UnseenMesh(layers.cloned()), RenderLayers::layer(UNSEEN)));
+                    .try_insert((UnseenMesh(layers.cloned()), hidden_layer(layers, at)));
             }
         }
     }
@@ -298,7 +325,7 @@ pub(crate) fn unseen_layers(
 pub fn probes() -> sim::probe::Checks {
     let glow = RenderLayers::layer(crate::gui_scene::MASK_LAYER);
     let mut world = World::new();
-    let part = world.spawn(Unseen).id();
+    let part = world.spawn(Unseen(0)).id();
     let head = world.spawn((Mesh3d::default(), ChildOf(part))).id();
     let copy = world
         .spawn((Mesh3d::default(), glow.clone(), ChildOf(head)))
@@ -309,8 +336,8 @@ pub fn probes() -> sim::probe::Checks {
             .map_err(|error| error.to_string())
     };
     let looked_through = || -> Result<String, String> {
-        let unseen = Some(RenderLayers::layer(UNSEEN));
-        // Twice, as a second frame must not take `UNSEEN` for the old layers.
+        let hidden_on = [head_layer(0), UNSEEN].map(|on| Some(RenderLayers::layer(on)));
+        // Twice, as a second frame must not take those for the old layers.
         run(&mut world)?;
         run(&mut world)?;
         let hidden = layers(&world);
@@ -318,27 +345,61 @@ pub fn probes() -> sim::probe::Checks {
         run(&mut world)?;
         let shown = layers(&world);
         sim::probe::check(
-            hidden == [unseen.clone(), unseen] && shown == [None, Some(glow)],
+            hidden == hidden_on && shown == [None, Some(glow)],
             format!("hidden: {hidden:?}, shown again: {shown:?}"),
         )
     };
-    vec![(
-        "a head seen again is on the layers it was on before",
-        looked_through(),
-    )]
+    // Which of the heads of four players each of their cameras leaves out.
+    let heads = || -> Result<String, String> {
+        let left_out: Vec<Vec<usize>> = (0..4)
+            .map(|at| {
+                let camera = camera_layers(at, 4);
+                (0..4)
+                    .filter(|&head| !camera.intersects(&hidden_layer(None, head)))
+                    .collect()
+            })
+            .collect();
+        let alone = camera_layers(0, 1) == RenderLayers::default();
+        sim::probe::check(
+            left_out == [[0], [1], [2], [3]] && alone,
+            format!(
+                "the heads each camera leaves out {left_out:?}; \
+                 one player's camera is as before {alone}"
+            ),
+        )
+    };
+    vec![
+        (
+            "a head seen again is on the layers it was on before",
+            looked_through(),
+        ),
+        ("each player's camera leaves out their own head", heads()),
+    ]
 }
 
 /// How much smaller the own muzzle flashes play before the eyes than JA
 /// plays them (its flashes are sized to be seen from its camera).
 pub const FLASH_SCALE: f32 = 0.4;
 
-/// Whose eyes the camera looks through this frame, if anyone's.
+/// Whose eyes the camera looks through this frame, if anyone's. Then whose
+/// eyes the cameras of the further players on this machine look through
+/// (splitscreen).
 #[derive(Resource, Default)]
-pub struct Eyes(pub Option<SimId>);
+pub struct Eyes(pub Option<SimId>, pub Vec<SimId>);
+
+impl Eyes {
+    /// Whether any player here looks through the eyes of `id`.
+    pub fn through(&self, id: SimId) -> bool {
+        self.0 == Some(id) || self.1.contains(&id)
+    }
+}
 
 /// The eye's state from frame to frame.
 #[derive(Default)]
 pub(crate) struct FirstPerson {
+    /// The player on this machine who looks, 0 for the first. Only their
+    /// camera leaves out the head (`head_layer`).
+    player: usize,
     /// The eye's eased offset from the eye height over the origin (game
     /// space, metres), following the drawn head.
     offset: Option<Vec3>,
@@ -1031,6 +1092,14 @@ impl FirstPerson {
         crate::fp_tune::get().near
     }
 
+    /// The eye of player `at` on this machine, 0 for the first.
+    pub fn of_player(at: usize) -> FirstPerson {
+        FirstPerson {
+            player: at,
+            ..FirstPerson::default()
+        }
+    }
+
     /// Keeps `parts` (`Unseen`) and `splits` (`HideSplitHead`) from the eye,
     /// showing again what was kept from it and is not among them, without
     /// wiping the planned eye/offset state.
@@ -1045,10 +1114,12 @@ impl FirstPerson {
             commands.entity(split).try_remove::<HideSplitHead>();
         }
         for &part in &parts {
-            commands.entity(part).try_insert(Unseen);
+            commands.entity(part).try_insert(Unseen(self.player));
         }
         for &split in &splits {
-            commands.entity(split).try_insert(HideSplitHead);
+            commands
+                .entity(split)
+                .try_insert(HideSplitHead(self.player));
         }
         self.hidden = parts;
         self.hidden_splits = splits;
@@ -1076,6 +1147,7 @@ impl FirstPerson {
     /// from the last is shown again when another camera takes the view).
     pub fn restart(&mut self) {
         *self = FirstPerson {
+            player: self.player,
             hidden: std::mem::take(&mut self.hidden),
             hidden_splits: std::mem::take(&mut self.hidden_splits),
             cut: self.cut.take(),

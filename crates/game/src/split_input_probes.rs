@@ -1,8 +1,6 @@
 //! The probes of `split_input`: two players on one machine, each heard
 //! through their own devices alone.
 
-use bevy::input::keyboard::KeyCode;
-
 use super::*;
 use crate::settings::Action;
 use sim::probe::check;
@@ -115,6 +113,9 @@ pub fn probes() -> sim::probe::Checks {
         ("split_pad_unplugged", unplugged()),
         ("split_no_menus_reached", no_menus_reached()),
         ("split_one_player_as_before", one_player()),
+        ("split_devices_given", devices_given()),
+        ("split_keyboard_given", keyboard_given()),
+        ("split_view_key", view_key()),
     ]
 }
 
@@ -300,5 +301,148 @@ fn one_player() -> Result<String, String> {
     check(
         heard == [[true], [true]],
         format!("each controller's jump {heard:?}"),
+    )
+}
+
+impl Table {
+    /// With settings kept in no file, as `give` changes them.
+    fn with_settings(mut self) -> Table {
+        self.app.insert_resource(Settings::defaults());
+        self
+    }
+
+    fn give(&mut self, pad: Option<&str>, at: usize) {
+        let mut settings = self.app.world_mut().resource_mut::<Settings>();
+        give(&mut settings, pad, at);
+        // Given in the first frame, connected where it went in the next.
+        self.app.update();
+        self.app.update();
+    }
+
+    /// `Space`, down or up, as the window sends it.
+    fn space(&mut self, down: bool) {
+        self.key((KeyCode::Space, Key::Space), down);
+    }
+
+    /// A key, down or up, as the window sends it.
+    fn key(&mut self, (key_code, logical_key): (KeyCode, Key), down: bool) {
+        use bevy::input::ButtonState;
+        let window = self.app.world_mut().spawn_empty().id();
+        self.app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key,
+            state: match down {
+                true => ButtonState::Pressed,
+                false => ButtonState::Released,
+            },
+            text: None,
+            repeat: false,
+            window,
+        });
+        self.app.update();
+    }
+
+    /// Who jumps by the jump button of each controller.
+    fn jumpers(&mut self) -> Vec<Vec<bool>> {
+        (0..self.pads.len())
+            .map(|pad| {
+                self.button(pad, GamepadButton::South, true);
+                let held = self.held(Action::Jump);
+                self.button(pad, GamepadButton::South, false);
+                held
+            })
+            .collect()
+    }
+}
+
+/// Each controller goes to any player it is given to, and the player who had
+/// it has it no more. The next start of the game gives them out the same
+/// way, and a controller held down as it changes hands is let go.
+fn devices_given() -> Result<String, String> {
+    let mut table = Table::new(3).with_settings();
+    for _ in 0..4 {
+        table.plug();
+    }
+    let names: Vec<String> = table.seats(|seats| {
+        (seats.pads().iter())
+            .map(|(name, _)| name.clone())
+            .collect()
+    });
+    let wanted = [2, 0, 3, 1];
+    table.button(0, GamepadButton::South, true);
+    for (pad, at) in wanted.into_iter().enumerate() {
+        table.give(Some(&names[pad]), at);
+    }
+    let let_go = table.held(Action::Jump) == [false; 4];
+    table.button(0, GamepadButton::South, false);
+    let of = |jumpers: Vec<Vec<bool>>| -> Vec<Vec<usize>> {
+        let who = |held: Vec<bool>| (0..held.len()).filter(|at| held[*at]).collect();
+        jumpers.into_iter().map(who).collect()
+    };
+    let now = of(table.jumpers());
+    let settings = table.app.world().resource::<Settings>().clone();
+    let mut again = Table::new(3);
+    again.app.insert_resource(settings);
+    for _ in 0..4 {
+        again.plug();
+    }
+    let later = of(again.jumpers());
+    let want: Vec<Vec<usize>> = wanted.into_iter().map(|at| vec![at]).collect();
+    check(
+        now == want && later == want && let_go,
+        format!("given to {want:?}: {now:?}, at the next start {later:?}; let go {let_go}"),
+    )
+}
+
+/// The keyboard given to the second player plays for them alone, and the
+/// controller is the first player's. While the first player has no
+/// controller the keyboard stays theirs, and the second player waits.
+fn keyboard_given() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    table.give(None, 1);
+    table.space(true);
+    let kept = table.held(Action::Jump);
+    table.space(false);
+    let waits = table.seats(|seats| seats.lost());
+    table.plug();
+    let plays = table.seats(|seats| seats.lost());
+    table.space(true);
+    let by_key = table.held(Action::Jump);
+    table.give(None, 0);
+    let after = table.held(Action::Jump);
+    table.space(false);
+    table.give(None, 1);
+    let by_pad = table.jumpers();
+    check(
+        kept == [true, false]
+            && waits == Some(1)
+            && plays.is_none()
+            && by_key == [false, true]
+            && after == [false, false]
+            && by_pad == [[true, false]],
+        format!(
+            "with no controller the keyboard plays {kept:?} and player {waits:?} waits; with \
+             one {plays:?}, the keyboard plays {by_key:?}, given back while held {after:?}, \
+             the controller plays {by_pad:?}"
+        ),
+    )
+}
+
+/// The key for first or third person changes the camera of the player who
+/// pressed it, in their own settings, and nobody else's.
+fn view_key() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    table.plug();
+    table.give(None, 1);
+    let mut views = Vec::new();
+    for _ in 0..3 {
+        let settings = table.app.world().resource::<Settings>();
+        views.push([0, 1].map(|at| settings.of_player(at).first_person()));
+        table.key((KeyCode::F1, Key::F1), true);
+        table.key((KeyCode::F1, Key::F1), false);
+    }
+    check(
+        views == [[false, false], [false, true], [false, false]],
+        format!("first person for each player before, after one press and after two: {views:?}"),
     )
 }

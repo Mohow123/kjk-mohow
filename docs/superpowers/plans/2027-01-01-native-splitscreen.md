@@ -103,18 +103,25 @@ About 20 places stop working with a second scene camera, and about as many use t
 
 ## Design decisions
 
-### Player state becomes components on a player entity
+### Each further player has a small world of their own
 
-Each local player is an entity with a `LocalPlayer { seat, area }` component. Their `Actions`, aim, target, lock-on, camera rig and `Ui` become components on that entity. Systems loop over the players. A game with one player has one such entity and behaves as it does now.
+The first player's state stays in the global resources, where the game keeps it today. Each further player has a second, small Bevy `World` (`split_input::Further`). It already reads that player's controller. It also gets that player's `Actions`, seat, aim, target and `Ui`, and runs its own copies of the systems that read a player's input, fill in the HUD and step the menus. What the players share, such as the latest snapshot of the game and the characters in `View`, is lent to that world while its systems run. The menus and the HUD produce lists of things to draw (`DrawList`), and the game's own world draws each player's lists into that player's part of the window.
 
-The alternative was to keep the global resources and run the same systems twice, swapping the resources in between. That is quicker to start, but it is not safe here. The game crate has over 160 uses of `Local` system state, which both runs would share, and a message reader would give each message only to the first run.
+The camera is the one exception. `View` stays in the game's world and keeps a second set of camera state for each further player, which the same camera code moves (`play_view::further`).
+
+Two other ways were considered:
+
+- Turning the player state into components on a player entity. It means changing about 100 files that upstream changes every week, so every merge from upstream would conflict.
+- Running the same systems twice in one world with the resources swapped in between. The game crate has over 160 uses of `Local` system state, which both runs would share, and a message reader would give each message only to the first run. Systems in a world of their own have their own `Local` state and their own readers, so this problem does not exist there.
+
+A game with one player has no second world and behaves as it does now.
 
 ### Nothing assumes two players
 
 Phases 1 to 7 are built and tested for two players, but the code must work for any number from one to four.
 
 - Seats, clients, devices, cameras, HUDs and menus are lists with one entry for each local player. No code has a "player 2" case.
-- The layout is a list of areas of the window, one for each player. `LocalPlayer` holds the number of its area, not "top" or "bottom".
+- The layout is a list of areas of the window, one for each player. A player is known by the number of their area, not by "top" or "bottom".
 - Each system in the renderer table takes a list of cameras, not a pair.
 - The conversation rule is "the main character's player takes over from any other player". It does not name seat 1.
 
@@ -176,44 +183,59 @@ This phase touches only the simulation and can run beside Phases 1, 3 and 4.
 3. Keep key bindings, look speed, inverted look and vibration for each player.
 4. Pause and show a message when an assigned gamepad disconnects.
 
-Steps 1, 2 and 4 are done (`game::split_input`). Step 3 is done for the bindings and the stick settings (`Settings::of_player` and `Settings::apply_for`). The settings file keeps them for each player (`p2.pad.jump`). The menu page for them is part of Phase 6. Vibration for each player needs the player state of Phase 4.
+Steps 1, 2 and 4 are done (`game::split_input`). Step 3 is done for every personal setting (`Settings::of_player` and `Settings::apply_for`). The settings file keeps them for each player (`p2.pad.jump`). The menu for them is part of Phase 6. Vibration for each player needs the player state of Phase 4.
 
 **Done when** probes show that no button on one gamepad changes the other player's command, and that two gamepads work with no keyboard.
 
 ### Phase 4. Player state
 
-This is the largest phase, and it changes nothing a player can see. Merge it as a series of small pull requests, in this order:
+Give each further player's world what the first player's systems have, in this order:
 
-1. The `LocalPlayer` entity and `OwnSeat`.
-2. Aim, targeting, lock-on and aim assist.
-3. The split of `View` into shared characters and one camera rig for each player.
+1. The seat, and the camera of each player. Done (`play_view::further`).
+2. What is lent from the game's world and returned to it: the latest snapshot, `View`, the game's assets for the menus, and the settings.
+3. Aim, targeting, lock-on and aim assist.
 4. The action bar, the selected power and use prompts.
 5. `Ui`, `UiOpen` and `UiIntents`, so that an action from a menu is sent for the seat that opened it.
-6. Screen effects that belong to one player, such as camera shake, screen flashes and speed blur.
+6. Screen effects that belong to one player, such as camera shake, screen flashes and speed blur, and the vibration of that player's controller.
 7. The camera, rig, HUD and blur in `MinigameView`, which holds one player's race or gun today.
 
-**Done when** the player state listed above no longer lives in global resources, and the single player replay and screenshot checks give the same results as before.
+**Done when** each further player can aim, target and use everything in the list, and the single player replay and screenshot checks give the same results as before.
 
 ### Phase 5. Two views
 
-1. Draw each player's view into its own image and put the two halves on the window. Draw a black line between the halves, 4 pixels thick on a 1080p screen and scaled with the height of the window. Take its pixels from both halves equally, so that it covers no part of a view or a HUD. Leave it out while one view fills the screen. Four players get a line in both directions.
+1. Draw each player's view into its own image and put the two halves on the window. Draw a thin black line between the halves, like the one in Halo Infinite (owner, 2027-01-02). It is 2 pixels thick on a 1080p screen and grows with the height of the window. Take its pixels from both halves equally, so that it covers no part of a view or a HUD. Leave it out while one view fills the screen. Four players get a line in both directions.
 2. Make the changes in the renderer table above, starting with the simplest version of each.
-3. Hide a character for the camera that is too close to it, but not for the other player's camera.
-4. Add a field of view setting for splitscreen. Each half of a 16:9 screen is 32:9. At today's vertical angle of about 65 degrees, the horizontal angle would be about 132 degrees. A vertical angle of 45 degrees gives about 112 degrees.
+3. Let each player choose first person or third person, and change it at any time. One player can use first person while the other uses third person.
+   - In first person the game moves the head of the player's own character to a drawing layer that belongs to that player. Every other player's camera draws that layer, so that only its own player misses the head (`first_person::camera_layers`, done).
+   - Each player has an eye of their own, which follows the head and holds the gun up before it (`FirstPerson`, `Cast::eye`).
+   - A character has one pose for all the views. A character whose player uses first person therefore holds a gun as first person needs it in the other player's view too.
+   - Hide a character in the same way for a third person camera that is too close to it.
+4. Change the field of view with the shape of each view, without a setting. Each half of a 16:9 screen is 32:9 when one is above the other. At today's vertical angle of about 65 degrees, the horizontal angle would be about 132 degrees. A vertical angle of 45 degrees gives about 112 degrees. Two halves side by side are 8:9, and a vertical angle of 80 degrees gives a horizontal one of about 73 degrees.
 5. Turn off FSR, DLSS and frame generation in splitscreen, and say so in the graphics menu.
+6. Let two players choose between one half above the other, which is the default, and two halves side by side. A half beside another is 960 pixels wide on a 1080p screen, so the HUD and the menus must also fit that shape in Phase 6.
+7. Do not run the whole graphics pipeline once for each player (owner, 2027-01-02). Share every result that does not depend on where a camera looks, wherever the picture stays right.
+   - Once for all the views: the simulation, the characters' poses, models and textures on the graphics card, compiled shaders, light probes, the shadow maps of lamps, the choice of level of detail, particles' movement, water and cloth.
+   - Once for each view: which rooms are seen, the drawing of the scene itself, and effects that read the finished picture, such as ambient occlusion and bloom. Each works on a half with half the pixels.
+   - Measure each pass in the bench with one view and with two. A pass that does not depend on the camera and still runs twice is a bug.
 
 **Done when** two characters in different rooms both see correct rooms, lights, shadows and particles, and frame times stay within the limit agreed in Phase 0.
 
 ### Phase 6. HUD and menus
 
 1. Draw each player's HUD and menu stack into their own half. Limit the pointer to the half of the player with the mouse.
-2. Keep today's HUD layout. kjk already sizes the HUD and the menus by the height of the window, and they look the same in every shape from 4:3 to 32:9 (`draw::scale` and `draw::sized_width`). One half of a 16:9 screen is 32:9, so its width needs no work. Give the layout the size of the half in place of the size of the window.
+2. Keep today's HUD layout, and give it the size of the player's part in place of the size of the window.
+   - One above the other, a half of a 16:9 screen is 32:9. kjk already lays out the HUD and the menus for every shape from 4:3 to 32:9 (`draw::scale` and `draw::sized_width`), so the width needs no work. The HUD is sized by the height of the half. On a 1080p screen it is 67% as large as with the whole window, because the game never draws a layout pixel smaller than a screen pixel.
+   - Side by side, a half of a 16:9 screen is 8:9. That is narrower than 4:3, the narrowest shape the layout is made for. The HUD and the menus are sized there as in a 5:4 window of the same width, so that nothing overlaps or is cut off (`draw::scale`, done). On a 1080p screen that is 71% as large as with the whole window.
+   - Add a HUD size setting, which is each player's own.
 3. Fix the screens that the window check of Phase 0 found hard to read. Only the height is a problem. Each half is 540 pixels high on a 1080p screen and 400 on a Steam Deck. Use the text scale first, and scrolling where that is not enough.
 4. Define what happens when both players act on shared things. Credits and items belong to the party, so the simulation decides in seat order, and the other player's open menu refreshes.
 5. Keep saving, loading, the galaxy map and party selection with player 1. Player 2 sees them greyed.
-6. Give each player a Controls page of their own, opened from their own menu in their own half. It covers the button bindings, the stick speed, the inverted look, the dead zone and the vibration. A further player starts with a copy of the first player's controls, and changing one player's controls changes nobody else's. The controls of each player are saved.
-7. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
-8. Show shared messages once, and personal messages only in the half of the player they concern.
+6. Open the options menu for the player who opened it, in their own half. Every personal setting there is that player's own, and changing it changes nobody else's. The personal settings are the bindings of the keyboard and the controller, the stick and mouse speed, the inverted look, the vibration, the camera with its glide and distance, aim assist, the reticles, the HUD's layout and text size, the HUD's messages, the effects on the view such as camera shake, and how the character holds a weapon (`settings::personal`). Graphics, sound volume and the rules of the game stay the same for everybody, because the players share the window, the speakers and the world. Mark those pages as shared. A further player starts with a copy of the first player's settings. The saving is done (`Settings::apply_for`), and the menu is not.
+7. Give each player a power wheel of their own. It opens with that player's own button, lists the powers and items of that player's character, and answers only to that player's stick or mouse. Both players can have a wheel open at once. Neither wheel slows the world down, which is already the rule in a game of two or more players.
+   - The wheel stands in the middle of its player's half, and no part of it may reach past the edge of that half. The wheel takes its size from the height of the half. It is as large as the half has room for, in both directions of the split and in every shape of window, and never larger than it is for one player (`screens::wheel::unit`).
+   - A probe checks the largest wheel, with every entry and an open arc, in the halves of every shape of window from 4:3 to 32:9, one above the other and side by side.
+8. Open character creation, the second class choice and the Your Character screen in the half of the player they are for.
+9. Show shared messages once, and personal messages only in the half of the player they concern.
 
 **Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Computer terminals are checked in Phase 7. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
@@ -232,7 +254,8 @@ This is the largest phase, and it changes nothing a player can see. Merge it as 
 
 ### Phase 8. Sound, joining and minigames
 
-1. Play each world sound once, from the position of the nearer player. Play music, conversations and menu sounds once.
+1. Play each world sound once, as loud as the nearer player hears it. With the halves side by side, turn it a little toward that player's side of the speakers. With one half above the other, keep the direction the nearer player hears. Play music and conversations once.
+   - Give each player's own sounds (a menu, a notification, a level gained) a small difference in pitch, so that the players can tell whose half a sound came from. Side by side, they also come from that player's side. Playing them on the speaker of a controller that has one is a later addition, because the game's input library (gilrs) offers no way to do it.
 2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
 3. Add a Devices screen, which shows players 1 to 4 and every connected device. Each controller, and the keyboard with the mouse, can be given to any player. A device belongs to one player at a time, so giving it to another player takes it from the first. Pressing a button on a device marks it on the screen, so that two controllers of the same kind can be told apart. The screen opens from the join screen and from the pause menu. The assignment is saved. Without one, the second player has the last controller connected, and the first player has the keyboard, the mouse and the remaining controllers.
 4. Pazaak opens in the half of the player who plays it.
@@ -311,7 +334,13 @@ The first version that two people can try is the end of Phase 5. It has two play
 - A thin black line separates the halves, and it covers no part of a HUD. The owner asked to follow what other games do. Ready-made splitscreen kits for Unity and Unreal draw a thin line between the views. Players of Call of Duty: Black Ops III on PC reported that its bar hid the timer, so the line here has pixels of its own. Our sources did not describe the line of other big games (2027-01-01).
 - The halves do not merge when the two characters stand close together, as they do in Baldur's Gate 3 since its Patch 7. Each player here turns their own camera behind their character, and a merged view would take that away from one of them (2027-01-01).
 - The conversation screen can also draw in one half, so that later work can add separate conversations for two players at once. Every conversation still takes the whole screen by default (owner, 2027-01-02).
-- Each player can set their own controls in the menu (owner, 2027-01-02).
+- Each player has their own settings wherever that makes sense, not only controls, and changes them in the menu (owner, 2027-01-02).
+- The halves can be one above the other or side by side, the field of view follows the shape of the view, and the line between them stands out (owner, 2027-01-02).
+- Each player chooses first person or third person for their own view (owner, 2027-01-02).
+- The HUD and the menus stand where they do for one player in a window of the same shape as the player's part (owner, 2027-01-02).
+- Each player's power wheel works as it does for one player and stays inside that player's part of the window (owner, 2027-01-02).
+- Each player's own sounds can be told apart, and world sounds follow the nearer player (owner, 2027-01-02).
+- The views share the simulation, the shadow maps and the level of detail where they can (owner, 2027-01-02).
 - Each controller, and the keyboard with the mouse, can be given to any player from 1 to 4 (owner, 2027-01-02).
 - Menus leave the world running (owner, 2027-01-01).
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).

@@ -859,6 +859,10 @@ pub struct WheelView {
     /// While a controller plays, the bumpers that turn the ring back and
     /// on (LB and RB), drawn as that controller's buttons.
     pub bumpers: Option<[String; 2]>,
+    /// In splitscreen, how many times as high as the player's part the whole
+    /// window is. The wheel is then drawn as large as that part has room for
+    /// (`screens::wheel::unit`). None for a player with the whole window.
+    pub parts_high: Option<f32>,
 }
 
 /// An action bar slot as the HUD draws it.

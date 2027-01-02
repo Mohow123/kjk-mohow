@@ -1099,6 +1099,7 @@ pub(crate) fn show(
         pointer: wheel.pointer.into(),
         stick_in_arc: wheel.by_stick && wheel.in_arc,
         bumpers: wheel_badges(actions.as_deref(), pad_map.as_deref()),
+        parts_high: kjk_game::split_views::parts_high(),
     });
 }
 

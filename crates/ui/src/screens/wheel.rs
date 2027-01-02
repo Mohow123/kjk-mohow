@@ -25,7 +25,9 @@
 //! - A small dot shows where the player points. It is drawn like the HUD's
 //!   own crosshair dot (`hud::dot_at`), a little larger, at the pointer.
 //!
-//! All sizes are fractions of the frame's height, called H here.
+//! All sizes are fractions of H. H is the frame's height for a player who has
+//! the whole window. In splitscreen it is as large as the player's part of
+//! the window has room for (`unit`).
 
 use fmt_odyssey::gui::{Control, Gui, align};
 
@@ -174,6 +176,27 @@ impl Ring {
     pub fn arc_step(&self) -> f32 {
         (PITCH / self.arc()).to_degrees()
     }
+}
+
+/// How much of the shorter side of a player's part of the window the whole
+/// wheel takes in splitscreen. The rest is a margin round it.
+const FILLS: f32 = 0.96;
+
+/// H, in pixels of a frame of `size` (width, height).
+///
+/// With the whole window it is the frame's height. In splitscreen the wheel,
+/// with an arc of items open beyond its ring, takes `FILLS` of the shorter
+/// side of its player's part, so it never reaches past the part's edge. H is
+/// at most the height of the whole window (`parts_high` times the part's
+/// own), so the wheel is never larger than it is for one player.
+pub fn unit(size: (f32, f32), ring: &Ring, parts_high: Option<f32>) -> f32 {
+    let (width, height) = size;
+    let Some(parts) = parts_high else {
+        return height;
+    };
+    // To the far corner of the largest item on the arc.
+    let outer = ring.arc() + ARC_ENTRY.max(ENTRY * LIT_SIZE) * std::f32::consts::FRAC_1_SQRT_2;
+    (FILLS * width.min(height) / (2.0 * outer)).min(parts * height)
 }
 
 /// What the centre label says when the wheel has nothing to offer. No line
@@ -454,12 +477,12 @@ pub fn draw(gui: &Gui, wheel: &WheelView, pixel: f32, painter: &mut Painter) -> 
         size: (width as f32, height as f32),
         ..DrawList::default()
     };
-    let tall = height as f32;
-    let centre = [width as f32 / 2.0, tall / 2.0];
+    let centre = [width as f32 / 2.0, height as f32 / 2.0];
     let entries = wheel.entries.len();
     let groups: Vec<u8> = wheel.entries.iter().map(|entry| entry.group).collect();
     let ring = Ring::shown(&groups, wheel.first);
     let shown = ring.angles.len();
+    let tall = unit(out.size, &ring, wheel.parts_high);
     let [x, y] = wheel.pointer;
     let mut pointer = [centre[0] + x * tall, centre[1] - y * tall];
     let lit = wheel.at.and_then(|at| ring_slot(at, wheel.first, entries));
@@ -523,6 +546,6 @@ pub fn draw(gui: &Gui, wheel: &WheelView, pixel: f32, painter: &mut Painter) -> 
     }
     let tint = painter.interface_colour();
     out.quads
-        .extend(dot_at(pointer, tall, POINTER_RADIUS, pixel, tint));
+        .extend(dot_at(pointer, height as f32, POINTER_RADIUS, pixel, tint));
     out
 }

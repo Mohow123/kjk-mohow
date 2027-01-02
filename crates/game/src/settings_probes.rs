@@ -7,7 +7,7 @@ use sim::probe::check;
 pub(super) fn checks() -> sim::probe::Checks {
     vec![
         ("input names", input_names()),
-        ("each player's controls", player_controls()),
+        ("each player's settings", player_settings()),
         ("chord names", chord_names()),
         ("chords read", chords_read()),
         ("reversed mouse", reversed_mouse()),
@@ -1689,12 +1689,14 @@ fn next_feat_style() -> Result<String, String> {
     )
 }
 
-/// Each player on this machine has controls of their own, kept in the file:
+/// Each player on this machine has personal settings, kept in the file:
 /// - The second player starts with a copy of the first player's.
-/// - A control one of them changes changes nobody else's.
+/// - A control, a camera setting or a reticle that one of them changes
+///   changes nobody else's.
 /// - They are the same after the game is closed and started again.
-/// - A setting that is no control is everybody's.
-fn player_controls() -> Result<String, String> {
+/// - A setting of the world, such as the autosave, is everybody's.
+/// - Every setting named as personal exists.
+fn player_settings() -> Result<String, String> {
     use bevy::input::gamepad::GamepadButton;
     let folder = std::env::temp_dir().join(format!("kjk-player-controls-{}", std::process::id()));
     std::fs::create_dir_all(&folder).map_err(|why| why.to_string())?;
@@ -1707,6 +1709,8 @@ fn player_controls() -> Result<String, String> {
     settings.apply_for(1, "pad.invert", "true");
     settings.apply("pad.use", "RightThumb");
     settings.apply_for(1, "game.autosave", "false");
+    settings.apply_for(1, camera_tune::GLIDE, "false");
+    settings.apply_for(1, ui::draw::RETICLE_MELEE, "true");
     let again = Settings::load_from(Some(file));
     let jump = |settings: &Settings| {
         settings
@@ -1720,6 +1724,12 @@ fn player_controls() -> Result<String, String> {
     let used = [uses(&first), uses(&second)];
     let inverted = [first.pad().invert, second.pad().invert];
     let third = again.of_player(2).pads() == first.pads();
+    let glides = [first.camera().glide, second.camera().glide];
+    let reticles = [&first, &second].map(|own| own.on(ui::draw::RETICLE_MELEE));
+    let known = Settings::default_values();
+    let unknown: Vec<&str> = (PERSONAL_ALONE.into_iter())
+        .filter(|key| *key != "game.controls_preset" && !known.contains_key(*key))
+        .collect();
     let shared = again.value("game.autosave") == Some("false");
     let _ = std::fs::remove_dir_all(&folder);
     check(
@@ -1729,10 +1739,14 @@ fn player_controls() -> Result<String, String> {
             && used[1] != used[0]
             && inverted == [false, true]
             && third
+            && glides[0] != glides[1]
+            && reticles == [false, true]
+            && unknown.is_empty()
             && shared,
         format!(
             "copied {copied}; loaded again, jump {jumps:?}, use {used:?}, inverted {inverted:?}; \
-             a third player has the first's {third}; the autosave is everybody's {shared}"
+             a third player has the first's {third}; the autosave is everybody's {shared}; \
+             camera glide {glides:?}; reticle for melee {reticles:?}; not settings {unknown:?}"
         ),
     )
 }
