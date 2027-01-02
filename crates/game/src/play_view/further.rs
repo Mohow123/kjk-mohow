@@ -370,7 +370,7 @@ impl View {
                     && self.camera_mode == CameraMode::First
                     && self.me.is_some()
                     && self.watched == self.me
-                    && seat.is_some_and(|seat| talk_shown(self, seat).is_none());
+                    && seat.is_some_and(|seat| self.talk_of(seat).is_none());
                 let planning = if through {
                     own_planning(self, times, None, dt)
                 } else {
@@ -422,9 +422,7 @@ impl View {
                 && self.watched == self.me
                 && self.camera_mode == CameraMode::Third
                 && self.history.last().is_some_and(|newest| {
-                    let talks = eye
-                        .seat
-                        .is_some_and(|seat| talk_shown(self, seat).is_some());
+                    let talks = eye.seat.is_some_and(|seat| self.talk_of(seat).is_some());
                     newest.minigame.is_none() && !talks
                 });
             if !self.following {
@@ -455,9 +453,19 @@ impl View {
             .collect()
     }
 
+    /// The conversation that a further player's screen shows.
+    pub(super) fn talk_of(&self, seat: sim::Seat) -> Option<&sim::script::dialogue::Conversation> {
+        self.history.last()?.talk_for(seat)
+    }
+
     /// Each further player's camera at `ms`, none for one with nobody to
-    /// follow.
-    pub(super) fn further_shots(&self, ms: f64) -> FurtherShots {
+    /// follow. `film` is where the camera of a seat's conversation stands, as
+    /// that of a computer's camera picture does.
+    pub(super) fn further_shots(
+        &self,
+        ms: f64,
+        film: &dyn Fn(sim::Seat) -> Option<TalkShot>,
+    ) -> FurtherShots {
         let shots = (1..).zip(&self.further).map(|(player, eye)| {
             // The droid they fly, else the body they watch (`subject`).
             let droid = (eye.seat).and_then(|seat| cast::remote_in(&self.history, seat, ms));
@@ -470,6 +478,7 @@ impl View {
                 return None;
             }
             let soles = cast::soles(at.origin);
+            let filmed = eye.seat.and_then(film);
             // Free of the character or locked on, the camera aims along its
             // own line, as the first player's does (`place_camera`).
             let orbit = match eye.loose || eye.locked {
@@ -478,10 +487,10 @@ impl View {
             };
             let ((eye_at, angles, fov), look) = camera_shot(
                 (&eye.camera, orbit, CameraMode::Third),
-                (None, None, eye.through),
+                (None, filmed, eye.through),
                 (soles, eye.fov()),
             );
-            let look = look.filter(|_| !flies && eye.watched == eye.me);
+            let look = look.filter(|_| !flies && filmed.is_none() && eye.watched == eye.me);
             let aim = look.map_or([0; 3], |look| {
                 let player = sim::motion::MotionState {
                     origin: at.origin,
@@ -494,12 +503,12 @@ impl View {
                 eye: eye_at,
                 angles,
                 fov,
-                near: match eye.through {
+                near: match eye.through.filter(|_| filmed.is_none()) {
                     Some(_) => eye.first.near(),
                     None => crate::scene::view_clip().near,
                 },
                 aim,
-                first: eye.through.is_some(),
+                first: eye.through.is_some() && filmed.is_none(),
                 look,
                 hands: eye.hands,
                 gun: (look.and(eye.me)).and_then(|me| {

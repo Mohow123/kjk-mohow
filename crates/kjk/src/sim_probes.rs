@@ -43,6 +43,7 @@ const GROUPS: &[Group] = &[
     ("pad", kjk_game::pad::probes),
     ("split input", kjk_game::split_input::probes),
     ("split views", kjk_game::split_views::probes),
+    ("camera cut rooms", crate::probes::camera_cut_rooms),
     ("split screens", kjk_game::player_screens::probes),
     #[cfg(feature = "combat-action")]
     ("split wheels", game_action_hud::further_wheel_probes),

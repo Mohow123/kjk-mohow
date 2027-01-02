@@ -35,6 +35,7 @@ pub fn cut_probes() -> Checks {
         ("cut_thresholds", cut_thresholds()),
         ("cut_picks_on_the_same_frame", cut_picks_on_the_same_frame()),
         ("small_move_keeps_the_rooms", small_move_keeps_the_rooms()),
+        ("second_players_rooms", second_players_rooms()),
     ]
 }
 
@@ -359,5 +360,33 @@ fn small_move_keeps_the_rooms() -> Result<String, String> {
     check(
         before == [0, 1, 3] && after == [0, 1, 3],
         format!("before the move {before:?}, after it {after:?}; wanted [0, 1, 3] both times"),
+    )
+}
+
+/// The first player's camera stands in room a, where rooms a and b and the
+/// sky d show. The second player's camera stands in room c, 20 metres away,
+/// on the same frame. While the window is split, the rooms of both show.
+/// Once one view fills the window, the second player's rooms are not asked
+/// for any more.
+fn second_players_rooms() -> Result<String, String> {
+    use crate::play_view::further::{FurtherShot, FurtherShots};
+    use crate::split_views::Parts;
+    let mut app = cut_app(Vec3::new(5.0, 5.0, 1.6));
+    app.insert_resource(FurtherShots(vec![Some(FurtherShot {
+        eye: [25.0, 5.0, 1.6],
+        ..FurtherShot::still()
+    })]));
+    let alone = frame_with_eye(&mut app, None);
+    app.insert_resource(Parts::halves());
+    let split = frame_with_eye(&mut app, None);
+    app.insert_resource(Parts::default());
+    app.update();
+    let kept = app.world().resource::<Culling>().further.len();
+    check(
+        alone == [0, 1, 3] && split == [0, 1, 2, 3] && kept == 0,
+        format!(
+            "one view {alone:?}, two views {split:?}, kept for one view again {kept}; wanted \
+             [0, 1, 3], [0, 1, 2, 3] and 0"
+        ),
     )
 }

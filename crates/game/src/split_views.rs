@@ -706,6 +706,20 @@ pub(crate) fn menu_whole(ui: &crate::ui_view::Ui) -> bool {
 #[derive(Resource, Default, PartialEq)]
 pub(crate) struct Parts(Vec<Rect>);
 
+impl Parts {
+    /// Whether one view fills the window.
+    pub(crate) fn whole(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Two players' halves, one above the other.
+    #[cfg(feature = "probes")]
+    pub(crate) fn halves() -> Parts {
+        let half = |top| Rect::new(0.0, top, 640.0, top + 200.0);
+        Parts(vec![half(0.0), half(200.0)])
+    }
+}
+
 /// Where the pointer is in player `at`'s part of the window, in logical
 /// pixels. None while it is in another player's part.
 pub(crate) fn pointer(window: Option<&Window>, parts: Option<&Parts>, at: usize) -> Option<Vec2> {
@@ -761,7 +775,15 @@ fn whole(world: &World) -> bool {
         || now.minigame.is_some()
         || movie.is_some_and(|movie| movie.0)
         || loading.is_some_and(|loading| loading.active)
-        || seats.into_iter().any(|seat| now.talk_for(seat).is_some())
+        || (seats.into_iter())
+            .filter_map(|seat| now.talk_for(seat))
+            .any(fills)
+}
+
+/// Whether `talk` fills the window. All do but a computer's screen that the
+/// simulation keeps in its user's part (`OneScreen::Conversations`).
+fn fills(talk: &sim::script::dialogue::Conversation) -> bool {
+    talk.party || talk.runs_on
 }
 
 fn vendor_upscaler(world: &World) -> bool {

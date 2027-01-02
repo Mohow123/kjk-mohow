@@ -35,7 +35,7 @@ Two players play one game on one computer, in one window. Player 1 has the top h
 9. A computer terminal takes the whole screen, as every conversation does. So do its security cameras and any cutscene that it starts. Only the player who used the terminal chooses its replies. A "Full-screen terminals" setting is on by default. With it off, a terminal and its security cameras stay in the half of the player who uses it, and the other player keeps playing. A cutscene that the terminal starts still takes the whole screen.
 10. The character who started the conversation makes the skill checks, also after a handover. When player 2 started it, a Persuade reply uses the Persuade skill of player 2's character.
 
-The first version is for two players on one computer. Phase 10 adds three and four players later. Splitscreen together with online guests, and a left and right split for two players, are not included.
+The first version is for two players on one computer. Phase 10 adds three and four players later. Phase 11 lets a splitscreen game be played together with online players, in this same pull request.
 
 ## What the code already has
 
@@ -276,7 +276,7 @@ Keep in each further player's world what is their own (`player_screens`), and ru
 5. Use a short fade between the two layouts. Do not split the screen for a moment between two conversations that follow each other. Use the same short fade at a handover that moves player 1's character, so that nobody sees it appear. A handover that moves nobody has no fade.
 6. Let either player skip a movie, and only the chooser skip conversation lines.
 7. Add the "Full-screen terminals" setting, on by default. It applies to both players. A terminal's security cameras follow the same setting as the terminal itself (owner, 2027-01-02). With the setting on, a camera's picture fills the whole window. With it off, the picture stays in the half of the player who uses the terminal. Build the terminal in one half after the full-screen terminal works. That player's view draws from the security camera for as long as the line lasts. The room the camera shows may be far from both characters, so it must be added to the visible rooms. The other player is not held.
-8. Build the conversation screen so that it draws into the area of one player or into the whole window. Its camera, its text and its replies take the size of that area and the player it belongs to, and nothing in it assumes one conversation at a time. The terminal in one half uses the same code. Keep a conversation in one half behind a developer setting, off by default. The simulation already runs separate conversations for two players at once (`OneScreen::Off`, the rules of online co-op), so later work only has to turn them on. Scenes that the game starts always take the whole window.
+8. Build the conversation screen so that it draws into the area of one player or into the whole window. Its camera, its text and its replies take the size of that area and the player it belongs to, and nothing in it assumes one conversation at a time. The terminal in one half uses the same code. Keep a conversation in one half behind a developer setting, off by default. After the two-player playtest it becomes the setting "Full-screen dialogue" on the Splitscreen Settings page, on by default. The setting changes side conversations only. With it off, a side conversation stays in the part of the player who started it, and the other players play on. Story conversations and cutscenes always take the whole window. The rule that tells a side conversation from a story conversation is still to be written, and has to be decided before the conversation opens. The simulation already runs separate conversations for two players at once (`OneScreen::Off`, the rules of online co-op), so later work only has to turn them on. Scenes that the game starts always take the whole window.
 
 **Done when** both players have started a story conversation, player 1 has taken one over from player 2, and the players have finished a trigger scene, a cutscene with its own camera, a computer terminal with its security cameras, a cutscene started from a computer terminal, and a conversation that changes the area. With "Full-screen terminals" off, one player can use a terminal and watch its security cameras while the other fights. With the developer setting on, each player can talk to a different character at the same time, each in their own half.
 
@@ -284,7 +284,7 @@ Keep in each further player's world what is their own (`player_screens`), and ru
 
 1. Play each world sound once, as loud as the nearer player hears it. With the halves side by side, turn it a little toward that player's side of the speakers. With one half above the other, keep the direction the nearer player hears. Play music and conversations once.
    - Give each player's own sounds (a menu, a notification, a level gained) a small difference in pitch, so that the players can tell whose half a sound came from. Side by side, they also come from that player's side. Playing them on the speaker of a controller that has one is a later addition, because the game's input library (gilrs) offers no way to do it.
-2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
+2. Add "Splitscreen" to the main menu, with a screen where player 2 presses a button to join and then creates a character, picks a saved one or picks a companion. Reuse the lobby and its rules from pull request 883, with player 2 in the second slot. Each slot records whether its player is on this computer or online, so that Phase 11 does not have to change the slots. In a new game, both players create their characters at the same time, each in their own half. Let player 2 also join from player 1's pause menu.
    - Let a further player leave from their own pause menu (owner, 2027-01-02). Their companion goes back to its AI (`Solo::remove_player`, done). When one player is left, the picture, the HUD and the menus take the whole window again, and the game runs as it does for one player, without the extra images. The setting of who has which controller is kept for the next time. A player can join again in the same way without a restart. Today the number of players is set only at the start (`split_views::set_players`), so it must be able to change during play.
 3. Add a Splitscreen Settings page to the options, built from the same list, font and sounds as the other options pages (owner, 2027-01-02). It opens from the last row of the Interface page. The owner suggested the camera page. That page already has nine buttons in a fixed space, and the list of the Interface page scrolls.
    - Done: "Split" (top and bottom, or left and right), "Assign Screens", and "Assign Controllers".
@@ -348,11 +348,29 @@ This phase starts after the two-player version is released, and only if Phase 0 
 
 **Done when** four people can join, play through two areas, talk, save, load and quit, with frame times inside the limit the owner agreed.
 
+### Phase 11. Splitscreen with online play
+
+This phase starts once Phases 8 and 9 are done, and does not wait for Phase 10. Its two halves are separate commits, so that the second can become a pull request of its own.
+
+Online friends join a splitscreen host:
+
+1. The lobby shows the host's local players and the online players in the same slots. All of them count towards the lobby's player limit.
+2. The rule that one conversation holds every player (`OneScreen`) applies to the whole session today. Make it apply only to the players who share a screen. Online players keep the rules of online co-op. Where players who share a screen and an online player are in one conversation, those who share the screen have one chooser among them, and the online player takes part as in online co-op.
+3. A full-screen menu or a disconnected controller does not pause the game while an online player is in it.
+4. Only the players on this computer have a part of the window. An online player never takes one, and sees their own game on their whole screen. Two local players and two online players therefore have a window split in two. Add a probe for this.
+
+A splitscreen pair joins another player's game:
+
+5. `net_join` has one player today. Give each further player there a connection, a character and a view of their own.
+6. The host's game is told which of its online players share a screen, so that the conversation rule of step 2 holds for them too.
+
+**Done when** two players on one computer and one online player can play through an area, talk, use a terminal, save and load, both with the pair hosting and with the pair joining. Online co-op without splitscreen must not change.
+
 ## Order of work
 
 Start from upstream's `main`, not from this fork's. The fork's `main` is from 2026-12-11, and upstream has since moved files and split crates. For example, the `launcher` crate became `kjk`.
 
-Phase 0 comes first. Phase 3 and the start of Phase 4 can follow at once. Phases 1 and 2 can run beside them once pull request 883 has merged. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 finish the two-player version. Phase 10 comes after its release.
+Phase 0 comes first. Phase 3 and the start of Phase 4 can follow at once. Phases 1 and 2 can run beside them once pull request 883 has merged. Phase 5 needs the split of `View` from Phase 4. Phase 6 needs Phases 3, 4 and 5. Phase 7 needs Phases 2, 5 and 6. Phases 8 and 9 finish the two-player version. Phase 10 comes after its release. Phase 11 needs Phase 8 and can come before Phase 10.
 
 The first version that two people can try is the end of Phase 5. It has two playable views, and no finished HUD for player 2.
 

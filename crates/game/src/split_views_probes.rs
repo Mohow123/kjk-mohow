@@ -11,6 +11,7 @@ pub fn probes() -> sim::probe::Checks {
         ("split_angle", angle()),
         ("split_menu_of_one", menu_of_one()),
         ("split_hud_corner", hud_corner()),
+        ("split_terminal_part", terminal_part()),
     ]
 }
 
@@ -228,5 +229,44 @@ fn hud_corner() -> Result<String, String> {
     check(
         seen == [[-533.0, 0.0], [20.0, -97.0], [0.0, 0.0]],
         format!("stacked, beside and 4:3 moved by {seen:?}"),
+    )
+}
+
+/// A conversation of the second player fills the window. A computer's screen
+/// that the simulation keeps in its user's part does not.
+fn terminal_part() -> Result<String, String> {
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let quiet = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?
+        .snapshot();
+    let second = quiet
+        .body(sim::Seat(1))
+        .ok_or("the second player has no body")?;
+    let fills = |party: Option<bool>| {
+        let mut snapshot = quiet.clone();
+        let talk = party.map(|party| sim::script::dialogue::Conversation {
+            party,
+            ..crate::combat_modes::probe_talk(second.id.0)
+        });
+        snapshot.talk.conversations.extend(talk);
+        let presented = sim::Presented::shared(std::sync::Arc::new(snapshot));
+        let mut world = World::new();
+        world.insert_resource(crate::sim_host::PresentedSnapshot(presented, Vec::new()));
+        world.insert_resource(crate::sim_host::OwnSeat(sim::Seat(0)));
+        world.insert_resource(crate::play_view::further::FurtherSeats(vec![Some(
+            sim::Seat(1),
+        )]));
+        whole(&world)
+    };
+    let seen = [None, Some(true), Some(false)].map(fills);
+    check(
+        seen == [false, true, false],
+        format!(
+            "one view in play, in the second player's conversation, and at their computer in \
+             their own part: {seen:?}"
+        ),
     )
 }

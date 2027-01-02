@@ -135,6 +135,13 @@ camera pictures. The player whose character it listens to answers, skips and
 leaves with their own controller or keyboard (`game::split_talk`). What the
 other players press picks nothing.
 
+With the setting `display.split_terminals_whole` off, a computer's screen and
+its camera pictures stay in its user's part of the window, and the other
+players play on. The simulation decides this when a player starts to use the
+computer (`OneScreen::Conversations`), so a change of the setting applies from
+the next computer. The rooms around every player's camera are shown, and those
+that a camera picture films too (`scene::show_further_rooms`).
+
 `kjk play --split pad` adds a player with a controller of their own
 (`game::split_input`). With one controller connected, the second player has it
 and the first plays with the keyboard and the mouse. With two, each player has

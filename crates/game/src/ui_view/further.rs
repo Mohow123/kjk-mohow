@@ -106,7 +106,10 @@ pub(super) fn compose(
         Option<Res<crate::split_views::Parts>>,
     ),
     running: Res<Running>,
-    presented: Option<Res<crate::sim_host::PresentedSnapshot>>,
+    (presented, replies): (
+        Option<Res<crate::sim_host::PresentedSnapshot>>,
+        Option<Res<crate::dialogue_view::ReplyInput>>,
+    ),
     (actions, screens): (Option<Res<crate::pad::Actions>>, Option<Res<InGameScreens>>),
     (mut intents, mut open): (ResMut<UiIntents>, ResMut<UiOpen>),
     heard: Option<ResMut<crate::ui_sounds::Heard>>,
@@ -182,7 +185,14 @@ pub(super) fn compose(
             other => intents.0.push(other),
         }
     }
-    let composed = over_play(ui, (frame.layers, frame.over), window, [false; 3], false);
+    let talking = replies.is_some_and(|replies| replies.active);
+    let composed = over_play(
+        ui,
+        (frame.layers, frame.over),
+        window,
+        [talking, false, false],
+        false,
+    );
     if let Some(files) = ui.assets.as_mut() {
         ui::draw::Textures::set_sizing(files, sizing);
     }

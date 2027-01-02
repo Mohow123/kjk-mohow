@@ -650,7 +650,7 @@ fn split_input() {
     #[cfg(not(feature = "rig"))]
     println!("split_input skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split input", &kjk_game::split_input::probes(), 19);
+    probed("split input", &kjk_game::split_input::probes(), 20);
 }
 
 /// The parts of the window that several players on one machine have

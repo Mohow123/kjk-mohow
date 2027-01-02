@@ -1459,7 +1459,7 @@ const V0_24_0_EFFECTS: [(&str, &str); 5] = [
     ("display.rt_reflections", "true"),
 ];
 
-const DEFAULTS: [(&str, &str); 103] = [
+const DEFAULTS: [(&str, &str); 104] = [
     ("mouse.sensitivity", "0.50"),
     ("pad.sensitivity", "0.50"),
     (ui::screens::options::ADS_SENSITIVITY, "1"),
@@ -1523,6 +1523,7 @@ const DEFAULTS: [(&str, &str); 103] = [
     (ui::screens::options::SPLIT_SIDE_BY_SIDE, "false"),
     (ui::screens::options::SPLIT_THREE_EQUAL, "false"),
     (ui::screens::options::SPLIT_MENUS_WHOLE, "false"),
+    (ui::screens::options::SPLIT_TERMINALS_WHOLE, "true"),
     (ui::screens::places::SETTINGS[0], "12"),
     (ui::screens::places::SETTINGS[1], "123"),
     (ui::screens::places::SETTINGS[2], "1234"),
@@ -2031,6 +2032,7 @@ fn page_keys(page: &str) -> &'static [&'static str] {
             ui::screens::options::SPLIT_SIDE_BY_SIDE,
             ui::screens::options::SPLIT_THREE_EQUAL,
             ui::screens::options::SPLIT_MENUS_WHOLE,
+            ui::screens::options::SPLIT_TERMINALS_WHOLE,
         ],
         ui::screens::places::NAME => &ui::screens::places::SETTINGS,
         // The window's mode and size alone: a start that did not get going

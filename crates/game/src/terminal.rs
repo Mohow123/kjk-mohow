@@ -37,6 +37,7 @@ use ui::skin::Source;
 use ui::vm::ComputerView;
 
 use crate::dialogue_view::{CONFIRM, ReplyInput, Watching, node_text, shown};
+use crate::player_screens::{FurtherPlayersRun, OwnResources, Phase, Running, fresh};
 use crate::settings::{Action as KeyAction, KeyMap};
 use crate::sim_host::{OwnSeat, PresentedSnapshot, SceneSwap};
 use crate::ui_view::{Ui, UiIntents};
@@ -51,13 +52,20 @@ impl Plugin for TerminalPlugin {
     fn build(&self, app: &mut App) {
         // The Debug Mode map's computer opens a page of its own.
         app.add_plugins(crate::debug_terminal::DebugTerminalPlugin);
+        app.own_resource::<ReplyInput>(fresh)
+            .own_resource::<Watching>(fresh)
+            .further_systems(Phase::Screens, |schedule| {
+                // A player's screens raise what they answer after this phase
+                // (`ui_view::further::compose`), for the next frame.
+                schedule.add_systems((own_answers(), show).chain().run_if(resource_exists::<Ui>));
+            });
         app.add_systems(
             Update,
             (
                 show.before(crate::ui_view::Stepped),
-                answers().after(crate::ui_view::Stepped).before(
-                    crate::player_screens::FurtherPlayersRun(crate::player_screens::Phase::Screens),
-                ),
+                answers()
+                    .after(crate::ui_view::Stepped)
+                    .before(FurtherPlayersRun(Phase::Screens)),
             ),
         );
     }
@@ -75,6 +83,21 @@ pub(crate) fn answers() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::syste
             .run_if(another_chooses),
     )
         .into_configs()
+}
+
+/// What a further player answers on a computer's screen in their own part of
+/// the window. Their pick goes to the host from their seat.
+pub(crate) fn own_answers()
+-> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (answer.run_if(crate::photo_mode::off), ask)
+        .chain()
+        .into_configs()
+}
+
+fn ask(mut input: ResMut<ReplyInput>, mut outgoing: ResMut<crate::loot::Outgoing>) {
+    if let Some(pick) = input.pick.take() {
+        outgoing.0.push(sim::action::Action::DialogPick(pick));
+    }
 }
 
 /// The line shown: the conversation, its entry, when it was shown.
@@ -239,15 +262,19 @@ fn show(
     own: Option<Res<OwnSeat>>,
     watching: Option<Res<Watching>>,
     map: Option<Res<KeyMap>>,
-    (swap, chooser): (
+    (swap, chooser, running): (
         Option<Res<SceneSwap>>,
         Option<Res<crate::split_talk::Chooser>>,
+        Option<Res<Running>>,
     ),
     mut ui: ResMut<Ui>,
     mut cache: Local<ShowCache>,
 ) {
     let ui = &mut *ui;
     let map = map.as_deref().unwrap_or(KeyMap::defaults());
+    // The first player's screens show what fills the window for everybody.
+    let presented = presented
+        .filter(|presented| running.is_none() || presented.0.current().talk.party().is_none());
     ui.vm.camera_feed = match (&presented, &own, &swap) {
         (Some(presented), Some(own), Some(swap)) => on_feed(
             presented.0.current(),

@@ -109,6 +109,9 @@ pub struct Culling {
     /// The rooms the VIS and the fog pick, before the occlusion queries
     /// (`room_queries`) leave out those hidden behind walls.
     picked: Vec<bool>,
+    /// The rooms that the further players' cameras show
+    /// (`show_further_rooms`). Empty while one view fills the window.
+    further: Vec<bool>,
     /// Where the camera stood (its place and turn, in Bevy's space) when
     /// the rooms were last picked, by `cull_rooms` or by
     /// `cull_rooms_at_cut`. `None` before the first pick.
@@ -145,6 +148,7 @@ impl Culling {
             bounds,
             shown: Vec::new(),
             picked: Vec::new(),
+            further: Vec::new(),
             picked_at: None,
             controlled_room: None,
             every_room: false,
@@ -162,6 +166,14 @@ impl Culling {
     /// each mesh outside the camera's view is still left out.
     fn show_every_room(&mut self, on: bool) -> bool {
         std::mem::replace(&mut self.every_room, on) != on
+    }
+
+    /// Adds to `shown` the rooms that the further players' cameras show.
+    fn with_further(&self, mut shown: Vec<bool>) -> Vec<bool> {
+        for (shows, further) in shown.iter_mut().zip(&self.further) {
+            *shows |= further;
+        }
+        shown
     }
 
     /// Shifts cached camera pose inside `Culling` by `-shift_bevy` on a
@@ -2550,6 +2562,7 @@ pub fn cull_rooms(
         ((camera.translation, camera.rotation), frustum),
         doors_moved || pose_changed,
     );
+    let shown = culling.with_further(shown);
     if shown != culling.shown {
         show_rooms(&mut rooms, &shown, primary_cell);
         culling.shown = shown;
@@ -2638,7 +2651,8 @@ fn show_rooms(
 pub fn add_cut_culling(app: &mut App) {
     app.add_systems(
         PostUpdate,
-        cull_rooms_at_cut
+        (cull_rooms_at_cut, show_further_rooms)
+            .chain()
             .after(bevy::transform::TransformSystems::Propagate)
             .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
     );
@@ -2702,11 +2716,68 @@ fn cull_rooms_at_cut(
             true,
         );
     }
-    if picked != culling.shown {
-        show_rooms(&mut rooms, &picked, primary_cell);
+    let shown = culling.with_further(picked.clone());
+    if shown != culling.shown {
+        show_rooms(&mut rooms, &shown, primary_cell);
     }
-    culling.shown.clone_from(&picked);
+    culling.shown = shown;
     culling.picked = picked;
+}
+
+/// Shows the rooms around the cameras of the further players here too, on the
+/// frame they move (`play_view::further`). They can stand far from the first
+/// player, and a computer's camera picture can show a room that no player is
+/// in. Each camera's rooms are picked by the same rule as the first player's,
+/// and are not asked of the occlusion queries, which know one camera.
+fn show_further_rooms(
+    scene: PrimaryScene,
+    (origin, frames): (Option<Res<RenderOrigin>>, Option<Res<ActiveFrameResolver>>),
+    (shots, parts): (
+        Option<Res<crate::play_view::further::FurtherShots>>,
+        Option<Res<crate::split_views::Parts>>,
+    ),
+    mut rooms: Query<(&RoomOf, &mut Visibility, Option<&CellMember>), Without<DormantCell>>,
+    mut culling: ResMut<Culling>,
+) {
+    let shots = (shots.as_deref())
+        .filter(|_| parts.is_some_and(|parts| !parts.whole()))
+        .filter(|shots| shots.0.iter().any(Option::is_some));
+    let (Some(shots), Some(loaded)) = (shots, scene.get()) else {
+        if !culling.further.is_empty() {
+            culling.further.clear();
+        }
+        return;
+    };
+    let all = &loaded.rooms;
+    if all.is_empty() || culling.shown.len() != all.len() {
+        return;
+    }
+    let default_origin = RenderOrigin::default();
+    let origin = origin.as_deref().unwrap_or(&default_origin);
+    let default_frames = ActiveFrameResolver::default();
+    let frames = frames.as_deref().unwrap_or(&default_frames);
+    let root = (scene.entry())
+        .and_then(|entry| cell_root_xform(entry.frame, entry.origin_mm, origin, frames))
+        .unwrap_or(CellRootXform::IDENTITY);
+    let mut further = vec![false; all.len()];
+    for shot in shots.0.iter().flatten() {
+        let at = crate::play_view::camera_at(shot.eye, shot.angles, Some(origin));
+        let eye = root.to_cell_local_game(at.translation);
+        let here = culling.eye_rooms(all, eye).filter(|_| !culling.every_room);
+        let picked = culling.pick(all, here.as_deref(), eye, fog_far(loaded));
+        for (shows, picked) in further.iter_mut().zip(picked) {
+            *shows |= picked;
+        }
+    }
+    if further == culling.further {
+        return;
+    }
+    culling.further = further;
+    let shown = culling.with_further(culling.shown.clone());
+    if shown != culling.shown {
+        show_rooms(&mut rooms, &shown, scene.cell());
+        culling.shown = shown;
+    }
 }
 
 /// The scene's 3D camera given way back to the main menu's `Camera2d` (mirror

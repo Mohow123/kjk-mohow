@@ -1784,9 +1784,13 @@ pub const SPLIT_THREE_EQUAL: &str = "display.split_three_equal";
 /// game, which then waits for it.
 pub const SPLIT_MENUS_WHOLE: &str = "display.split_menus_whole";
 
+/// The setting that gives a computer terminal, with its camera pictures, the
+/// whole window in a splitscreen game. Off, it stays in its user's part.
+pub const SPLIT_TERMINALS_WHOLE: &str = "display.split_terminals_whole";
+
 /// The Splitscreen Settings page's rows. Everybody on this computer plays by
 /// them, so none of them is one player's own.
-const SPLITSCREEN: [Line; 5] = [
+const SPLITSCREEN: [Line; 6] = [
     stepped_with_arrows(
         strings::SPLIT_LAYOUT,
         strings::SPLIT_LAYOUT_HELP,
@@ -1809,6 +1813,11 @@ const SPLITSCREEN: [Line; 5] = [
         SPLIT_MENUS_WHOLE,
         strings::SPLIT_MENUS,
         strings::SPLIT_MENUS_HELP,
+    ),
+    ticked_on_by(
+        SPLIT_TERMINALS_WHOLE,
+        strings::SPLIT_TERMINALS,
+        strings::SPLIT_TERMINALS_HELP,
     ),
     opens(
         strings::PLACES,

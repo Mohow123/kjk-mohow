@@ -3355,7 +3355,6 @@ fn draw(
             scene,
         };
         eyes.1 = view.look_further(&further_plans, &drawn, (ms, aspect), &mut commands);
-        commands.insert_resource(view.further_shots(ms));
     }
     let own = view.own.at(view.me);
     // What the bodies play keys their emitters (`own_fx`).
@@ -3503,25 +3502,32 @@ fn draw(
         + stim
             .as_deref()
             .map_or(0.0, crate::stim_fx::StimFx::fov_kick);
+    let filmed = TalkScene {
+        placed: &scene.cameras,
+        pull_backs: &scene.pull_backs,
+        models: &scene.cutscene_models,
+        drawn: &|node| {
+            let placed = globals.get(node).ok()?;
+            Some(crate::scene::to_game_world(
+                placed.translation(),
+                origin.as_deref(),
+            ))
+        },
+    };
     let talk = (!view.fixed)
         .then(|| {
-            talk_camera(
-                view,
-                seat.0,
-                (soles, ms),
-                &TalkScene {
-                    placed: &scene.cameras,
-                    pull_backs: &scene.pull_backs,
-                    models: &scene.cutscene_models,
-                    drawn: &|node| {
-                        globals.get(node).ok().map(|placed| {
-                            crate::scene::to_game_world(placed.translation(), origin.as_deref())
-                        })
-                    },
-                },
-            )
+            let talk = talk_shown(view, seat.0)?;
+            talk_camera(view, talk, (soles, ms), &filmed)
         })
         .flatten();
+    if !view.further.is_empty() {
+        let film = |seat| {
+            // What fills the window is filmed for the first player.
+            let talk = view.talk_of(seat).filter(|talk| !talk.party)?;
+            talk_camera(view, talk, (soles, ms), &filmed)
+        };
+        commands.insert_resource(view.further_shots(ms, &film));
+    }
     // The own eyes while the player looks through them: its own body, not
     // watching (down or bodiless), no conversation, `camera` command or
     // photo mode holding the view.
@@ -5317,8 +5323,8 @@ fn talk_shown(view: &View, seat: sim::Seat) -> Option<&sim::script::dialogue::Co
     crate::dialogue_view::shown(view.history.last()?, seat, view.watching)
 }
 
-/// Where the camera stands, what it looks at and how wide while `seat`'s
-/// screen shows a conversation (`talk_shown`), in KOTOR's order (S6): its
+/// Where the camera stands, what it looks at and how wide while a player's
+/// screen shows the conversation `talk` (`talk_shown`), in KOTOR's order (S6): its
 /// camera model's clip for the line (`animated_shot`), else the area's
 /// placed camera a script cut to or the line names (`line_camera`), else
 /// KOTOR's dialog camera on the line's pair as the line's start set it up
@@ -5329,12 +5335,11 @@ fn talk_shown(view: &View, seat: sim::Seat) -> Option<&sim::script::dialogue::Co
 /// filmed like any speaker.
 fn talk_camera(
     view: &View,
-    seat: sim::Seat,
+    talk: &sim::script::dialogue::Conversation,
     (soles, ms): (Vec3, f64),
     scene: &TalkScene,
 ) -> Option<TalkShot> {
     let latest = view.history.last()?;
-    let talk = talk_shown(view, seat)?;
     let mut current = view
         .dialog_shot
         .lock()

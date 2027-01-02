@@ -5495,7 +5495,7 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
     };
     let mut page = opened("options_interface", &mut assets, &vm);
     let mut reached = Vec::new();
-    for down in [6, 4] {
+    for down in [6, 5] {
         for _ in 0..down {
             page.step(&mut assets, &vm, &keys(&[Key::Down]));
         }
@@ -5582,6 +5582,7 @@ pub(super) fn splitscreen_options() -> Vec<Check> {
                         row("Split: Top and bottom", false),
                         row("Three players: One wide view", false),
                         row(crate::strings::SPLIT_MENUS, false),
+                        row(crate::strings::SPLIT_TERMINALS, true),
                         row(crate::strings::PLACES, false),
                         row(crate::strings::DEVICES, false),
                     ],

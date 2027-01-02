@@ -125,6 +125,7 @@ pub fn probes() -> sim::probe::Checks {
         ("split_own_view", own_view()),
         ("split_own_menu", own_menu()),
         ("split_own_answers", own_answers()),
+        ("split_own_terminal", own_terminal()),
         ("split_given_another_pad", given_another()),
         ("split_devices_listed", devices_listed()),
         ("split_devices_time", devices_time()),
@@ -968,6 +969,91 @@ fn own_answers() -> Result<String, String> {
              first and then the second chooses, and the same on a camera's picture: {seen:?}; \
              who jumps after it {held:?}, and on the next press {again:?}"
         ),
+    )
+}
+
+/// The second player's computer is on a camera's picture in their own part of
+/// the window. Their A button skips it, and the first player's does nothing
+/// to it. Neither picks anything for the first player.
+fn own_terminal() -> Result<String, String> {
+    use crate::dialogue_view::ReplyInput;
+    use crate::player_screens::{OwnResources, Phase, PlayerScreensPlugin, fresh, kept};
+    use crate::ui_view::{Ui, UiIntents};
+    use sim::action::Action as Asked;
+    use sim::script::dialogue::Pick;
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let mut snapshot = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?
+        .snapshot();
+    let present = |snapshot| {
+        let presented = sim::Presented::shared(std::sync::Arc::new(snapshot));
+        crate::sim_host::PresentedSnapshot(presented, Vec::new())
+    };
+    let quiet = present(snapshot.clone());
+    let user = (snapshot.body(Seat(1))).ok_or("the second player has no body")?;
+    let talk = sim::script::dialogue::Conversation {
+        party: false,
+        ..crate::combat_modes::probe_talk(user.id.0)
+    };
+    snapshot.talk.conversations.push(talk);
+    let first = Ui::new(
+        ui::screen::Stack::new(ui::screens::open),
+        None,
+        ui::vm::ViewModel::default(),
+        false,
+    );
+    let mut table = Table::new(1).with_settings();
+    (table.app)
+        .add_plugins(PlayerScreensPlugin)
+        .insert_resource(quiet)
+        .insert_resource(crate::sim_host::OwnSeat(Seat(0)))
+        .insert_resource(crate::play_view::further::FurtherSeats(vec![Some(Seat(1))]))
+        .insert_resource(Settings::defaults().duel())
+        .insert_resource(first)
+        .init_resource::<ReplyInput>()
+        .init_resource::<crate::split_talk::Chooser>()
+        .init_resource::<crate::swallow::Swallowed>()
+        .init_resource::<crate::loot::Outgoing>()
+        .init_resource::<UiIntents>()
+        .own_resource::<ReplyInput>(fresh)
+        .add_systems(
+            Update,
+            (crate::split_talk::find, crate::terminal::answers()).chain(),
+        )
+        .further_systems(Phase::Screens, |schedule| {
+            schedule.add_systems(crate::terminal::own_answers());
+        });
+    table.plug();
+    table.plug();
+    let second = (table.jumpers().iter())
+        .position(|jumps| *jumps == [false, true])
+        .ok_or("nobody gave the second player a controller")?;
+    table.app.insert_resource(present(snapshot));
+    table.app.update();
+    kept(table.app.world_mut(), 1, |own| {
+        own.resource_mut::<Ui>().vm.camera_feed = true;
+    });
+    let mut seen = Vec::new();
+    for pad in [1 - second, second] {
+        table.button(pad, GamepadButton::South, true);
+        let world = table.app.world_mut();
+        let of_first = world.resource_mut::<ReplyInput>().pick.take();
+        let asked = kept(world, 1, |own| {
+            std::mem::take(&mut own.resource_mut::<crate::loot::Outgoing>().0)
+        });
+        let of_second = (asked.into_iter().flatten()).find_map(|asked| match asked {
+            Asked::DialogPick(pick) => Some(pick),
+            _ => None,
+        });
+        seen.push([of_first, of_second]);
+        table.button(pad, GamepadButton::South, false);
+    }
+    check(
+        seen == [[None, None], [None, Some(Pick::Skip)]],
+        format!("what each player picked as the first and then the second pressed A: {seen:?}"),
     )
 }
 

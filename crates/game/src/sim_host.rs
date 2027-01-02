@@ -1228,6 +1228,9 @@ struct Authority {
     /// world a save makes in play is set to it again, so it stays the same
     /// for the whole session.
     show_replies: Option<bool>,
+    /// What fills the screen the players here share, as the settings last
+    /// said (`one_screen`).
+    one_screen: sim::script::dialogue::OneScreen,
     /// Declared `[settings.<key>]` defaults for mounted sim mods (PR 5.2/5.3).
     mod_setting_defaults: Vec<sim::hooks::ModSettingDefault>,
     /// Last `modset.*` UI/persisted settings synchronized into `SimWorld::mod_settings_mut()`.
@@ -1698,8 +1701,10 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             world.set_show_replies(on);
         }
         // A replay keeps its recording's, as it has no further players here.
+        let settings = app.get_resource::<crate::settings::Settings>();
+        let shares = one_screen(&others, settings.map(|settings| settings.values()));
         if recording.is_none() {
-            world.set_one_screen(one_screen(&others));
+            world.set_one_screen(shares);
         }
         // Synchronize persisted `[settings.<key>]` options into `SimWorld::mod_settings_mut()`
         // so ABI v7 `read_mod_setting` sees configured Options values immediately.
@@ -1847,6 +1852,7 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
             rules,
             damage_taken,
             show_replies,
+            one_screen: shares,
             mod_setting_defaults,
             last_mod_settings,
             slowed: Slowed::default(),
@@ -3575,10 +3581,18 @@ const LIVE_SCREENS: [&str; 5] = [
 /// What fills the screen that the host's player shares with `others`, the
 /// further players on this machine: conversations and computers' screens. Off
 /// with nobody else here, also for a save made in a splitscreen game.
-fn one_screen(others: &[Further]) -> sim::script::dialogue::OneScreen {
+/// Computers' screens fill it unless the players turned that off
+/// (`SPLIT_TERMINALS_WHOLE`).
+fn one_screen(
+    others: &[Further],
+    settings: Option<&std::collections::BTreeMap<String, String>>,
+) -> sim::script::dialogue::OneScreen {
     use sim::script::dialogue::OneScreen;
+    let parted = (settings.and_then(|set| set.get(ui::screens::options::SPLIT_TERMINALS_WHOLE)))
+        .is_some_and(|on| on == "false");
     match others {
         [] => OneScreen::Off,
+        _ if parted => OneScreen::Conversations,
         _ => OneScreen::Terminals,
     }
 }
@@ -3949,7 +3963,7 @@ fn advance(
                         world.set_show_replies(on);
                     }
                     if live {
-                        world.set_one_screen(one_screen(&authority.others));
+                        world.set_one_screen(authority.one_screen);
                     }
                     if let Some((rules, targeted)) = authority.rules {
                         world.set_saber_rules(rules);
@@ -4309,6 +4323,31 @@ fn advance(
                     authority.world.mod_settings_mut(),
                 );
                 authority.last_mod_settings = next;
+            }
+        }
+    }
+    // The players turned full-screen terminals on or off.
+    if live && let Some(ui_ref) = ui.as_deref() {
+        let next = one_screen(&authority.others, Some(&ui_ref.vm.settings));
+        if next != authority.one_screen {
+            if !authority.world.home() {
+                authority.come_home(
+                    &mut presented,
+                    &mut authority_snapshot,
+                    &mut world_tick,
+                    &mut ui,
+                    &mut loading,
+                    &mut states,
+                    &mut mod_logs,
+                    &mut mod_floaties,
+                    &mut stepped,
+                    &mut frame_step_us,
+                    &mut held_up,
+                );
+            }
+            if authority.world.home() {
+                authority.world.set_one_screen(next);
+                authority.one_screen = next;
             }
         }
     }
