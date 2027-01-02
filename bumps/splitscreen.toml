@@ -1,0 +1,5 @@
+[formats]
+save = "the scripts' state keeps what fills the one screen that the players of a splitscreen game share (`Talk::one_screen`)."
+
+[migrations]
+save = "old saves read `OneScreen::Off`: no save was made in a splitscreen game"

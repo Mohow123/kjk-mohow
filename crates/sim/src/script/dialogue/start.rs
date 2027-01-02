@@ -43,6 +43,8 @@ impl Step<'_> {
         let private = self.view.seat_of(start.asker).is_some() && (computer || !cutscene(dlg));
         let party = !runs_on && !private && !computer && party_pc(&mains, lent, start.pc);
         let listener = if private { start.asker } else { start.pc };
+        // On one screen it holds every player while it fills the screen.
+        let shared = private && !runs_on && self.fills_screen(computer);
         self.state.talk.user = Some(listener);
         if !start.bark && private && used && self.join(&start) {
             return;
@@ -55,7 +57,12 @@ impl Step<'_> {
         } else {
             [listener; 2]
         };
-        if !start.bark && (busy(start.owner) || listeners.into_iter().any(busy)) {
+        // One screen shows one conversation, whoever would listen to the next.
+        let screen_taken = talk.one_screen != OneScreen::Off
+            && !runs_on
+            && (party || shared)
+            && talk.party().is_some();
+        if !start.bark && (busy(start.owner) || listeners.into_iter().any(busy) || screen_taken) {
             // A trigger's call that a guest's body set off asks again next
             // step, until both sides are free (`View::guest_call`), unless
             // that same trigger or conversation is already playing or queued.
@@ -190,7 +197,7 @@ impl Step<'_> {
             }
             return;
         }
-        if party {
+        if party || shared {
             self.cut_short();
         }
         // Those far off come to the PC, or to the body whose use started
@@ -212,7 +219,7 @@ impl Step<'_> {
             None
         }
         .filter(|_| self.view.together());
-        if matches!(gathers, Some(crate::script::Gathered::Everyone)) {
+        if shared || matches!(gathers, Some(crate::script::Gathered::Everyone)) {
             self.close_stores();
         }
         let entering = start
@@ -236,7 +243,7 @@ impl Step<'_> {
             shown_ms: now,
             until_ms: now,
             listener,
-            party,
+            party: party || shared,
             runs_on,
             locked: party || cutscene(dlg) && computer || story_abort(library, dlg),
             lock_turn: self.state.lock_turn.iter().copied().map(ObjectId).collect(),
@@ -250,7 +257,8 @@ impl Step<'_> {
         }
         // One player at a time uses a computer, so nobody joins its screen.
         if private
-            && !is_computer(dlg)
+            && !shared
+            && !computer
             && self.view.seat_of(listener) == Some(crate::world::LEADER_SEAT.0)
         {
             self.bring_near(id);

@@ -970,6 +970,13 @@ impl SimWorld {
         scripts.state.talk.hide_replies = !on;
     }
 
+    /// What fills the one screen that the players share (splitscreen); `Off`
+    /// where each player has a screen of their own.
+    pub fn set_one_screen(&mut self, fills: crate::script::dialogue::OneScreen) {
+        let scripts = &mut self.world.resource_mut::<scripts::Scripts>();
+        scripts.state.talk.one_screen = fills;
+    }
+
     /// Whether targeted blocks apply. They apply only under the Advanced
     /// rules when the session chose them, and never under Jedi Academy's.
     pub fn targeted(&self) -> bool {

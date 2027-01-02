@@ -1018,6 +1018,24 @@ kjk play --stage end_m01ab --arrive end_explode04 --skill computer=8 \
     reply does not change what the host is asked, picking another does, and
     a new line ends the request. A guest who drops from a locked screen
     hands it to the body the host acts through.
+  - **One screen** (`Talk::one_screen`, `SimWorld::set_one_screen`): players
+    on one machine share a screen (splitscreen), so one of them chooses for
+    all. It is off for players who each have a screen of their own. A
+    conversation that a player starts then holds every player, as a party one
+    does, and only its listener answers, skips a line or leaves. Nobody's
+    reply is marked, the chosen reply is not shown first, and the host is not
+    asked in. Other players are not moved when it starts. Once a line has
+    played and one of the replies to it is a story reply, the host's player
+    takes the conversation over from another player before the replies are
+    offered, in a fight too (`Step::take_over`), and answers the rest of it.
+    The main character is then brought beside the other player's character if
+    it is farther away than `dialogue.coop.gather_beyond_m`, and is turned to
+    the one they speak with (`Gathered::Beside`). It is not moved while it is
+    down. A player who drops out while choosing leaves the conversation to
+    the host's player. One conversation is under way at a time. A computer's
+    screen does the same, without the takeover, with `OneScreen::Terminals`.
+    With `OneScreen::Conversations` it stays its user's own, as over the
+    network.
   - **Locks and leaving**. A conversation locks for good
     (`locked`): a party one the game started, and a clicked cutscene,
     from its first line; one whose `EndConverAbort` may move the story

@@ -131,6 +131,20 @@ impl Step<'_> {
             Release::Left => "its listener left the party",
             Release::Died => "its listener died",
         };
+        // On one screen (`OneScreen`) a conversation goes on with the host's
+        // player as its chooser, unless the one who chose died.
+        let screen = (self.state.talk.conversations.iter())
+            .filter(|c| self.state.talk.one_screen != OneScreen::Off && c.party)
+            .find(|c| c.listener == body && !self.host().contains(&body))
+            .map(|c| c.id);
+        if let Some(id) = screen {
+            if why == Release::Died {
+                self.cut(vec![id], said);
+            } else {
+                self.hand_screen_over(id, said);
+            }
+            return;
+        }
         self.interrupt(body, said, |c| {
             Some(if c.locked && why != Release::Died {
                 Interrupted::Handed

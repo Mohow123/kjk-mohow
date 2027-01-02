@@ -909,6 +909,7 @@ pub(in crate::world) fn apply(
                                         .any(|c| !c.party && c.holds(ObjectId(id.0.0)));
                                 (mind.leader.is_some() || seat) && !elsewhere
                             }
+                            script::Gathered::Beside { who, .. } => id.0.0 == who.0,
                         }
                 };
                 let mut members: Vec<SimId> = fighters
@@ -938,6 +939,10 @@ pub(in crate::world) fn apply(
                     states.as_deref(),
                     &door_state,
                     SimId(around.0),
+                    match who {
+                        script::Gathered::Beside { owner, .. } => Some(SimId(owner.0)),
+                        _ => None,
+                    },
                     &members,
                     &mut players,
                     &rulebook.0,

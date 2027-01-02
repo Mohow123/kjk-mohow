@@ -64,6 +64,11 @@ pub(in crate::script) fn advance(step: &mut Step) {
             continue;
         }
         let c = &step.state.talk.conversations[at];
+        // On one screen only the chooser answers and skips (`OneScreen`).
+        let one_screen = step.state.talk.one_screen != OneScreen::Off;
+        if one_screen && !own {
+            continue;
+        }
         let (id, auto, waiting) = (c.id, c.auto, c.until_ms == u64::MAX);
         if answered.contains(&id) {
             continue;
@@ -103,7 +108,7 @@ pub(in crate::script) fn advance(step: &mut Step) {
                         .is_some_and(|dlg| story_with_rules(library, dlg, reply, step.book))
                 };
                 if !auto && may {
-                    if pc(answer.by) || !moves() {
+                    if one_screen || pc(answer.by) || !moves() {
                         answered.push(id);
                         step.state.talk.conversations[at].asker = answer.by;
                         step.choose(id, usize::from(nth), answer.by);

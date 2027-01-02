@@ -473,6 +473,25 @@ pub fn says_nothing(library: &super::Library, node: &Node) -> bool {
     node.is_silent() || said_text(library, node).is_empty()
 }
 
+/// What fills the one screen that the players of a splitscreen game share.
+/// What fills it holds every player, as the party's conversations do, and has
+/// one chooser: only its listener answers, skips a line or leaves. That is the
+/// player who began it, or the host's player in a conversation that a script
+/// began with the main character. The host's player takes over a spoken
+/// conversation of another player before replies with a story reply among them
+/// (`story`) are offered (`Step::take_over`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OneScreen {
+    /// Each player has a screen of their own, as over the network.
+    #[default]
+    Off = 0,
+    /// Conversations. A computer's screen stays in its user's own part, and
+    /// the other players play on.
+    Conversations = 1,
+    /// Conversations and computers' screens.
+    Terminals = 2,
+}
+
 /// Conversations and what they keep (`State::talk`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Talk {
@@ -496,6 +515,9 @@ pub struct Talk {
     /// The host turned "Show chosen replies" off: a reply taken runs at
     /// once, as it does for one player alone (`Step::choose`).
     pub hide_replies: bool,
+    /// The players share one screen (splitscreen), so one of them chooses
+    /// for both ([`OneScreen`]).
+    pub one_screen: OneScreen,
     /// The player of the conversation whose script runs now
     /// (`GetPCSpeaker`; not saved: within a step).
     pub running: Option<ObjectId>,
@@ -539,6 +561,7 @@ pub struct TalkCampaign {
     pub quiet: BTreeSet<u8>,
     pub screens: BTreeSet<u8>,
     pub hide_replies: bool,
+    pub one_screen: OneScreen,
 }
 
 /// Per-cell fields of [`Talk`] (`PR 4.0a`).
@@ -571,6 +594,7 @@ impl Talk {
             quiet,
             screens,
             hide_replies,
+            one_screen,
             running,
             current,
             user,
@@ -589,6 +613,7 @@ impl Talk {
                 quiet,
                 screens,
                 hide_replies,
+                one_screen,
             },
             TalkCell {
                 conversations,
@@ -616,6 +641,7 @@ impl Talk {
             quiet,
             screens,
             hide_replies,
+            one_screen,
         } = campaign;
         let TalkCell {
             conversations,
@@ -641,6 +667,7 @@ impl Talk {
             quiet,
             screens,
             hide_replies,
+            one_screen,
             running,
             current,
             user,
@@ -1164,6 +1191,7 @@ impl Talk {
             out.u8(*seat);
         }
         out.u8(u8::from(self.hide_replies));
+        out.u8(self.one_screen as u8);
         out.u32(self.pending_entry.len() as u32);
         for (id, entry) in &self.pending_entry {
             out.u32(*id);
@@ -1225,6 +1253,16 @@ impl Talk {
                 }
             }
             talk.hide_replies = input.u8()? != 0;
+        }
+        // Older saves: no splitscreen.
+        if input.since(crate::since::save::SPLITSCREEN) {
+            let at = input.at();
+            talk.one_screen = match input.u8()? {
+                0 => OneScreen::Off,
+                1 => OneScreen::Conversations,
+                2 => OneScreen::Terminals,
+                _ => return Err(input.invalid("one screen", at)),
+            };
         }
         if input.since(crate::since::save::FIX_MANAAN_BUGS) {
             for _ in 0..input.u32()? {

@@ -81,11 +81,15 @@ pub const GATHER_BEYOND_M: f32 = rules::dialogue::coop::GATHER_BEYOND_M;
 /// - Each of them is turned to it, in id order, nearest place first.
 /// - Those already near stay where they are.
 /// - Where there is no room for all of them, nobody moves.
+/// - With `beside`, whom a conversation is with, they stand beside `around`
+///   in place of behind it, and are turned to `beside`: the host's character
+///   as its player takes a conversation over (`script::Gathered::Beside`).
 pub(super) fn gather(
     level: &Level,
     states: Option<&[u8]>,
     door_state: &dyn Fn(u32) -> crate::snapshot::ObjectState,
     around: SimId,
+    beside: Option<SimId>,
     members: &[SimId],
     players: &mut Query<(&Id, &mut Player)>,
     book: &rules::RuleBook,
@@ -125,7 +129,7 @@ pub(super) fn gather(
     soles[2] += motion::SOLE_Z;
     let spot = Spot {
         position: scale(soles, UNIT),
-        yaw: centre.view[1] + 180.0,
+        yaw: centre.view[1] + if beside.is_some() { 90.0 } else { 180.0 },
     };
     let places = level.with(states, |world| {
         crate::install::spots(
@@ -140,12 +144,16 @@ pub(super) fn gather(
     let Some(places) = places else {
         return;
     };
+    // Whom they are turned to: a placeable is no body, so its user is then.
+    let faced = (bodies.iter())
+        .find(|(id, _)| Some(*id) == beside)
+        .map_or(centre.origin, |(_, at)| at.origin);
     for (id, place) in coming.iter().zip(places) {
         if let Some((_, mut player)) = players.iter_mut().find(|(of, _)| of.0 == *id) {
             let ps = &mut player.0;
             ps.origin = place;
             ps.velocity = [0.0; 3];
-            ps.view[1] = math::atan2_deg(centre.origin[1] - place[1], centre.origin[0] - place[0]);
+            ps.view[1] = math::atan2_deg(faced[1] - place[1], faced[0] - place[0]);
         }
     }
 }

@@ -3388,6 +3388,11 @@ pub enum Gathered {
     Companions(u8),
     /// Every party member, the seats' bodies too: a party conversation.
     Everyone,
+    /// The host's character `who` alone, which takes a conversation over
+    /// from another player on the screen they share
+    /// (`dialogue::OneScreen`): beside that player's character, turned to
+    /// `owner`, whom it speaks with.
+    Beside { who: ObjectId, owner: ObjectId },
 }
 
 impl Change {

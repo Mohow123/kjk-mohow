@@ -23,6 +23,7 @@ use fmt_odyssey::ncs::{Const, Ncs, Op, Pair, Ty};
 use script_ncs::vm::ObjectId;
 use std::collections::BTreeMap;
 
+mod one_screen;
 mod shared;
 
 /// A probe's name and what it found.
@@ -202,6 +203,7 @@ pub fn probes() -> Vec<Case> {
         Err(why) => return vec![("coop_talk_scenario", Err(why))],
     };
     cases.extend(shared::shared().unwrap_or_else(|why| vec![("shared_talk", Err(why))]));
+    cases.extend(one_screen::one_screen().unwrap_or_else(|why| vec![("one_screen", Err(why))]));
     cases.extend(one_seat_as_before().unwrap_or_else(|why| vec![("one_seat_as_before", Err(why))]));
     cases.extend(one_seat_leading().unwrap_or_else(|why| vec![("one_seat_leading", Err(why))]));
     cases.extend(led_back_to_talk().unwrap_or_else(|why| vec![("led_back_to_talk", Err(why))]));
@@ -1657,6 +1659,7 @@ void SetItemStackSize(object oItem, int nSize);
         ("probe_locked_screen", locked_screen),
         ("probe_terminal_story", terminal_story),
         ("probe_bark", talking(0, "")),
+        ("probe_chat", talking(2, "")),
         ("probe_shop", talking(2, "probe_store")),
         ("probe_deal", talking(2, "probe_deal")),
         ("probe_cut", cut),

@@ -547,7 +547,7 @@ impl Fold {
 
     fn talk(&mut self, base: &TalkCampaign, cell: &Talk, out: &mut TalkCampaign) {
         fold_fields! { self, TalkCampaign, base, cell, out;
-            value: hide_replies;
+            value: hide_replies, one_screen;
             map: tokens, heard;
             set: quiet, screens;
             highest: next;

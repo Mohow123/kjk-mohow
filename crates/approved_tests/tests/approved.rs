@@ -7074,6 +7074,9 @@ fn guests_drive_companions() {
 /// near the main character's player joining its conversations, and the
 /// reply a player takes shown to the others before it runs; issues 636 and
 /// 637) await approval.
+/// The seven checks of players who share one screen (`one_screen_*`,
+/// splitscreen: one player chooses for all, and the host's player takes
+/// over before a story reply) await approval.
 /// The two checks of the party's fall and the host's Load in place
 /// (`reload_after_fall_*`: the story's reply taken again moves the host's
 /// character's alignment and tells it again; a player's report of
@@ -7081,7 +7084,7 @@ fn guests_drive_companions() {
 #[test]
 fn dialogue_coop() {
     approved_tests::init_stage_plugins();
-    probed("coop talk", &sim_probes::coop_talk::probes(), 175);
+    probed("coop talk", &sim_probes::coop_talk::probes(), 182);
 }
 
 /// Scene mode (`docs/DIALOGUE.md`): the scene probe group,

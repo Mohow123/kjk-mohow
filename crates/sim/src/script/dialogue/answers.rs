@@ -155,7 +155,11 @@ impl Step<'_> {
             )
             .and_then(|(reply, dlg)| dlg.replies.get(*reply as usize))
             .is_some_and(|node| !says_nothing(self.library, node));
-        !talk.hide_replies && view.together() && players > 1 && worded
+        !talk.hide_replies
+            && talk.one_screen == OneScreen::Off
+            && view.together()
+            && players > 1
+            && worded
     }
 
     /// The reply conversation `id` shows (`Conversation::chosen`) runs now,
@@ -176,6 +180,7 @@ impl Step<'_> {
     /// it kept, filmed by the first reply's angle (S6).
     pub(super) fn played(&mut self, id: u32) {
         self.offer_replies(id);
+        self.take_over(id);
         let Some(at) = self.state.talk.index(id) else {
             return;
         };
@@ -193,6 +198,70 @@ impl Step<'_> {
             }
             let player = self.player(&self.state.talk.conversations[at]);
             self.face_pair(at, player, spoke);
+        }
+    }
+
+    /// Whether a conversation that a player begins fills the one screen the
+    /// players share (`OneScreen`), and so holds them all; one on a
+    /// computer's screen when `computer`. With one player it changes nothing.
+    pub(super) fn fills_screen(&self, computer: bool) -> bool {
+        self.view.together()
+            && match self.state.talk.one_screen {
+                OneScreen::Off => false,
+                OneScreen::Conversations => !computer,
+                OneScreen::Terminals => true,
+            }
+    }
+
+    /// The host's player takes over conversation `id` on the one screen the
+    /// players share (`OneScreen`), where another player would choose and one
+    /// of the replies now offered is a story reply. It answers the rest of
+    /// the conversation, and nobody is asked. A computer's user keeps its
+    /// screen.
+    fn take_over(&mut self, id: u32) {
+        let library = self.library;
+        let talk = &self.state.talk;
+        let Some(c) = talk.index(id).map(|at| &talk.conversations[at]) else {
+            return;
+        };
+        if talk.one_screen == OneScreen::Off
+            || !c.party
+            || c.auto
+            || !self.view.guest_body(c.listener)
+        {
+            return;
+        }
+        let story = library.dialogue(&c.dialog).is_some_and(|dlg| {
+            !is_computer(dlg)
+                && (c.replies.iter()).any(|reply| story_with_rules(library, dlg, *reply, self.book))
+        });
+        if story {
+            self.hand_screen_over(id, "the host's player took over another");
+        }
+    }
+
+    /// Conversation `id`, which fills the one screen the players share, goes
+    /// from its listener to the host's player (`hand_to_host`). The main
+    /// character comes to stand beside the one who spoke, when it is far off
+    /// and stands. Nobody else is moved.
+    pub(super) fn hand_screen_over(&mut self, id: u32, why: &'static str) {
+        let Some(before) = self.hand_to_host(id, why) else {
+            return;
+        };
+        let Some(at) = self.state.talk.index(id) else {
+            return;
+        };
+        let c = &mut self.state.talk.conversations[at];
+        let (host, owner) = (c.listener, c.owner);
+        // One whose player is gone stands there as nobody's.
+        if before != host && self.view.seat_of(before).is_some() && !c.joined.contains(&before) {
+            c.joined.push(before);
+        }
+        if !self.library.dialogue(&c.dialog).is_some_and(is_computer) {
+            self.out.changes.push(crate::script::Change::Gather {
+                around: before,
+                who: crate::script::Gathered::Beside { who: host, owner },
+            });
         }
     }
 
@@ -230,7 +299,12 @@ impl Step<'_> {
         let Some(&reply) = c.replies.get(usize::from(nth)) else {
             return;
         };
-        // A reply shown before it runs takes no mark (issue 637).
+        // A reply shown before it runs takes no mark (issue 637), and
+        // nobody points where one player chooses for all (`OneScreen`).
+        if self.state.talk.one_screen != OneScreen::Off {
+            return;
+        }
+        let c = &mut self.state.talk.conversations[at];
         if c.auto || c.chosen.is_some() || c.marks.insert(seat, nth) == Some(nth) {
             return;
         }
@@ -401,9 +475,11 @@ impl Step<'_> {
         if computer {
             c.asker = user;
         }
-        c.party = !computer && !c.runs_on;
+        let one_screen = self.state.talk.one_screen;
+        let c = &mut self.state.talk.conversations[at];
+        c.party = !c.runs_on && (!computer || one_screen == OneScreen::Terminals);
         c.asking = ObjectId::INVALID;
-        if c.party {
+        if c.party && one_screen == OneScreen::Off {
             self.out.changes.push(crate::script::Change::Gather {
                 around: c.owner,
                 who: crate::script::Gathered::Everyone,
