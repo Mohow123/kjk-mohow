@@ -1234,7 +1234,7 @@ pub const INTERFACE_BUTTON: &str = "BTN_INTERFACE";
 /// The gap between a moved or added control and the one above it (pixels).
 const RESHAPE_GAP: i32 = 5;
 
-const PAGES: [Spec; 18] = [
+const PAGES: [Spec; 19] = [
     Spec {
         name: "options",
         layout: "optionsmain",
@@ -1436,6 +1436,20 @@ const PAGES: [Spec; 18] = [
         roles: &[
             ("LBL_TITLE", Text(strings::RETICLE)),
             ("LB_OPTIONS", List(&RETICLES)),
+            ("BTN_DEFAULT", Defaults),
+            ("BTN_BACK", Back),
+        ],
+        first: "LB_OPTIONS",
+        help: &[],
+    },
+    // Ours, a list on the feedback page's layout as well, opened from the
+    // Interface page: how two players share the screen (`SPLITSCREEN`).
+    Spec {
+        name: "options_splitscreen",
+        layout: "optfeedback",
+        roles: &[
+            ("LBL_TITLE", Text(strings::SPLITSCREEN)),
+            ("LB_OPTIONS", List(&SPLITSCREEN)),
             ("BTN_DEFAULT", Defaults),
             ("BTN_BACK", Back),
         ],
@@ -1718,9 +1732,10 @@ const PAGES: [Spec; 18] = [
 
 /// The Interface page's rows: the menu width, whether pictures keep their
 /// shape, the text size, the text scale, the notifications in the corner,
-/// and the target block at the top centre. Each one is off or at KOTOR 2's
-/// value while its setting is unset.
-const INTERFACE: [Line; 6] = [
+/// the target block at the top centre, and the way to the Splitscreen
+/// Settings page. Each setting is off or at KOTOR 2's value while it is
+/// unset.
+const INTERFACE: [Line; 7] = [
     stepped(
         strings::MENU_WIDTH,
         strings::MENU_WIDTH_HELP,
@@ -1750,6 +1765,46 @@ const INTERFACE: [Line; 6] = [
         strings::CORNER_NOTICES_HELP,
     ),
     ticked_by(TARGET_TOP, strings::TARGET_TOP, strings::TARGET_TOP_HELP),
+    opens(
+        strings::SPLITSCREEN,
+        strings::SPLITSCREEN_HELP,
+        "options_splitscreen",
+    ),
+];
+
+/// The setting that puts two players' halves side by side (`true`) in place
+/// of one above the other (`game::split_views`).
+pub const SPLIT_SIDE_BY_SIDE: &str = "display.split_side_by_side";
+/// The setting that gives the first player the bottom or the right half
+/// (`true`) in place of the top or the left one.
+pub const SPLIT_SWAPPED: &str = "display.split_swapped";
+
+/// The Splitscreen Settings page's rows. Everybody on this computer plays by
+/// them, so none of them is one player's own.
+const SPLITSCREEN: [Line; 3] = [
+    stepped_with_arrows(
+        strings::SPLIT_LAYOUT,
+        strings::SPLIT_LAYOUT_HELP,
+        SPLIT_SIDE_BY_SIDE,
+        Values::Named(&[
+            ("false", strings::SPLIT_STACKED),
+            ("true", strings::SPLIT_BESIDE),
+        ]),
+    ),
+    stepped_with_arrows(
+        strings::SPLIT_SWAP,
+        strings::SPLIT_SWAP_HELP,
+        SPLIT_SWAPPED,
+        Values::Named(&[
+            ("false", strings::SPLIT_FIRST),
+            ("true", strings::SPLIT_SECOND),
+        ]),
+    ),
+    opens(
+        strings::DEVICES,
+        strings::DEVICES_HELP,
+        crate::screens::devices::NAME,
+    ),
 ];
 
 /// The setting that turns aim assist on or off (`game::aim_assist`). It is
@@ -2341,6 +2396,15 @@ const fn stepped_with_arrows(
     Line {
         kind: LineKind::Step(key, values, Arrows::Shown),
         ..stepped(name, help, key, values)
+    }
+}
+
+/// A row of kjk's own that opens the page `screen`.
+const fn opens(name: &'static str, help: &'static str, screen: &'static str) -> Line {
+    Line {
+        name: Ours(name),
+        help: Ours(help),
+        kind: LineKind::Open(screen),
     }
 }
 

@@ -138,6 +138,7 @@ pub use crate::odyssey_anim::AnimationRigMode;
 pub use crate::pad::{ModActions, PadPresses};
 pub use crate::photo_mode::{PhotoMode, off as photo_mode_off};
 pub use crate::play_view::View as PlayView;
+pub use crate::player_screens::{OwnResources, Phase as PlayerPhase, Running, fresh};
 pub use crate::profile::{ActiveRules, LoadedProfile};
 pub use crate::report::register_report_part;
 pub use crate::scene::Headless;

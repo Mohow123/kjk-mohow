@@ -148,7 +148,7 @@ pub(crate) fn uninstall(world: &mut World) {
         }
     }
     let parts: Vec<Entity> = world
-        .query_filtered::<Entity, With<HudPart>>()
+        .query_filtered::<Entity, With<Corner>>()
         .iter(world)
         .collect();
     for entity in parts {
@@ -174,7 +174,7 @@ impl<M: ViewMaterial> Plugin for HudPlugin<M> {
             .add_systems(
                 Update,
                 (
-                    follow,
+                    (follow, stand_in_corner).chain(),
                     show::<M>
                         .in_set(HudShown)
                         .after(crate::combat_modes::ModesPublished)
@@ -186,9 +186,6 @@ impl<M: ViewMaterial> Plugin for HudPlugin<M> {
             );
     }
 }
-
-#[derive(Component)]
-struct HudPart;
 
 #[derive(Resource)]
 struct Pending(Option<BTreeMap<u16, TextureIr>>);
@@ -222,9 +219,44 @@ struct Part {
     material: bevy::asset::UntypedAssetId,
 }
 
+/// The fight HUD's parts hang on this, which moves them into the corner.
+#[derive(Component)]
+struct Corner;
+
+/// In splitscreen the fight HUD's parts stand in the bottom left corner of
+/// their player's part of the window, where KOTOR's HUD has its portrait,
+/// whatever the part's shape is. With one player they keep their place in
+/// the middle 4:3 of the window.
+fn stand_in_corner(
+    hud: Res<Hud>,
+    cameras: Query<&Camera>,
+    further: Option<Res<crate::play_view::further::FurtherSeats>>,
+    mut corner: Query<&mut Transform, With<Corner>>,
+) {
+    let split = further.is_some_and(|further| further.0.iter().any(Option::is_some));
+    let size = (cameras.get(hud.camera).ok())
+        .and_then(Camera::logical_viewport_size)
+        .filter(|size| split && size.x >= 1.0 && size.y >= 1.0);
+    let to = size.map_or(Vec2::ZERO, corner_from_middle);
+    for mut place in &mut corner {
+        if place.translation.truncate() != to {
+            place.translation = to.extend(0.0);
+        }
+    }
+}
+
+/// From the bottom left corner of the 640 by 480 points in the middle of a
+/// view of `size` to the view's own corner, in those points
+/// (`overlay_view`).
+pub(crate) fn corner_from_middle(size: Vec2) -> Vec2 {
+    let points = size / (size.x / 640.0).min(size.y / 480.0);
+    (Vec2::new(640.0, 480.0) - points) / 2.0
+}
+
 /// The view an overlay camera that draws the HUD looks through: KOTOR's
 /// 480 points high, from in front of its quads. A view narrower than 4:3
-/// is as wide as one of 4:3, so the HUD is whole in it.
+/// is as wide as one of 4:3, so the HUD is whole in it. It is then higher
+/// than 480 points.
 pub(crate) fn overlay_view() -> impl Bundle {
     (
         Projection::Orthographic(OrthographicProjection {
@@ -269,11 +301,14 @@ fn spawn<M: ViewMaterial>(
         None => (own_camera(&mut commands), true),
     };
     let quad = meshes.add(Rectangle::new(1.0, 1.0));
+    let corner = commands
+        .spawn((Corner, Transform::default(), Visibility::Inherited))
+        .id();
     let mut part = |rect: [f32; 4], depth: f32, tint: Vec4| {
         let material = materials.add(M::overlay(tint, None));
         let entity = commands
             .spawn((
-                HudPart,
+                ChildOf(corner),
                 Mesh3d(quad.clone()),
                 MeshMaterial3d(material.clone()),
                 gui_quad(rect, depth),
@@ -339,7 +374,7 @@ fn spawn<M: ViewMaterial>(
         .unwrap_or_else(|| materials.add(M::overlay(Vec4::ZERO, None)));
     let power = commands
         .spawn((
-            HudPart,
+            ChildOf(corner),
             Mesh3d(quad.clone()),
             MeshMaterial3d(first),
             place,

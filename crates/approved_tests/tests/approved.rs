@@ -650,7 +650,7 @@ fn split_input() {
     #[cfg(not(feature = "rig"))]
     println!("split_input skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split input", &kjk_game::split_input::probes(), 11);
+    probed("split input", &kjk_game::split_input::probes(), 12);
 }
 
 /// The parts of the window that several players on one machine have
@@ -667,7 +667,21 @@ fn split_views() {
     #[cfg(not(feature = "rig"))]
     println!("split_views skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split views", &kjk_game::split_views::probes(), 4);
+    probed("split views", &kjk_game::split_views::probes(), 5);
+}
+
+/// What is one player's own on a machine with several players
+/// (`kjk_game::player_screens::probes`, also `kjk sim probes --only "split
+/// screens"`). The systems of three players keep apart what each counted,
+/// chose and heard, and hear each message once. With one player nothing
+/// runs again. Needs `--features rig`; no installs (proposed 2027-01-02 with
+/// splitscreen).
+#[test]
+fn split_screens() {
+    #[cfg(not(feature = "rig"))]
+    println!("split_screens skipped: run with --features rig (builds the game's library)");
+    #[cfg(feature = "rig")]
+    probed("split screens", &kjk_game::player_screens::probes(), 2);
 }
 
 /// The draw or holster key (`kjk_game::holster_view::probes`, also `kjk sim

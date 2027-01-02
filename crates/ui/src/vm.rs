@@ -1910,9 +1910,43 @@ impl Default for ModSettingKind {
     }
 }
 
+/// The players on this computer and what they play with
+/// (`screens::devices`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitView {
+    /// How many players a device can be given to.
+    pub players: usize,
+    /// A splitscreen game runs, so the first player's menus hear only the
+    /// first player's devices. In the main menu they hear every device.
+    pub playing: bool,
+    /// The keyboard with the mouse, then each controller connected.
+    pub devices: Vec<DeviceView>,
+}
+
+/// A device somebody plays with.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceView {
+    /// The setting that holds the number of the player it was given to.
+    pub setting: String,
+    pub name: String,
+    /// The player who has it, 0 for the first. None when nobody was given
+    /// it and no splitscreen game runs.
+    pub player: Option<usize>,
+    /// A button on it is held down.
+    pub pressed: bool,
+    /// A button on it was pressed since the game started, so somebody is
+    /// known to have it at hand.
+    pub used: bool,
+    /// It can vibrate (`Intent::Vibrate`), as a controller can.
+    pub vibrates: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewModel {
+    pub split: SplitView,
     /// The party member the in-game pages show (`viewed`'s).
     pub character: Option<CharacterView>,
     /// The party: the player's own character, then its companions.

@@ -546,6 +546,21 @@ pub const DISPLAY_REVERTED: &str =
 /// its title, the names of its stepped rows and the words of their values,
 /// the names of its check boxes, and its descriptions.
 pub const INTERFACE: &str = "Interface";
+/// kjk's Splitscreen Settings page and the Assign Controllers page it opens.
+pub const SPLITSCREEN: &str = "Splitscreen Settings";
+pub const SPLITSCREEN_HELP: &str = "Choose how the screen is split between two players who play on this computer, and which player has each controller and the keyboard.";
+pub const SPLIT_LAYOUT: &str = "Split";
+pub const SPLIT_LAYOUT_HELP: &str = "How the screen is split between two players.\n\nTop and bottom: One player's half is above the other's. Each half is wide and low.\n\nLeft and right: The halves are side by side. Each half is narrow and high.\n\nThe change shows at once. With three or four players, each player has a quarter of the screen.\n\nDefault: Top and bottom.";
+pub const SPLIT_STACKED: &str = "Top and bottom";
+pub const SPLIT_BESIDE: &str = "Left and right";
+pub const SPLIT_SWAP: &str = "Player 1's half";
+pub const SPLIT_SWAP_HELP: &str = "Which half of the screen player 1 has. Player 2 has the other half.\n\nTop or left: Player 1 has the top half, or the left half when the halves are side by side.\n\nBottom or right: Player 1 has the bottom half, or the right half when the halves are side by side.\n\nDefault: Top or left.";
+pub const SPLIT_FIRST: &str = "Top or left";
+pub const SPLIT_SECOND: &str = "Bottom or right";
+pub const DEVICES: &str = "Assign Controllers";
+pub const DEVICES_HELP: &str = "Each row is a device connected to this computer, and the player who has it. Press Left or Right, or click the arrows at the ends of a row, to give the device to another player.\n\nSelect a controller's row to make that controller vibrate, so that you can feel which one you are holding. The box beside a device is also ticked while you hold down a button on it.\n\nIn the main menu, every controller works for everybody. During a splitscreen game, a player who gives away their only device gets one of the other player's devices in exchange. A button must have been pressed on that device first.\n\nAutomatic: The game chooses when a splitscreen game starts. Player 2 then has the last controller that was connected, and player 1 has everything else.\n\nDefault: Automatic for every device.";
+pub const DEVICE_KEYS: &str = "Keyboard and mouse";
+pub const DEVICE_AUTOMATIC: &str = "Automatic";
 pub const MENU_WIDTH: &str = "Menu width";
 pub const MENU_WIDTH_FILL: &str = "Fill the screen";
 pub const MENU_WIDTH_16X9: &str = "Up to 16:9";
@@ -691,6 +706,11 @@ pub const ANSWER_AFTER_COMBAT: &str = "Answer after the fight";
 pub const ANSWER_AFTER_TALK: &str = "Answer once your conversation ends";
 /// A reply that says nothing (xoreos's reading).
 pub const CONTINUE: &str = "[CONTINUE]";
+
+/// A player on this computer by their number ("Player 2").
+pub fn player(number: usize) -> String {
+    format!("Player {number}")
+}
 
 /// An option's name and its chosen value as a list's row shows them:
 /// "Menu width: Up to 16:9".

@@ -1443,7 +1443,10 @@ impl Plugin for SimHostPlugin {
         // The keys and the pads play reads (`pad::Actions`), with or
         // without the screens (`kjk sim view` drives seat 0 by them).
         app.add_plugins((crate::pad::PadPlugin, crate::camera_tune::CameraTunePlugin))
-            .add_plugins(crate::split_input::SplitInputPlugin)
+            .add_plugins((
+                crate::split_input::SplitInputPlugin,
+                crate::player_screens::PlayerScreensPlugin,
+            ))
             .init_resource::<Waited>()
             .init_resource::<CameraAim>()
             .init_resource::<crate::preload::PreloadIntent>()
@@ -1486,6 +1489,9 @@ impl Plugin for SimHostPlugin {
                         // so the command takes its run and its turn once a frame.
                         .after(crate::camera_tune::Steered)
                         .after(crate::hud_api::BarUsed)
+                        .after(crate::player_screens::FurtherPlayersRun(
+                            crate::player_screens::Phase::Input,
+                        ))
                         .after(crate::holster_view::Holstered)
                         .after(crate::hud_api::WheelReleased),
                     note_doors,
@@ -4135,6 +4141,13 @@ fn advance(
             authority.solo.act(action);
         }
     }
+    if let Some(further) = further.as_deref_mut() {
+        for at in 1..=authority.others.len() {
+            for action in further.asks(at) {
+                authority.solo.act_of(at, action);
+            }
+        }
+    }
     // The world waits while a movie is up, as KOTOR's does, or while a
     // break holds until a resume waits to be stepped (its caller's or the
     // host's ends it, another's is told no: `sim::party`); the players wait
@@ -5236,6 +5249,10 @@ pub(crate) fn uninstall(world: &mut World) {
         } else {
             authority.settle();
         }
+    }
+    // Every controller is the main menu's again.
+    if let Some(mut seats) = world.get_resource_mut::<crate::split_input::Seats>() {
+        seats.set(&[]);
     }
     world.remove_resource::<AuthoritySnapshot>();
     world.remove_resource::<PresentedSnapshot>();

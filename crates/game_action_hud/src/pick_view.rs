@@ -370,7 +370,7 @@ pub(crate) fn table_name(ui: &mut Ui, table: &str, row: usize) -> Option<Vec<u8>
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn pick(
+pub(crate) fn pick(
     mut actions: ResMut<Actions>,
     mut wheel: MessageReader<MouseWheel>,
     (replies, showing): (Option<Res<ReplyInput>>, Option<Res<Showing>>),

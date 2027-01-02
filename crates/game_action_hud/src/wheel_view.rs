@@ -72,7 +72,7 @@ use ui::screens::wheel::{
 use kjk_game::hud_api::{
     ActionWheelState, Actions, ActiveModeCapabilities, ActiveRules, BarUse, BarUsed,
     KeyAction as Key, MouseFeel, MovieShowing as Showing, Outgoing, OwnSeat, PadMap, PadSampled,
-    Picked, PresentedSnapshot, ReplyInput, SceneSwap, Targeted, Ui, UiStepped,
+    Picked, PresentedSnapshot, ReplyInput, Running, SceneSwap, Targeted, Ui, UiStepped,
     WheelReleased as Released, body_sheet, item_icon, wheel_badges, wheel_turned,
 };
 
@@ -255,6 +255,12 @@ impl Wheel {
             open: true,
             ..Wheel::default()
         }
+    }
+
+    /// Where the pointer is from the wheel's centre, for the same probes.
+    #[cfg(feature = "probes")]
+    pub(crate) fn pointing(&self) -> Vec2 {
+        self.pointer
     }
 
     /// Puts `due` at the end of the queue of uses.
@@ -752,11 +758,12 @@ fn notches(wheel: &mut MessageReader<MouseWheel>, spare: &mut f32) -> i32 {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn steer(
     actions: Option<Res<Actions>>,
-    (motion, mut scroll, cursors, feel): (
+    (motion, mut scroll, cursors, feel, further): (
         Option<Res<AccumulatedMouseMotion>>,
         MessageReader<MouseWheel>,
         Query<&CursorOptions, With<PrimaryWindow>>,
         Option<Res<MouseFeel>>,
+        Option<Res<Running>>,
     ),
     (ui, replies, showing): (
         Option<Res<Ui>>,
@@ -833,9 +840,12 @@ pub(crate) fn steer(
     let groups = listed
         .as_ref()
         .map_or_else(Vec::new, |listed| listed.groups.clone());
-    let grabbed = cursors
-        .iter()
-        .any(|cursor| cursor.grab_mode != CursorGrabMode::None);
+    // A further player's mouse has no pointer outside a menu. The window's
+    // pointer is the first player's.
+    let grabbed = further.is_some()
+        || cursors
+            .iter()
+            .any(|cursor| cursor.grab_mode != CursorGrabMode::None);
     let gain = MOUSE_GAIN * feel.map_or(1.0, |feel| feel.scale);
     let mut mouse = motion.filter(|_| grabbed).map_or(Vec2::ZERO, |motion| {
         Vec2::new(motion.delta.x, -motion.delta.y) * gain
@@ -891,7 +901,7 @@ pub(crate) fn steer(
 /// and holds its buttons in `BarUse` beside the bar's. The next use starts
 /// once it is over.
 #[allow(clippy::type_complexity)]
-fn let_go(
+pub(crate) fn let_go(
     mut wheel: ResMut<Wheel>,
     mut bar_use: ResMut<BarUse>,
     mut outgoing: Option<ResMut<Outgoing>>,

@@ -105,9 +105,7 @@ static DRAWN: AtomicU32 = AtomicU32::new(1);
 /// Whether two players' views are side by side now.
 static BESIDE: AtomicBool = AtomicBool::new(false);
 
-/// The setting that puts two players' views side by side (`true`) in place
-/// of one above the other.
-pub const SIDE_BY_SIDE: &str = "display.split_side_by_side";
+pub use ui::screens::options::{SPLIT_SIDE_BY_SIDE as SIDE_BY_SIDE, SPLIT_SWAPPED as SWAPPED};
 
 /// The thickness of the line between two players' views on a window 1080
 /// pixels high. It is a plain black line, as thin as that of Halo Infinite's
@@ -236,8 +234,17 @@ fn view_size(screen: UVec2, grid: UVec2, gap: u32) -> UVec2 {
     (screen.saturating_sub((grid - UVec2::ONE) * gap) / grid).max(UVec2::ONE)
 }
 
-/// The middle and the half size of view `index` in clip space. View 0 is at
-/// the top left.
+/// Which part of the screen view `index` of `views` has, 0 for the top left
+/// one. Two players can change places (`SWAPPED`).
+fn part(index: u32, views: u32, swapped: bool) -> u32 {
+    match swapped && views == 2 {
+        true => 1 - index,
+        false => index,
+    }
+}
+
+/// The middle and the half size of the screen's part `index` in clip space.
+/// Part 0 is at the top left.
 fn place(index: u32, grid: UVec2, screen: UVec2, gap: u32) -> Vec4 {
     let line = gap as f32 / screen.max(UVec2::ONE).as_vec2();
     let half = (Vec2::ONE - line * (grid - UVec2::ONE).as_vec2()) / grid.as_vec2();
@@ -315,6 +322,8 @@ struct Drawn {
     places: Vec<Handle<SplitViewMaterial>>,
     size: UVec2,
     grid: UVec2,
+    /// Two players' views have changed places (`SWAPPED`).
+    swapped: bool,
     /// What the scene's camera drew to before.
     target: RenderTarget,
     /// The components the scene's camera had when it was last copied.
@@ -396,14 +405,18 @@ fn split(world: &mut World) {
             }
             return;
         }
-        let beside = test().is_none()
-            && world
-                .get_resource::<crate::settings::Settings>()
-                .is_some_and(|settings| settings.on(SIDE_BY_SIDE));
+        let on = |key: &str| {
+            test().is_none()
+                && world
+                    .get_resource::<crate::settings::Settings>()
+                    .is_some_and(|settings| settings.on(key))
+        };
+        let (beside, swapped) = (on(SIDE_BY_SIDE), on(SWAPPED));
         BESIDE.store(beside, Ordering::Relaxed);
         let grid = grid(split.views, beside);
         // The players changed how the window is split.
-        if (split.drawn.as_ref()).is_some_and(|drawn| drawn.grid != grid)
+        if (split.drawn.as_ref())
+            .is_some_and(|drawn| (drawn.grid, drawn.swapped) != (grid, swapped))
             && let Some(drawn) = split.drawn.take()
         {
             join(world, main, &drawn);
@@ -447,7 +460,7 @@ fn split(world: &mut World) {
             }
             return;
         }
-        split.drawn = begin(world, main, split.views, grid);
+        split.drawn = begin(world, main, split.views, (grid, swapped));
         if let Some(drawn) = &split.drawn {
             let first = drawn.images[0].id();
             world.insert_resource(FirstImage(Some(first)));
@@ -562,7 +575,12 @@ fn vendor_upscaler(world: &World) -> bool {
 }
 
 /// Makes the images, the copies and the camera that shows them.
-fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Drawn> {
+fn begin(
+    world: &mut World,
+    main: Entity,
+    views: u32,
+    (grid, swapped): (UVec2, bool),
+) -> Option<Drawn> {
     let camera = world.entity(main);
     let lens = camera.get::<Camera>()?;
     let (whole, scale) = (lens.physical_target_size()?, lens.target_scaling_factor());
@@ -614,7 +632,7 @@ fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Dra
         .resource_mut::<Assets<Mesh>>()
         .add(Rectangle::new(2.0, 2.0));
     let parts: Vec<(Vec4, Handle<Image>)> = (0..views)
-        .map(|index| place(index, grid, whole, gap))
+        .map(|index| place(part(index, views, swapped), grid, whole, gap))
         .zip(images.iter().cloned())
         .collect();
     let mut places = Vec::new();
@@ -648,6 +666,7 @@ fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Dra
         places,
         size,
         grid,
+        swapped,
         target,
         components: BTreeSet::new(),
         missing: Vec::new(),
@@ -693,7 +712,8 @@ fn resize(world: &mut World, drawn: &mut Drawn, grid: UVec2) {
     drawn.size = size;
     let mut materials = world.resource_mut::<Assets<SplitViewMaterial>>();
     let views = drawn.images.len() as u32;
-    let parts = (0..views).map(|index| place(index, grid, whole, gap));
+    let swapped = drawn.swapped;
+    let parts = (0..views).map(|index| place(part(index, views, swapped), grid, whole, gap));
     for (part, material) in parts.zip(&drawn.places) {
         if let Some(mut material) = materials.get_mut(material) {
             material.place = part;

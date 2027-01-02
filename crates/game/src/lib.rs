@@ -204,6 +204,7 @@ pub mod pipelines;
 pub mod placeable_light;
 pub mod play;
 pub mod play_view;
+pub mod player_screens;
 mod power_fx;
 pub mod preload;
 pub mod prepasses;

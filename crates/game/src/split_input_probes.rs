@@ -119,6 +119,7 @@ pub fn probes() -> sim::probe::Checks {
         ("split_pad_replaced", replaced()),
         ("split_like_pads", like_pads()),
         ("split_given_another_pad", given_another()),
+        ("split_devices_listed", devices_listed()),
     ]
 }
 
@@ -368,6 +369,77 @@ fn one_player() -> Result<String, String> {
     check(
         heard == [[true], [true]],
         format!("each controller's jump {heard:?}"),
+    )
+}
+
+/// The Assign Controllers page shows every device and who has it, and marks
+/// the one a button is held on. Two controllers of one kind have a number
+/// each. What a row sets gives the device out, and Default gives none of
+/// them to anybody. With one player it shows what was given.
+fn devices_listed() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    for _ in 0..2 {
+        table.plug();
+    }
+    let read = |table: &mut Table| {
+        let world = table.app.world_mut();
+        let mut seats = std::mem::take(&mut *world.resource_mut::<Seats>());
+        let shown = devices_shown(&mut seats, world);
+        world.insert_resource(seats);
+        shown
+    };
+    let players = |shown: &ui::vm::SplitView| -> Vec<Option<usize>> {
+        shown.devices.iter().map(|device| device.player).collect()
+    };
+    table.button(1, GamepadButton::South, true);
+    let first = read(&mut table);
+    table.button(1, GamepadButton::South, false);
+    let names: Vec<&str> = (first.devices.iter())
+        .map(|device| device.name.as_str())
+        .collect();
+    let pressed: Vec<bool> = first.devices.iter().map(|device| device.pressed).collect();
+    let set = |table: &mut Table, key: &str, value: &str| {
+        let world = table.app.world_mut();
+        world.resource_mut::<Settings>().apply(key, value);
+        table.app.update();
+        table.app.update();
+        players(&read(table))
+    };
+    let given = set(&mut table, &first.devices[2].setting, "2");
+    // The second player's controller vibrates when its row is picked.
+    let world = table.app.world_mut();
+    world.insert_resource(crate::ui_view::UiIntents(vec![
+        ui::intent::Intent::Vibrate(first.devices[2].setting.clone()),
+    ]));
+    table.app.update();
+    let asked = table
+        .app
+        .world()
+        .resource::<Messages<GamepadRumbleRequest>>();
+    let shaken: BTreeSet<Entity> = (asked.iter_current_update_messages())
+        .map(|request| match request {
+            GamepadRumbleRequest::Add { gamepad, .. } | GamepadRumbleRequest::Stop { gamepad } => {
+                *gamepad
+            }
+        })
+        .collect();
+    let shaken = shaken == BTreeSet::from([table.pads[1]]);
+    table.seats(|seats| seats.set(&[]));
+    table.app.update();
+    let alone = players(&read(&mut table));
+    let reset = set(&mut table, "reset", ui::screens::devices::NAME);
+    check(
+        names == [ui::strings::DEVICE_KEYS, "probe 1", "probe 2"]
+            && players(&first) == [Some(0), Some(1), Some(0)]
+            && pressed == [false, false, true]
+            && given == [Some(0), Some(0), Some(1)]
+            && shaken
+            && alone == [None, None, Some(1)]
+            && reset == [None; 3],
+        format!(
+            "{names:?} of players {:?}, a button held on {pressed:?}; given the other {given:?}; vibrates {shaken}; with one player {alone:?}, after Default {reset:?}",
+            players(&first)
+        ),
     )
 }
 

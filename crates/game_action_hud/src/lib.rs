@@ -6,7 +6,7 @@
 use bevy::prelude::*;
 use kjk_game::hud_api::{
     ActionPickState, ActionWheelState, AimLock, HudShown, ModeGeneration, ModesPublished,
-    SessionGen, SessionLifecycle, SessionTransition, UiStepped,
+    OwnResources, PlayerPhase, SessionGen, SessionLifecycle, SessionTransition, UiStepped, fresh,
 };
 
 #[cfg(feature = "probes")]
@@ -86,6 +86,11 @@ impl Plugin for ActionHudPlugin {
             wheel_view::WheelViewPlugin,
             bar_setup_view::BarSetupViewPlugin,
         ))
+        .own_resource::<wheel_view::Wheel>(fresh)
+        .own_resource::<ActionWheelState>(fresh)
+        .own_resource::<pick_view::Picking>(fresh)
+        .own_resource::<ActionPickState>(fresh)
+        .further_systems(PlayerPhase::Input, further_input)
         .add_systems(
             Update,
             reset_action_hud_state
@@ -100,6 +105,21 @@ impl Plugin for ActionHudPlugin {
             teardown_on_session_end.after(SessionLifecycle),
         );
     }
+}
+
+/// The systems of a further player that read their bar, their item keys and
+/// their power wheel, in the order the first player's run in.
+fn further_input(schedule: &mut Schedule) {
+    schedule.add_systems(
+        (
+            reset_action_hud_state,
+            wheel_view::steer,
+            pick_view::pick,
+            bar_view::use_bar,
+            wheel_view::let_go,
+        )
+            .chain(),
+    );
 }
 
 /// Tears down real-time action HUD resources and spawned shell entities when
@@ -344,4 +364,105 @@ pub fn mode_gate_probes() -> sim::probe::Checks {
     ));
 
     checks
+}
+
+/// The power wheels of two players on one machine, over one world in which
+/// both have a character (`kjk sim probes --only "split wheels"`). Each
+/// opens by its own player's key alone, follows its own player's stick and
+/// closes by itself. A power on the second player's bar goes into their
+/// own `BarUse`.
+#[cfg(feature = "probes")]
+pub fn further_wheel_probes() -> sim::probe::Checks {
+    vec![("split_wheels_apart", wheels_apart())]
+}
+
+#[cfg(feature = "probes")]
+fn wheels_apart() -> Result<String, String> {
+    use std::sync::Arc;
+
+    use kjk_game::hud_api::{
+        Actions, BarUse, KeyAction, Outgoing, OwnSeat, PresentedSnapshot, SceneSwap,
+    };
+    use kjk_game::play_view::further::FurtherSeats;
+    use kjk_game::player_screens::{PlayerScreensPlugin, kept};
+
+    let config = sim::WorldConfig {
+        seats: 2,
+        ..sim::WorldConfig::one_seat()
+    };
+    let mut world = sim::SimWorld::new(config, sim::Level::arena())
+        .map_err(|error| format!("the arena: {error:?}"))?;
+    let mut app = App::new();
+    app.add_plugins(PlayerScreensPlugin)
+        .insert_resource(SceneSwap {
+            generation: 1,
+            session_generation: 1,
+            cell_rev: 0,
+            body: None,
+            level: sim::Level::arena(),
+            scene: false,
+            resolver: None,
+        })
+        .insert_resource(PresentedSnapshot(
+            sim::Presented::shared(Arc::new(world.snapshot())),
+            Vec::new(),
+        ))
+        .insert_resource(OwnSeat(sim::Seat(0)))
+        .insert_resource(FurtherSeats(vec![Some(sim::Seat(1))]))
+        .insert_resource(Time::<Real>::default())
+        .init_resource::<kjk_game::split_input::Seats>()
+        .init_resource::<Actions>()
+        .init_resource::<Outgoing>()
+        .init_resource::<BarUse>()
+        .init_resource::<ModeGeneration>()
+        .init_resource::<wheel_view::Wheel>()
+        .init_resource::<ActionWheelState>()
+        .init_resource::<pick_view::Picking>()
+        .init_resource::<ActionPickState>()
+        .add_message::<bevy::input::mouse::MouseWheel>()
+        .own_resource::<wheel_view::Wheel>(fresh)
+        .own_resource::<ActionWheelState>(fresh)
+        .own_resource::<pick_view::Picking>(fresh)
+        .own_resource::<ActionPickState>(fresh)
+        .further_systems(PlayerPhase::Input, further_input)
+        .add_systems(
+            PreUpdate,
+            wheel_view::steer.before(kjk_game::hud_api::PadSampled),
+        );
+    let holding = |held: bool, aim: Vec2| {
+        let mut actions = Actions::default();
+        actions.set_held(KeyAction::Wheel, held);
+        actions.aim = aim;
+        actions
+    };
+    let wheel = |world: &World| {
+        let wheel = world.resource::<wheel_view::Wheel>();
+        (wheel.open, wheel.pointing())
+    };
+    app.update();
+    let mut seen = Vec::new();
+    for (first, second) in [
+        ((true, Vec2::X), (false, Vec2::ZERO)),
+        ((true, Vec2::X), (true, Vec2::NEG_X)),
+        ((false, Vec2::ZERO), (true, Vec2::NEG_X)),
+        ((false, Vec2::ZERO), (false, Vec2::ZERO)),
+    ] {
+        *app.world_mut().resource_mut::<Actions>() = holding(first.0, first.1);
+        kept(app.world_mut(), 1, |own| {
+            own.insert_resource(holding(second.0, second.1));
+        });
+        // Opened in the first frame, pointed in the next.
+        app.update();
+        app.update();
+        let other = kept(app.world_mut(), 1, |own| wheel(own));
+        seen.push((wheel(app.world()), other.unwrap_or_default()));
+    }
+    let open: Vec<(bool, bool)> = (seen.iter())
+        .map(|(first, second)| (first.0, second.0))
+        .collect();
+    let apart = seen[1].0.1.x > 0.0 && seen[1].1.1.x < 0.0;
+    sim::probe::check(
+        open == [(true, false), (true, true), (false, true), (false, false)] && apart,
+        format!("open {open:?}, pointing {:?}", seen[1]),
+    )
 }

@@ -25,14 +25,14 @@
 //! stay the first player's while the first has no controller, so that
 //! somebody can always use the menus.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::app::Main;
 use bevy::ecs::message::MessageCursor;
 use bevy::input::InputSystems;
 use bevy::input::gamepad::{
-    GamepadConnection, GamepadConnectionEvent, RawGamepadAxisChangedEvent,
-    RawGamepadButtonChangedEvent, RawGamepadEvent,
+    GamepadConnection, GamepadConnectionEvent, GamepadRumbleIntensity, GamepadRumbleRequest,
+    RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
 };
 use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseButtonInput, MouseMotion, MouseWheel};
@@ -47,7 +47,7 @@ use crate::settings::{MouseFeel, Settings};
 use crate::sim_host::{Controls, InHand, Look, player_command};
 
 /// The settings that say who has a device begin so.
-const DEVICE: &str = "device.";
+pub(crate) const DEVICE: &str = "device.";
 
 /// The setting that says who has the keyboard and the mouse: the player's
 /// number, `1` for the first.
@@ -162,6 +162,11 @@ struct Further {
     controls: Controls,
 }
 
+/// The world that keeps what is a player's own, for a player with no devices.
+pub(crate) fn own_world() -> World {
+    Further::new().world
+}
+
 impl Further {
     fn new() -> Further {
         let mut app = App::new();
@@ -230,6 +235,9 @@ pub struct Seats {
     pads: Vec<(String, usize)>,
     /// The name of every controller seen so far (`name_pads`).
     names: BTreeMap<Nth, String>,
+    /// The controllers, and whether the keyboard or the mouse, somebody has
+    /// pressed a button on (`mark_used`).
+    used: (BTreeSet<Nth>, bool),
     /// Controllers of players who left, for the first player to have back.
     left: Vec<(Entity, GamepadConnection)>,
     raw: MessageCursor<RawGamepadEvent>,
@@ -292,6 +300,21 @@ impl Seats {
             .any(|player| player.held.as_ref().is_some_and(|held| held.pad == pad))
     }
 
+    /// The world that keeps what is player `at`'s own (`player_screens`).
+    /// None for one who plays a script.
+    pub(crate) fn world_mut(&mut self, at: usize) -> Option<&mut World> {
+        let player = self.players.get_mut(at.checked_sub(1)?)?.as_mut()?;
+        Some(&mut player.world)
+    }
+
+    /// What player `at` asks of the host, as `loot::Outgoing` has the first
+    /// player's.
+    pub fn asks(&mut self, at: usize) -> Vec<sim::action::Action> {
+        (self.world_mut(at))
+            .and_then(|own| own.get_resource_mut::<crate::loot::Outgoing>())
+            .map_or_else(Vec::new, |mut outgoing| std::mem::take(&mut outgoing.0))
+    }
+
     /// The actions of player `at` (1 is the second player), where they play
     /// with a controller.
     pub fn actions(&self, at: usize) -> Option<Actions> {
@@ -335,7 +358,13 @@ impl Seats {
             player.world.get_resource::<MouseFeel>(),
             true,
         );
-        look.turn(turn + mouse, held);
+        // An open power wheel takes the mouse and the right stick, as it
+        // takes the first player's (`sim_host::PlayerInput`).
+        let wheeling = (player.world)
+            .get_resource::<crate::hud_api::ActionWheelState>()
+            .is_some_and(|wheel| wheel.open);
+        let by = if wheeling { Vec2::ZERO } else { turn + mouse };
+        look.turn(by, held);
         let talk = snapshot.talk_for(seat);
         player.controls.update(&actions, talk, None);
     }
@@ -350,7 +379,8 @@ impl Seats {
     ) -> Option<Command> {
         let player = self.players.get(at.checked_sub(1)?)?.as_ref()?;
         let look = player.look?;
-        let bar = BarUse::default();
+        let bar = (player.world.get_resource::<BarUse>()).cloned();
+        let bar = bar.unwrap_or_default();
         Some(player_command(
             &player.actions(),
             look,
@@ -446,18 +476,7 @@ fn hear(seats: &mut Seats, world: &mut World) {
 fn assign(seats: &mut Seats, world: &mut World) {
     // All the controllers connected: those the game's world reads, and
     // those the further players have.
-    let mut all: BTreeMap<Nth, GamepadConnection> = world
-        .query::<(Entity, &Gamepad, Option<&Name>)>()
-        .iter(world)
-        .map(|(pad, gamepad, name)| {
-            let connection = GamepadConnection::Connected {
-                name: name.map_or_else(String::new, |name| name.to_string()),
-                vendor_id: gamepad.vendor_id(),
-                product_id: gamepad.product_id(),
-            };
-            (Nth(pad), connection)
-        })
-        .collect();
+    let mut all = connected(world);
     let held = (seats.players.iter().flatten()).filter_map(|player| player.held.as_ref());
     let gone: Vec<Nth> = (held.clone())
         .filter(|held| !held.plugged)
@@ -634,13 +653,214 @@ fn step(seats: &mut Seats, world: &World) -> Vec<usize> {
     turned
 }
 
+/// The fewest players the Assign Controllers page offers. It is open to one
+/// player too, who sets up a splitscreen game with it.
+const PLAYERS_SHOWN: usize = 2;
+
+/// How long a controller picked on the Assign Controllers page vibrates.
+const VIBRATES: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The devices as the Assign Controllers page shows them
+/// (`ui::screens::devices`), while that page is open.
+fn show_devices(world: &mut World) {
+    mark_used(world);
+    let open = world
+        .get_resource::<crate::ui_view::Ui>()
+        .is_some_and(|ui| {
+            (ui.stack.screens()).any(|screen| screen.0 == ui::screens::devices::NAME)
+        });
+    if !open {
+        return;
+    }
+    let Some(mut seats) = world.get_resource_mut::<Seats>() else {
+        return;
+    };
+    let mut seats = std::mem::take(&mut *seats);
+    let shown = devices_shown(&mut seats, world);
+    world.insert_resource(seats);
+    world.resource_mut::<crate::ui_view::Ui>().vm.split = shown;
+}
+
+/// Whether a key or a mouse button that `world` reads is down.
+fn typing(world: &World) -> bool {
+    let keys = world.get_resource::<ButtonInput<KeyCode>>();
+    let mouse = world.get_resource::<ButtonInput<MouseButton>>();
+    keys.is_some_and(|keys| keys.get_pressed().next().is_some())
+        || mouse.is_some_and(|mouse| mouse.get_pressed().next().is_some())
+}
+
+fn pressed(pad: &Gamepad) -> bool {
+    pad.get_pressed().next().is_some()
+}
+
+/// Keeps which devices somebody has pressed a button on.
+fn mark_used(world: &mut World) {
+    let mut down: Vec<Nth> = world
+        .query::<(Entity, &Gamepad)>()
+        .iter(world)
+        .filter(|(_, pad)| pressed(pad))
+        .map(|(pad, _)| Nth(pad))
+        .collect();
+    let mut typed = typing(world);
+    let Some(mut seats) = world.get_resource_mut::<Seats>() else {
+        return;
+    };
+    for player in seats.players.iter().flatten() {
+        typed |= typing(&player.world);
+        let pad = player.world.get::<Gamepad>(player.pad);
+        let held = player.held.as_ref().filter(|_| pad.is_some_and(pressed));
+        down.extend(held.map(|held| Nth(held.pad)));
+    }
+    if typed && !seats.used.1 {
+        seats.used.1 = true;
+    }
+    if down.iter().any(|pad| !seats.used.0.contains(pad)) {
+        seats.used.0.extend(down);
+    }
+}
+
+/// Every device connected, who has it, and whether a button on it is down.
+fn devices_shown(seats: &mut Seats, world: &mut World) -> ui::vm::SplitView {
+    let devices = (world.get_resource::<Settings>()).map_or_else(Devices::default, Devices::of);
+    let keys_given =
+        (world.get_resource::<Settings>()).is_some_and(|settings| settings.value(KEYS).is_some());
+    let playing = !seats.players.is_empty();
+    let typist = seats
+        .keys
+        .checked_sub(1)
+        .and_then(|at| seats.players.get(at)?.as_ref());
+    let keys = ui::vm::DeviceView {
+        setting: KEYS.to_string(),
+        name: ui::strings::DEVICE_KEYS.to_string(),
+        player: match playing {
+            true => Some(seats.keys),
+            false => keys_given.then_some(devices.keys),
+        },
+        pressed: typist.map_or_else(|| typing(world), |player| typing(&player.world)),
+        used: seats.used.1,
+        vibrates: false,
+    };
+
+    // The controllers the game's world reads are the first player's.
+    let mut pads: BTreeMap<Nth, (GamepadConnection, usize, bool)> = connected(world)
+        .into_iter()
+        .map(|(pad, connection)| {
+            let held = world.get::<Gamepad>(pad.0).is_some_and(pressed);
+            (pad, (connection, 0, held))
+        })
+        .collect();
+    for (at, player) in (1..).zip(&seats.players) {
+        let Some((player, held)) =
+            (player.as_ref()).and_then(|player| Some((player, player.held.as_ref()?)))
+        else {
+            continue;
+        };
+        if held.plugged {
+            let down = player.world.get::<Gamepad>(player.pad).is_some_and(pressed);
+            pads.insert(Nth(held.pad), (held.connection.clone(), at, down));
+        }
+    }
+    if !playing {
+        let all = (pads.iter()).map(|(pad, (connection, ..))| (*pad, connection.clone()));
+        name_pads(&mut seats.names, &all.collect());
+    }
+    let words = |connection: &GamepadConnection| match connection {
+        GamepadConnection::Connected { name, .. } if !name.is_empty() => name.clone(),
+        _ => ui::strings::CONTROLLER.to_string(),
+    };
+    let like = |name: &str| {
+        (pads.values())
+            .filter(|(connection, ..)| words(connection) == name)
+            .count()
+    };
+    let controllers = pads.iter().filter_map(|(pad, (connection, at, pressed))| {
+        let id = seats.names.get(pad)?;
+        let name = words(connection);
+        let number = id.rsplit_once('#').map_or("", |(_, number)| number);
+        Some(ui::vm::DeviceView {
+            setting: format!("{DEVICE}{id}"),
+            name: match like(&name) {
+                1 => name,
+                _ => format!("{name} {number}"),
+            },
+            player: match playing {
+                true => Some(*at),
+                false => devices.pads.get(id).copied(),
+            },
+            pressed: *pressed,
+            used: seats.used.0.contains(pad),
+            vibrates: true,
+        })
+    });
+    ui::vm::SplitView {
+        players: (seats.players.len() + 1).max(PLAYERS_SHOWN),
+        playing,
+        devices: std::iter::once(keys).chain(controllers).collect(),
+    }
+}
+
+/// Vibrates the controller that a player picked on the Assign Controllers
+/// page, whoever has it and whether or not the game's vibration is on.
+fn vibrate(world: &mut World) {
+    let Some(mut intents) = world.get_resource_mut::<crate::ui_view::UiIntents>() else {
+        return;
+    };
+    if !(intents.0.iter()).any(|intent| matches!(intent, ui::intent::Intent::Vibrate(_))) {
+        return;
+    }
+    let mut picked = Vec::new();
+    intents.0.retain(|intent| match intent {
+        ui::intent::Intent::Vibrate(setting) => {
+            picked.extend(setting.strip_prefix(DEVICE).map(str::to_string));
+            false
+        }
+        _ => true,
+    });
+    let pads: Vec<Entity> = world
+        .get_resource::<Seats>()
+        .map_or_else(Vec::new, |seats| {
+            (seats.names.iter())
+                .filter(|(_, name)| picked.contains(name))
+                .map(|(pad, _)| pad.0)
+                .collect()
+        });
+    for gamepad in pads {
+        world.write_message(GamepadRumbleRequest::Stop { gamepad });
+        world.write_message(GamepadRumbleRequest::Add {
+            duration: VIBRATES,
+            intensity: GamepadRumbleIntensity::MAX,
+            gamepad,
+        });
+    }
+}
+
+/// The controllers the game's world reads.
+fn connected(world: &mut World) -> BTreeMap<Nth, GamepadConnection> {
+    world
+        .query::<(Entity, &Gamepad, Option<&Name>)>()
+        .iter(world)
+        .map(|(pad, gamepad, name)| {
+            let connection = GamepadConnection::Connected {
+                name: name.map_or_else(String::new, |name| name.to_string()),
+                vendor_id: gamepad.vendor_id(),
+                product_id: gamepad.product_id(),
+            };
+            (Nth(pad), connection)
+        })
+        .collect()
+}
+
 /// The further players' controllers (see the module's docs).
 pub struct SplitInputPlugin;
 
 impl Plugin for SplitInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Seats>()
-            .add_systems(PreUpdate, route.before(InputSystems));
+            .add_systems(
+                PreUpdate,
+                (route.before(InputSystems), show_devices.after(InputSystems)),
+            )
+            .add_systems(Update, vibrate.after(crate::ui_view::Stepped));
     }
 }
 

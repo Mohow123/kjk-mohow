@@ -70,7 +70,7 @@ use crate::sound::Cues;
 use crate::weapon_sounds::WeaponSounds;
 use crate::weapons::{Owner, Props};
 
-pub(crate) mod further;
+pub mod further;
 
 /// The longest step the view takes catching up (a 60 Hz frame).
 const STEP_MS: f64 = 1000.0 / 60.0;

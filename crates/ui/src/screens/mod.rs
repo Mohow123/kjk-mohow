@@ -15,6 +15,7 @@ pub mod console;
 pub mod container;
 pub mod credits;
 pub mod debug_character;
+pub mod devices;
 pub mod dialog;
 pub mod feed;
 pub mod filter;
@@ -274,6 +275,8 @@ pub const SCREENS: &[Registered] = &[
     page("options_camera_guns"),
     page("options_reticle"),
     page("options_health_fx"),
+    page("options_splitscreen"),
+    screen(devices::NAME, |_| boxed(devices::Devices::default())).stands_in(devices::stand_in),
     page(crate::feedback::PAGE),
 ];
 

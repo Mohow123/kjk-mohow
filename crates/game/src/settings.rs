@@ -1457,7 +1457,7 @@ const V0_24_0_EFFECTS: [(&str, &str); 5] = [
     ("display.rt_reflections", "true"),
 ];
 
-const DEFAULTS: [(&str, &str); 96] = [
+const DEFAULTS: [(&str, &str); 98] = [
     ("mouse.sensitivity", "0.50"),
     ("pad.sensitivity", "0.50"),
     (ui::screens::options::ADS_SENSITIVITY, "1"),
@@ -1518,6 +1518,8 @@ const DEFAULTS: [(&str, &str); 96] = [
     (ui::draw::IMAGE_ASPECT, "true"),
     (ui::draw::CORNER_NOTICES, "true"),
     (ui::draw::TARGET_TOP, "true"),
+    (ui::screens::options::SPLIT_SIDE_BY_SIDE, "false"),
+    (ui::screens::options::SPLIT_SWAPPED, "false"),
     (ui::draw::RETICLE_AWAY, "false"),
     (ui::draw::RETICLE_MELEE, "false"),
     (ui::draw::RETICLE_BLASTER, "true"),
@@ -1885,7 +1887,7 @@ fn reset_pages(page: &str) -> Vec<&str> {
 /// Every page `page_keys` names, for the probe that resets each
 /// (`page_resets_probe`). A page added to `page_keys` belongs here too.
 #[cfg(feature = "probes")]
-const RESET_PAGES: [&str; 16] = [
+const RESET_PAGES: [&str; 17] = [
     "options_gameplay",
     "options_sabers",
     "options_mouse",
@@ -1901,6 +1903,7 @@ const RESET_PAGES: [&str; 16] = [
     "options_interface",
     "options_health_fx",
     "options_reticle",
+    "options_splitscreen",
     "display",
 ];
 
@@ -2014,6 +2017,10 @@ fn page_keys(page: &str) -> &'static [&'static str] {
             ui::draw::RETICLE_FORCE,
             ui::draw::RETICLE_GRENADE,
             ui::draw::RETICLE_FIRST_PERSON,
+        ],
+        "options_splitscreen" => &[
+            ui::screens::options::SPLIT_SIDE_BY_SIDE,
+            ui::screens::options::SPLIT_SWAPPED,
         ],
         // The window's mode and size alone: a start that did not get going
         // with them (`crate::display::recover`), `kjk --reset-display`.
@@ -2583,6 +2590,10 @@ impl Settings {
                 for (name, default) in reset {
                     self.values.insert(name.into(), default.into());
                 }
+            }
+            ("reset", ui::screens::devices::NAME) => {
+                let given = crate::split_input::DEVICE;
+                self.values.retain(|name, _| !name.starts_with(given));
             }
             ("reset", ui::feedback::PAGE) => {
                 for name in ui::feedback::reset_keys() {

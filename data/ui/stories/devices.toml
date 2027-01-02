@@ -1,0 +1,11 @@
+# The stories of the screen in crates/ui/src/screens/devices.rs (docs/UI-CATALOGUE.md, "UI catalogue").
+status = "not started"
+notes = "Which player has the keyboard and each controller. It opens from the Splitscreen Settings page, a list like the other options pages."
+
+[[story]]
+name = "A button held on the second controller"
+screen = "options_devices"
+
+[[story]]
+name = "Splitscreen Settings page"
+screen = "options_splitscreen"

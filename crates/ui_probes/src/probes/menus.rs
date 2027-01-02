@@ -5291,7 +5291,8 @@ fn settings_of(intents: &[Intent]) -> Vec<(String, String)> {
 /// it from its `Interface` row. It is a list on the Feedback page's layout
 /// under its own title, containing ONLY the six UI/HUD settings (`Menu width`,
 /// `Maintain image aspect ratio`, `Text size`, `Text scale`, `Notifications in
-/// the corner`, `Target block at the top centre`).
+/// the corner`, `Target block at the top centre`) and the way to the Splitscreen
+/// Settings page.
 pub(super) fn interface_options() -> Vec<Check> {
     use crate::draw::{
         CORNER_NOTICES, IMAGE_ASPECT, MenuWidth, SmallFonts, TARGET_TOP, TextScale, image_aspect,
@@ -5347,6 +5348,7 @@ pub(super) fn interface_options() -> Vec<Check> {
         ("Text scale: 100%", false, true),
         ("Notifications in the corner", false, false),
         ("Target block at the top centre", true, false),
+        (crate::strings::SPLITSCREEN, false, true),
     ]
     .map(|(words, checked, unmarked)| (words.to_string(), checked, unmarked));
     // Each row activated once over the settings above, from the first row
@@ -5416,7 +5418,7 @@ pub(super) fn interface_options() -> Vec<Check> {
         })
         .and_then(|()| {
             expect(
-                &format!("the six UI/HUD rows, their boxes ticked or left out: {shown:?}"),
+                &format!("the six UI/HUD rows and the splitscreen page's, their boxes ticked or left out: {shown:?}"),
                 shown == rows,
             )
         })
@@ -5460,6 +5462,170 @@ pub(super) fn interface_options() -> Vec<Check> {
             "title, six UI/HUD rows, KOTOR 2 when unset, activate, help, Left and Right, default"
                 .into()
         })
+    })]
+}
+
+/// The Splitscreen Settings page and the Assign Controllers page. The
+/// Interface page's last row opens the first, whose last row opens the
+/// second. Each row of the first sets how the screen is split. Right and Left
+/// on a row of the second give its device to another player, and activating it
+/// vibrates the controller.
+pub(super) fn splitscreen_options() -> Vec<Check> {
+    use crate::screens::devices;
+    use crate::screens::options::{SPLIT_SIDE_BY_SIDE, SPLIT_SWAPPED};
+    let mut assets = Fake::new();
+    assets.layouts.insert("optfeedback", option_list_layout());
+    let mut vm = settings_vm(&[]);
+    let device = |setting: &str, name: &str, player, pressed| crate::vm::DeviceView {
+        setting: setting.into(),
+        name: name.into(),
+        player,
+        pressed,
+        used: pressed,
+        vibrates: setting != "device.keys",
+    };
+    vm.split = crate::vm::SplitView {
+        players: 2,
+        playing: false,
+        devices: vec![
+            device("device.keys", "Keyboard and mouse", Some(0), false),
+            device("device.pad#1", "Pad 1", Some(1), true),
+            device("device.pad#2", "Pad 2", None, false),
+        ],
+    };
+    let mut page = opened("options_interface", &mut assets, &vm);
+    let mut reached = Vec::new();
+    for down in [6, 2] {
+        for _ in 0..down {
+            page.step(&mut assets, &vm, &keys(&[Key::Down]));
+        }
+        page.step(&mut assets, &vm, &keys(&[Key::Activate]));
+        page.step(&mut assets, &vm, &keys(&[]));
+        reached.push(page.top().map(|screen| screen.0));
+    }
+    let words = |page: &Stack, vm: &ViewModel| -> Vec<(String, bool)> {
+        option_rows(page, vm)
+            .iter()
+            .map(|row| (String::from_utf8_lossy(&row.text).into_owned(), row.checked))
+            .collect()
+    };
+    let listed = words(&page, &vm);
+    let mut shaken = Vec::new();
+    let mut given = Vec::new();
+    for row in 0..3 {
+        if row > 0 {
+            page.step(&mut assets, &vm, &keys(&[Key::Down]));
+        }
+        for key in [Key::Activate, Key::Right, Key::Left] {
+            let raised = page.step(&mut assets, &vm, &keys(&[key])).intents;
+            given.extend(settings_of(&raised));
+            shaken.extend(raised.into_iter().filter_map(|intent| match intent {
+                Intent::Vibrate(setting) => Some((key == Key::Activate, setting)),
+                _ => None,
+            }));
+        }
+    }
+    let given: Vec<(&str, &str)> = (given.iter())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let reset = press(&mut page, &mut assets, &vm, "BTN_DEFAULT");
+    // In a splitscreen game, a player's only device changes places with one
+    // of the other player's that somebody has used, or stays.
+    vm.split.playing = true;
+    let mut locked = Vec::new();
+    for (row, used) in [(0, true), (0, false), (1, true), (1, false)] {
+        vm.split.devices[1 - row].used = used;
+        let mut page = opened(devices::NAME, &mut assets, &vm);
+        for _ in 0..row {
+            page.step(&mut assets, &vm, &keys(&[Key::Down]));
+        }
+        let raised = page.step(&mut assets, &vm, &keys(&[Key::Right])).intents;
+        locked.push(settings_of(&raised));
+    }
+    let both = |keys: &str, pad: &str| {
+        let set = |key: &str, value: &str| (key.to_string(), value.to_string());
+        [set("device.keys", keys), set("device.pad#1", pad)]
+    };
+    let mut swapped = both("2", "1");
+    let keys_first = swapped.to_vec();
+    swapped.reverse();
+
+    let mut page = opened("options_splitscreen", &mut assets, &vm);
+    let split = words(&page, &vm);
+    let mut set = Vec::new();
+    for _ in 0..2 {
+        let raised = page.step(&mut assets, &vm, &keys(&[Key::Activate])).intents;
+        set.extend(settings_of(&raised));
+        page.step(&mut assets, &vm, &keys(&[Key::Down]));
+    }
+    let on = |key: &str| (key.to_string(), "true".to_string());
+    let row = |words: &str, ticked| (words.to_string(), ticked);
+    vec![check("splitscreen_options", {
+        expect(
+            &format!("each page opens from the one before: {reached:?}"),
+            reached == [Some("options_splitscreen"), Some(devices::NAME)],
+        )
+        .and_then(|()| {
+            expect(
+                &format!("the page's rows: {split:?}"),
+                split
+                    == [
+                        row("Split: Top and bottom", false),
+                        row("Player 1's half: Top or left", false),
+                        row(crate::strings::DEVICES, false),
+                    ],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("the two rows set how the screen is split: {set:?}"),
+                set == [on(SPLIT_SIDE_BY_SIDE), on(SPLIT_SWAPPED)],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("the devices, ticked while a button is held: {listed:?}"),
+                listed
+                    == [
+                        row("Keyboard and mouse: Player 1", false),
+                        row("Pad 1: Player 2", true),
+                        row("Pad 2: Automatic", false),
+                    ],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("Right and Left give each device on and back: {given:?}"),
+                given
+                    == [
+                        ("device.keys", "2"),
+                        ("device.keys", "2"),
+                        ("device.pad#1", "1"),
+                        ("device.pad#1", "1"),
+                        ("device.pad#2", "1"),
+                        ("device.pad#2", "2"),
+                    ],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("activating a controller's row vibrates it: {shaken:?}"),
+                shaken == ["device.pad#1", "device.pad#2"].map(|pad| (true, pad.to_string())),
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("nobody is left without a device: {locked:?}"),
+                locked == [keys_first, vec![], swapped.to_vec(), vec![]],
+            )
+        })
+        .and_then(|()| {
+            expect(
+                &format!("Default gives the devices to nobody: {reset:?}"),
+                reset == [Intent::Setting("reset".into(), devices::NAME.into())],
+            )
+        })
+        .map(|()| "both pages open, their rows, activate, Left, default".into())
     })]
 }
 

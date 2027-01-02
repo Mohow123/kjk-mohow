@@ -1044,7 +1044,7 @@ Running and checking:
   value, and the last value wraps to the first. Left and Right on the
   keyboard and the pad step it back and on while it is the list's cursor
   row. The Feedback page itself is KOTOR 2's and is unchanged. The
-  Interface page's eight rows are all deliberate additions to KOTOR 2:
+  Interface page's rows are all deliberate additions to KOTOR 2:
   - Menu width (`display.menu_width`): Fill the screen, Up to 16:9 or 4:3.
   - Maintain image aspect ratio (`display.image_aspect`).
   - Text size (`display.small_fonts`): KOTOR 2's "Use Small Fonts", which
@@ -1097,6 +1097,25 @@ Running and checking:
 
   The page's Default button puts all seven back to kjk's defaults
   (`settings::page_keys`).
+- The Splitscreen Settings page (`options_splitscreen`) is kjk's own. The
+  last row of the Interface page opens it. It is a list on the Feedback
+  page's layout. Its settings apply to everybody who plays on this computer:
+  - Split (`display.split_side_by_side`): Top and bottom, which is the
+    default, or Left and right. The change shows at once.
+  - Player 1's half (`display.split_swapped`): Top or left, which is the
+    default, or Bottom or right. Player 2 has the other half.
+  - Assign Controllers opens the page of that name (`options_devices`,
+    `screens::devices`). It has one row for the keyboard with the mouse, and
+    one for each controller connected. The row shows which player has the
+    device. Left, Right and the arrows at the row's ends give it to another
+    player. A click on the row, Enter or the pad's A makes that controller
+    vibrate, so that its player can feel which one it is
+    (`Intent::Vibrate`). The box beside a device is ticked while a button on
+    it is held down. No player can be left without a device
+    (`screens::devices`). The settings file keeps each
+    device's player (`device.<name>`). The page's Default button clears
+    them, and the game then gives the devices out by itself
+    (`game::split_input`).
 - The Reticle Settings page (`options_reticle`) is kjk's own. The camera
   page's Reticle Settings button opens it. It is a list on the Feedback
   page's layout, with a Default button that puts back its defaults. Its

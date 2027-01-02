@@ -10,6 +10,7 @@ pub fn probes() -> sim::probe::Checks {
         ("split_line", line()),
         ("split_angle", angle()),
         ("split_menu_of_one", menu_of_one()),
+        ("split_hud_corner", hud_corner()),
     ]
 }
 
@@ -33,6 +34,7 @@ fn menu_of_one() -> Result<String, String> {
     let copy = world.spawn(SplitView(1)).id();
     let screen = world.spawn_empty().id();
     let mut drawn = Drawn {
+        swapped: false,
         main,
         copies: vec![copy],
         screen,
@@ -103,6 +105,14 @@ fn edges(at: Vec4, screen: UVec2) -> [f32; 4] {
 fn parts() -> Result<String, String> {
     let mut wrong = Vec::new();
     let mut seen = Vec::new();
+    // Two players can change places. Three and four keep theirs.
+    let places =
+        |views, swapped| -> Vec<u32> { (0..views).map(|at| part(at, views, swapped)).collect() };
+    if [places(2, false), places(2, true), places(4, true)]
+        != [vec![0, 1], vec![1, 0], vec![0, 1, 2, 3]]
+    {
+        return Err("the players are not in their places".into());
+    }
     for screen in SCREENS {
         for (views, beside) in [(2, false), (2, true), (3, false), (4, false)] {
             let (grid, gap) = (grid(views, beside), gap(screen));
@@ -170,5 +180,25 @@ fn angle() -> Result<String, String> {
             "across: one view {whole:.0}, a half above {above:.0}, a half beside {beside:.0} \
              (unchanged {plain:.0})"
         ),
+    )
+}
+
+/// The fight HUD's own parts are as far from the left edge and the bottom
+/// edge of each part of a 16:9 window as they are in a 4:3 window of one
+/// player.
+fn hud_corner() -> Result<String, String> {
+    let moved = |width: f32, height: f32| {
+        let to = crate::hud::corner_from_middle(Vec2::new(width, height));
+        [to.x.round(), to.y.round()]
+    };
+    // Points of 640 by 480: (1707 by 480), (640 by 720) and (640 by 480).
+    let seen = [
+        moved(1280.0, 360.0),
+        moved(640.0, 720.0),
+        moved(640.0, 480.0),
+    ];
+    check(
+        seen == [[-533.0, 0.0], [0.0, -120.0], [0.0, 0.0]],
+        format!("stacked, beside and 4:3 moved by {seen:?}"),
     )
 }

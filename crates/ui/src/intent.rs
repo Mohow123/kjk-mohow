@@ -389,6 +389,9 @@ pub enum Intent {
     Game(GameAction),
     /// A setting changed: its key and value.
     Setting(String, String),
+    /// Vibrate the controller that has this setting (`vm::DeviceView`), so
+    /// that whoever holds it feels which one it is.
+    Vibrate(String),
     /// The player's answer to "Keep these settings?" after a graphics
     /// change slowed the game down (`screens::keep_settings::KeepSettings`):
     /// true keeps the change, false puts the settings back.
