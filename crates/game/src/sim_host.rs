@@ -1685,7 +1685,10 @@ pub fn install(app: &mut World, setup: SimSetup) -> Result<(), String> {
         if let Some(on) = show_replies {
             world.set_show_replies(on);
         }
-        world.set_one_screen(one_screen(&others));
+        // A replay keeps its recording's, as it has no further players here.
+        if recording.is_none() {
+            world.set_one_screen(one_screen(&others));
+        }
         // Synchronize persisted `[settings.<key>]` options into `SimWorld::mod_settings_mut()`
         // so ABI v7 `read_mod_setting` sees configured Options values immediately.
         let mod_setting_defaults = world.hooks().mod_settings.clone();

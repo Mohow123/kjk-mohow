@@ -2716,9 +2716,10 @@ impl Settings {
 
     /// Player `at` sets `key` to `value`: a personal setting (`personal`)
     /// for that player alone, kept in the file, and any other for everybody
-    /// (`apply`).
+    /// (`apply`). The reset of a page resets that player's own settings on it
+    /// and leaves everybody's as they are.
     pub fn apply_for(&mut self, at: usize, key: &str, value: &str) {
-        if at == 0 || !personal(key) {
+        if at == 0 || !(personal(key) || key == "reset") {
             return self.apply(key, value);
         }
         // The same checks, presets and clearing of a button another action

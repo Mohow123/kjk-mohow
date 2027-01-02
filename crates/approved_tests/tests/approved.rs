@@ -638,7 +638,8 @@ fn input_devices() {
 /// first player's menus and play read sees the others' controllers. With
 /// one controller the second player has it and the keyboard is the first
 /// player's. A player whose controller is unplugged waits for it, and has
-/// it back when it is connected again. Each controller, and the keyboard
+/// it back when it is connected again. A new controller takes the place of a
+/// lost one. Each controller, and the keyboard
 /// with the mouse, can be given to any player, and stays theirs at the next
 /// start. The keyboard stays the first player's while they have no
 /// controller. The key for first or third person changes only the camera of
@@ -649,7 +650,7 @@ fn split_input() {
     #[cfg(not(feature = "rig"))]
     println!("split_input skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split input", &kjk_game::split_input::probes(), 8);
+    probed("split input", &kjk_game::split_input::probes(), 11);
 }
 
 /// The parts of the window that several players on one machine have
@@ -657,7 +658,8 @@ fn split_input() {
 /// views"`). Two halves one above the other or side by side, and three and
 /// four quarters, have the same size, stay on the window and never cover
 /// each other, on five sizes of window. The line between them takes as many
-/// pixels from both sides. The field of view follows the shape of a part.
+/// pixels from both sides. The field of view follows the shape of a part. A
+/// menu that covers one player's view leaves the other's drawing.
 /// Needs `--features rig`; no installs (proposed 2027-01-02 with
 /// splitscreen).
 #[test]
@@ -665,7 +667,7 @@ fn split_views() {
     #[cfg(not(feature = "rig"))]
     println!("split_views skipped: run with --features rig (builds the game's library)");
     #[cfg(feature = "rig")]
-    probed("split views", &kjk_game::split_views::probes(), 3);
+    probed("split views", &kjk_game::split_views::probes(), 4);
 }
 
 /// The draw or holster key (`kjk_game::holster_view::probes`, also `kjk sim

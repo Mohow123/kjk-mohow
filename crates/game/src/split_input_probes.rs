@@ -116,6 +116,9 @@ pub fn probes() -> sim::probe::Checks {
         ("split_devices_given", devices_given()),
         ("split_keyboard_given", keyboard_given()),
         ("split_view_key", view_key()),
+        ("split_pad_replaced", replaced()),
+        ("split_like_pads", like_pads()),
+        ("split_given_another_pad", given_another()),
     ]
 }
 
@@ -263,6 +266,70 @@ fn unplugged() -> Result<String, String> {
             "unplugged {lost:?}, held then {after:?}, the other controller's {stands_in:?}; \
              back {back:?}, {again:?}"
         ),
+    )
+}
+
+/// A new controller takes the place of the second player's lost one. The lost
+/// one is the first player's when it comes back.
+fn replaced() -> Result<String, String> {
+    let mut table = Table::new(1);
+    table.plug();
+    table.cable(0, false);
+    let lost = table.seats(|seats| seats.lost());
+    table.plug();
+    let found = table.seats(|seats| seats.lost());
+    table.cable(0, true);
+    let jumpers = table.jumpers();
+    check(
+        lost == Some(1) && found.is_none() && jumpers == [[true, false], [false, true]],
+        format!("lost {lost:?}, with a new one {found:?}, then they play {jumpers:?}"),
+    )
+}
+
+/// Of two controllers of one kind, each given to a player, one goes. The
+/// other keeps its name and its player.
+fn like_pads() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    for at in 0..2 {
+        let pad = table.plug();
+        let name = table.seats(|seats| {
+            let name = (seats.names.values()).find(|name| name.ends_with(&format!("#{}", pad + 1)));
+            name.cloned()
+        });
+        table.give(name.as_deref(), at);
+    }
+    let both = table.jumpers();
+    table.cable(0, false);
+    let lost = table.seats(|seats| seats.lost());
+    table.button(1, GamepadButton::South, true);
+    let held = table.held(Action::Jump);
+    check(
+        both == [[true, false], [false, true]] && lost.is_none() && held == [false, true],
+        format!("both {both:?}; the first's gone, lost {lost:?}, the other plays {held:?}"),
+    )
+}
+
+/// The second player has a controller that nobody gave them, and is given
+/// another. They have it, and the first player has the one before. Once
+/// they leave, the first player has both.
+fn given_another() -> Result<String, String> {
+    let mut table = Table::new(1).with_settings();
+    table.plug();
+    table.plug();
+    let before = table.jumpers();
+    let other = table.seats(|seats| (seats.pads().iter()).find(|(_, at)| *at == 0).cloned());
+    let (other, _) = other.ok_or("the first player has no controller")?;
+    table.give(Some(&other), 1);
+    let after = table.jumpers();
+    table.seats(|seats| seats.set(&[]));
+    table.app.update();
+    table.app.update();
+    let alone = table.jumpers();
+    check(
+        before == [[false, true], [true, false]]
+            && after == [[true, false], [false, true]]
+            && alone == [[true], [true]],
+        format!("before {before:?}, given the other {after:?}, alone {alone:?}"),
     )
 }
 

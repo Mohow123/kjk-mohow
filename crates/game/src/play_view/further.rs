@@ -147,6 +147,9 @@ impl Eye {
                 $(std::mem::swap(&mut self.$field, &mut view.$field);)+
             };
         }
+        if let Some(seat) = &mut self.seat {
+            std::mem::swap(seat, &mut view.cast.seat);
+        }
         swap!(
             me,
             watched,
@@ -330,7 +333,13 @@ impl View {
     /// follow.
     pub(super) fn further_shots(&self, ms: f64) -> FurtherShots {
         let shots = self.further.iter().map(|eye| {
-            let at = cast::blended(&self.history, eye.watched?, ms)?;
+            // The droid they fly, else the body they watch (`subject`).
+            let droid = (eye.seat).and_then(|seat| cast::remote_in(&self.history, seat, ms));
+            let flies = droid.is_some();
+            let at = match droid {
+                Some(droid) => cast::remote_body(&droid),
+                None => cast::blended(&self.history, eye.watched?, ms)?,
+            };
             if !eye.camera.started && eye.through.is_none() {
                 return None;
             }
@@ -341,7 +350,7 @@ impl View {
                 (soles, eye.fov()),
             );
             let aim = look
-                .filter(|_| eye.watched == eye.me)
+                .filter(|_| !flies && eye.watched == eye.me)
                 .map_or([0; 3], |look| {
                     let player = sim::motion::MotionState {
                         origin: at.origin,

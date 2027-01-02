@@ -13,6 +13,7 @@
 use crate::shader_checks::load_internal_asset;
 use bevy::asset::uuid_handle;
 use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::RenderLayers;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
@@ -167,13 +168,20 @@ fn blur(
     }
     if !found && ratio > 0.0 {
         let material = materials.add(SpeedBlurMaterial { strength });
-        commands.entity(camera).with_child((
-            Mesh3d(meshes.add(Rectangle::new(2.0, 2.0))),
-            MeshMaterial3d(material.clone()),
-            Smear(material),
-            Transform::IDENTITY,
-            Visibility::Inherited,
-            NoFrustumCulling,
-        ));
+        commands.entity(camera).with_children(|camera| {
+            let mut smear = camera.spawn((
+                Mesh3d(meshes.add(Rectangle::new(2.0, 2.0))),
+                MeshMaterial3d(material.clone()),
+                Smear(material),
+                Transform::IDENTITY,
+                Visibility::Inherited,
+                NoFrustumCulling,
+            ));
+            // The other players here do not see the first player's blur.
+            if crate::split_views::players() > 1 {
+                let own = crate::first_person::own_layer(0);
+                smear.insert(RenderLayers::layer(own));
+            }
+        });
     }
 }

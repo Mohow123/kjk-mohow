@@ -1731,10 +1731,17 @@ fn player_settings() -> Result<String, String> {
         .filter(|key| *key != "game.controls_preset" && !known.contains_key(*key))
         .collect();
     let shared = again.value("game.autosave") == Some("false");
+    // The second player's controller page back at its defaults.
+    let mut reset = again.clone();
+    reset.apply_for(1, "reset", "pad");
+    let reset_jumps = [0, 1].map(|at| jump(&reset.of_player(at)));
+    let unset = jump(&Settings::load_from(None));
     let _ = std::fs::remove_dir_all(&folder);
     check(
         copied
             && jumps == [Some(GamepadButton::North), Some(GamepadButton::East)]
+            && reset_jumps == [Some(GamepadButton::North), unset]
+            && unset != Some(GamepadButton::East)
             && used[0] == Some(GamepadButton::RightThumb)
             && used[1] != used[0]
             && inverted == [false, true]

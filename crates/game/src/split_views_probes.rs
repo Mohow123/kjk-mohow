@@ -9,7 +9,72 @@ pub fn probes() -> sim::probe::Checks {
         ("split_parts", parts()),
         ("split_line", line()),
         ("split_angle", angle()),
+        ("split_menu_of_one", menu_of_one()),
     ]
+}
+
+/// A menu of the first player that covers that player's world stops only
+/// that player's view. The second player's view still draws, in its own
+/// place, and has nothing of the first player's HUD. A setting that changes a
+/// value on the scene's camera reaches it.
+fn menu_of_one() -> Result<String, String> {
+    use bevy::camera::SubCameraView;
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    let main = world
+        .spawn((
+            Camera3d::default(),
+            FlyCamera::default(),
+            Msaa::Off,
+            UiComposite::new(Handle::default(), Handle::default()),
+            RtGiEnabled,
+        ))
+        .id();
+    let copy = world.spawn(SplitView(1)).id();
+    let screen = world.spawn_empty().id();
+    let mut drawn = Drawn {
+        main,
+        copies: vec![copy],
+        screen,
+        quads: Vec::new(),
+        images: vec![Handle::default(); 2],
+        places: Vec::new(),
+        size: UVec2::new(1920, 539),
+        grid: UVec2::new(1, 2),
+        target: RenderTarget::default(),
+        components: BTreeSet::new(),
+        missing: Vec::new(),
+    };
+    copy_components(&mut world, &mut drawn, true);
+    let hud = world.get::<UiComposite>(copy).is_some();
+    let probes = world.get::<RtGiEnabled>(copy).is_some();
+    world.entity_mut(main).insert(Msaa::Sample4);
+    copy_components(&mut world, &mut drawn, true);
+    let samples = world.get::<Msaa>(copy).copied();
+    if let Some(mut camera) = world.get_mut::<Camera>(main) {
+        camera.is_active = false;
+        camera.sub_camera_view = Some(SubCameraView::default());
+    }
+    world.insert_resource(Split {
+        views: 2,
+        turn: 0.0,
+        waited: 0,
+        drawn: Some(drawn),
+        refused: false,
+        copying: 0,
+    });
+    world
+        .run_system_once(follow)
+        .map_err(|error| error.to_string())?;
+    let camera = world.get::<Camera>(copy).ok_or("the copy has no camera")?;
+    let (draws, moved) = (camera.is_active, camera.sub_camera_view.is_some());
+    check(
+        !hud && !probes && samples == Some(Msaa::Sample4) && draws && !moved,
+        format!(
+            "the second view has the first's HUD {hud}, works out the light probes {probes}, \
+             samples {samples:?}; under the first's menu it draws {draws} and moved {moved}"
+        ),
+    )
 }
 
 /// The windows the parts are checked on: Full HD, a Steam Deck's, 4:3, one

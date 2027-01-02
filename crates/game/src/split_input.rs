@@ -16,7 +16,9 @@
 //! has (`assign`). With one controller the second player has it, and the
 //! first plays with the keyboard and the mouse. A player keeps a controller
 //! until it is given to somebody else, and has it again when it was
-//! disconnected and comes back. Meanwhile the world waits (`Seats::lost`).
+//! disconnected and comes back. Meanwhile the world waits (`Seats::lost`). A
+//! controller that was never connected before takes the place of a lost one,
+//! and one that the first player already has does not.
 //!
 //! The keyboard and the mouse go to a further player the same way: what
 //! they sent leaves the game's world before Bevy reads it (`hear`). They
@@ -56,7 +58,7 @@ const KEYS: &str = "device.keys";
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Devices {
     keys: usize,
-    /// By the controller's name (`pad_names`).
+    /// By the controller's name (`name_pads`).
     pads: BTreeMap<String, usize>,
 }
 
@@ -105,27 +107,35 @@ impl PartialOrd for Nth {
 /// and its maker's numbers, and which one it is among its like (`#1`, `#2`).
 /// Two controllers of one kind cannot be told apart by more than that
 /// order.
-fn pad_names(pads: &BTreeMap<Nth, GamepadConnection>) -> BTreeMap<Nth, String> {
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    pads.iter()
-        .map(|(pad, connection)| {
-            let kind = match connection {
-                GamepadConnection::Connected {
-                    name,
-                    vendor_id,
-                    product_id,
-                } => format!(
-                    "{name}:{:04x}:{:04x}",
-                    vendor_id.unwrap_or(0),
-                    product_id.unwrap_or(0)
-                ),
-                GamepadConnection::Disconnected => String::new(),
-            };
-            let nth = seen.entry(kind.clone()).or_default();
-            *nth += 1;
-            (*pad, format!("{kind}#{nth}"))
-        })
-        .collect()
+///
+/// A controller keeps the name it has in `names` when another of its kind
+/// goes. The next new one takes the lowest number that none of `pads` has.
+fn name_pads(names: &mut BTreeMap<Nth, String>, pads: &BTreeMap<Nth, GamepadConnection>) {
+    for (pad, connection) in pads {
+        let kind = match connection {
+            GamepadConnection::Connected {
+                name,
+                vendor_id,
+                product_id,
+            } => format!(
+                "{name}:{:04x}:{:04x}",
+                vendor_id.unwrap_or(0),
+                product_id.unwrap_or(0)
+            ),
+            GamepadConnection::Disconnected => String::new(),
+        };
+        let others: Vec<&String> = (names.iter())
+            .filter(|(other, _)| *other != pad && pads.contains_key(other))
+            .map(|(_, name)| name)
+            .collect();
+        let had = names.get(pad);
+        if had.is_some_and(|had| !others.contains(&had)) {
+            continue;
+        }
+        let name = (1..).map(|nth| format!("{kind}#{nth}"));
+        let name = name.into_iter().find(|name| !others.contains(&name));
+        names.extend(name.map(|name| (*pad, name)));
+    }
 }
 
 /// A controller a further player has.
@@ -218,6 +228,10 @@ pub struct Seats {
     keys: usize,
     /// Each controller connected, its name and the player who has it.
     pads: Vec<(String, usize)>,
+    /// The name of every controller seen so far (`name_pads`).
+    names: BTreeMap<Nth, String>,
+    /// Controllers of players who left, for the first player to have back.
+    left: Vec<(Entity, GamepadConnection)>,
     raw: MessageCursor<RawGamepadEvent>,
     connections: MessageCursor<GamepadConnectionEvent>,
 }
@@ -225,8 +239,17 @@ pub struct Seats {
 impl Seats {
     /// As many further players as `plays` has entries, each with a
     /// controller where it is true (the others play a script). A player who
-    /// had one keeps it.
+    /// had one keeps it. The first player has the controllers of those who
+    /// are gone.
     pub fn set(&mut self, plays: &[bool]) {
+        for (at, player) in self.players.iter_mut().enumerate() {
+            if !plays.get(at).is_some_and(|with_pad| *with_pad) {
+                let held = player.take().and_then(|player| player.held);
+                let held = held.filter(|held| held.plugged);
+                self.left
+                    .extend(held.map(|held| (held.pad, held.connection)));
+            }
+        }
         self.players.resize_with(plays.len(), || None);
         for (player, with_pad) in self.players.iter_mut().zip(plays) {
             match with_pad {
@@ -345,6 +368,9 @@ pub(crate) fn route(world: &mut World) {
         return;
     };
     let mut seats = std::mem::take(&mut *seats);
+    for (pad, connection) in seats.left.drain(..) {
+        world.write_message(GamepadConnectionEvent::new(pad, connection));
+    }
     if !seats.players.is_empty() {
         if let Some(settings) = world.get_resource::<Settings>() {
             seats.devices = Devices::of(settings);
@@ -433,9 +459,20 @@ fn assign(seats: &mut Seats, world: &mut World) {
         })
         .collect();
     let held = (seats.players.iter().flatten()).filter_map(|player| player.held.as_ref());
+    let gone: Vec<Nth> = (held.clone())
+        .filter(|held| !held.plugged)
+        .map(|held| Nth(held.pad))
+        .collect();
     // One unplugged keeps its name and its place among its like.
     all.extend(held.map(|held| (Nth(held.pad), held.connection.clone())));
-    let names = pad_names(&all);
+    // The controllers that were never connected before.
+    let new: Vec<Nth> = (all.keys().copied())
+        .filter(|pad| !seats.names.contains_key(pad))
+        .collect();
+    name_pads(&mut seats.names, &all);
+    let names: BTreeMap<Nth, String> = (all.keys())
+        .filter_map(|pad| Some((*pad, seats.names.get(pad)?.clone())))
+        .collect();
     let players = seats.players.len();
     let given: BTreeMap<Nth, usize> = names
         .iter()
@@ -445,14 +482,27 @@ fn assign(seats: &mut Seats, world: &mut World) {
         })
         .collect();
 
-    // A controller given to somebody else is let go first, and so is one
-    // that nobody gave a player who is to have the keyboard. The first
-    // player has it back as if it had just been connected.
+    // A controller given to somebody else is let go first. So is one that
+    // nobody gave its player, when that player is to have the keyboard or
+    // another controller. The first player has it back as if it had just been
+    // connected. A player whose controller is unplugged lets go of it for one
+    // that was never connected before and that nobody was given.
+    let mut stand_ins = (new.into_iter()).filter(|pad| !given.contains_key(pad));
+    let mut stands_in: BTreeMap<usize, Nth> = BTreeMap::new();
     for (at, player) in (1..).zip(&mut seats.players) {
         let Some(player) = player else { continue };
         let Some(held) = &player.held else { continue };
         let given_to = given.get(&Nth(held.pad)).copied();
-        let lets_go = given_to.map_or(seats.devices.keys == at, |to| to != at);
+        let another =
+            (given.iter()).any(|(pad, to)| *to == at && pad.0 != held.pad && !gone.contains(pad));
+        let mut lets_go = given_to.map_or(seats.devices.keys == at || another, |to| to != at);
+        if !held.plugged
+            && !lets_go
+            && let Some(pad) = stand_ins.next()
+        {
+            stands_in.insert(at, pad);
+            lets_go = true;
+        }
         if lets_go {
             let (pad, connection, plugged) = (held.pad, held.connection.clone(), held.plugged);
             player.connect(GamepadConnection::Disconnected);
@@ -469,11 +519,14 @@ fn assign(seats: &mut Seats, world: &mut World) {
         if !wants {
             continue;
         }
-        let own = given.iter().find(|(_, to)| **to == at).map(|(pad, _)| *pad);
+        let own = (given.iter())
+            .find(|(pad, to)| **to == at && !gone.contains(pad))
+            .map(|(pad, _)| *pad)
+            .or_else(|| stands_in.get(&at).copied());
         // Nobody's: the last one connected. None for a player who is to
         // have the keyboard.
         let free = (names.keys().rev().copied())
-            .find(|pad| !given.contains_key(pad) && !seats.has(pad.0))
+            .find(|pad| !given.contains_key(pad) && !gone.contains(pad) && !seats.has(pad.0))
             .filter(|_| seats.devices.keys != at);
         let Some(pad) = own.or(free) else { continue };
         let Some(player) = seats.players[at - 1].as_mut() else {

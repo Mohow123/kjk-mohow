@@ -181,18 +181,28 @@ const UNSEEN: usize = 13;
 /// body, head included, still casts its shadow (a hidden `Visibility` took
 /// the head out of the shadow too).
 fn head_layer(at: usize) -> usize {
+    crate::gui_scene::END_LAYER + 5 + at
+}
+
+/// The render layer that only the camera of player `at` draws, among several
+/// on this machine: an effect over that player's view alone (`speed_blur`).
+pub(crate) fn own_layer(at: usize) -> usize {
     crate::gui_scene::END_LAYER + 1 + at
 }
 
 /// What the scene camera of player `at` draws among `players` on this
-/// machine: the scene, and the heads that only another player's camera
-/// leaves out.
+/// machine: the scene, the effects over that player's view alone, and the
+/// heads that only another player's camera leaves out.
 pub(crate) fn camera_layers(at: usize, players: usize) -> RenderLayers {
+    if players < 2 {
+        return RenderLayers::default();
+    }
     (0..players)
         .filter(|&other| other != at)
         .fold(RenderLayers::default(), |layers, other| {
             layers.with(head_layer(other))
         })
+        .with(own_layer(at))
 }
 
 /// Where a mesh that was on `layers` goes to be kept from player `at`'s eye.
@@ -249,13 +259,30 @@ pub struct NearCutRoot(pub Vec<Entity>);
 #[derive(Component)]
 pub struct NearCutMesh;
 
-/// Whether a mesh is hidden from the eye already and belongs to a split head,
+/// What hid a mesh from an eye already, whether it belongs to a split head,
 /// and the layers it is on.
 type HideableMesh = (
-    Has<UnseenMesh>,
+    Option<&'static UnseenMesh>,
     Has<SplitHeadMesh>,
     Option<&'static RenderLayers>,
 );
+
+/// Keeps `mesh` from player `at`'s eye, also one that was kept from another
+/// player's. `hidden` holds the layers it was on before, if it is hidden.
+fn hide_mesh(
+    commands: &mut Commands,
+    mesh: Entity,
+    (hidden, layers): (Option<&UnseenMesh>, Option<&RenderLayers>),
+    at: usize,
+) {
+    let before = hidden.map_or(layers, |hidden| hidden.0.as_ref());
+    let wanted = hidden_layer(before, at);
+    if hidden.is_none() || layers != Some(&wanted) {
+        commands
+            .entity(mesh)
+            .try_insert((UnseenMesh(before.cloned()), wanted));
+    }
+}
 
 /// Puts the meshes under each `Unseen` part (and `SplitHeadMesh` meshes under
 /// each `HideSplitHead` node) on the layer of a hidden head, a mesh spawned there later too, and
@@ -275,31 +302,23 @@ pub(crate) fn unseen_layers(
     under.clear();
     for (part, &Unseen(at)) in &parts {
         for entity in std::iter::once(part).chain(children.iter_descendants(part)) {
-            let Ok((already, _, layers)) = meshes.get(entity) else {
+            let Ok((hidden, _, layers)) = meshes.get(entity) else {
                 continue;
             };
             under.insert(entity);
-            if !already {
-                commands
-                    .entity(entity)
-                    .try_insert((UnseenMesh(layers.cloned()), hidden_layer(layers, at)));
-            }
+            hide_mesh(&mut commands, entity, (hidden, layers), at);
         }
     }
     for (parent, &HideSplitHead(at)) in &split_parents {
         for entity in children.iter_descendants(parent) {
-            let Ok((already, is_split_head, layers)) = meshes.get(entity) else {
+            let Ok((hidden, is_split_head, layers)) = meshes.get(entity) else {
                 continue;
             };
             if !is_split_head {
                 continue;
             }
             under.insert(entity);
-            if !already {
-                commands
-                    .entity(entity)
-                    .try_insert((UnseenMesh(layers.cloned()), hidden_layer(layers, at)));
-            }
+            hide_mesh(&mut commands, entity, (hidden, layers), at);
         }
     }
     for (entity, unseen) in &marked {
@@ -341,12 +360,18 @@ pub fn probes() -> sim::probe::Checks {
         run(&mut world)?;
         run(&mut world)?;
         let hidden = layers(&world);
+        // Another player looks through the same eyes in its place.
+        world.entity_mut(part).insert(Unseen(1));
+        run(&mut world)?;
+        let taken = layers(&world);
         world.entity_mut(part).remove::<Unseen>();
         run(&mut world)?;
         let shown = layers(&world);
         sim::probe::check(
-            hidden == hidden_on && shown == [None, Some(glow)],
-            format!("hidden: {hidden:?}, shown again: {shown:?}"),
+            hidden == hidden_on
+                && taken == [head_layer(1), UNSEEN].map(|on| Some(RenderLayers::layer(on)))
+                && shown == [None, Some(glow)],
+            format!("hidden: {hidden:?}, from another: {taken:?}, shown again: {shown:?}"),
         )
     };
     // Which of the heads of four players each of their cameras leaves out.

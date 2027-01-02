@@ -96,9 +96,10 @@ const FIRST_LAYER: usize = 16;
 /// below `FIRST_LAYER`, so no other view takes them.
 const MENU_LAYER_K1: usize = 14;
 const MENU_LAYER_K2: usize = 15;
-/// The layers past the last one a view may take. Bevy builds a single layer
-/// only below 64.
-pub(crate) const END_LAYER: usize = 59;
+/// The layers past the last one a view may take. Splitscreen has them
+/// (`split_views`, `first_person::camera_layers`). Bevy builds a single
+/// layer only below 64.
+pub(crate) const END_LAYER: usize = 55;
 /// The layer of the target glow's mask copies (`game_effects::target_glow`).
 /// It lies among the views' layers, and no view takes it: the glow's camera
 /// would draw the view's model into the mask, and the view's camera the

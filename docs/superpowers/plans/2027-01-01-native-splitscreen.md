@@ -105,14 +105,17 @@ About 20 places stop working with a second scene camera, and about as many use t
 
 ### Each further player has a small world of their own
 
-The first player's state stays in the global resources, where the game keeps it today. Each further player has a second, small Bevy `World` (`split_input::Further`). It already reads that player's controller. It also gets that player's `Actions`, seat, aim, target and `Ui`, and runs its own copies of the systems that read a player's input, fill in the HUD and step the menus. What the players share, such as the latest snapshot of the game and the characters in `View`, is lent to that world while its systems run. The menus and the HUD produce lists of things to draw (`DrawList`), and the game's own world draws each player's lists into that player's part of the window.
+The first player's state stays in the global resources, where the game keeps it today. Each further player has a second, small Bevy `World` (`split_input::Further`). It reads that player's controller, and it is where that player's own state is kept between frames: their `Actions`, seat, target, `Ui` and so on.
+
+The systems that fill in the HUD and step the menus run once for each further player, in the game's own world. While they run, that player's state has changed places with the first player's. The characters, the level, the snapshot and the assets are then simply there, and the systems hardly change. Each further player has schedules of their own, with their own copies of the systems, so that the `Local` state and the message readers of one player's systems are not another's. The menus and the HUD produce lists of things to draw (`DrawList`), and the game draws each player's lists into that player's part of the window.
+
+The first version of this plan ran these systems inside each player's small world and lent the shared things to it. A survey of the code on 2027-01-02 showed that many of them look up characters in the game's world or add things to it, so they would all have to be rewritten.
+
+The risk is a piece of state that is missing from the list of what changes places. The second player would then read or change the first player's. A probe checks for each piece of state on the list that the first player's is untouched after the second player's systems ran.
 
 The camera is the one exception. `View` stays in the game's world and keeps a second set of camera state for each further player, which the same camera code moves (`play_view::further`).
 
-Two other ways were considered:
-
-- Turning the player state into components on a player entity. It means changing about 100 files that upstream changes every week, so every merge from upstream would conflict.
-- Running the same systems twice in one world with the resources swapped in between. The game crate has over 160 uses of `Local` system state, which both runs would share, and a message reader would give each message only to the first run. Systems in a world of their own have their own `Local` state and their own readers, so this problem does not exist there.
+Another way was considered, which turns the player state into components on a player entity. It means changing about 100 files that upstream changes every week, so every merge from upstream would conflict.
 
 A game with one player has no second world and behaves as it does now.
 
@@ -247,14 +250,18 @@ Give each further player's world what the first player's systems have, in this o
     | 4 | KOTOR 2's pale gold (`color.tsl.hilight`) | KOTOR 1's yellow (`color.k1.hilight`) |
 
     - Use the colour for the player's number on the HUD and on the portraits, the frame of their portrait, their name over their character, their marker on the map and the minimap, and the partner arrow. Leave the other colours of the menus alone. Yellow already marks the chosen row in KOTOR 1's menus.
-    - Show the player's number ("P2") wherever the colour tells players apart, for people who cannot see the difference. Red is left out, because it marks enemies.
+    - Show the player's number ("P2") on the HUD, on the portraits and beside the partner arrow, for people who cannot see the difference in colour. The minimap shows only the coloured arrows (owner, 2027-01-02). Red is left out, because it marks enemies.
     - Put the table in the tokens file, so that a mod that changes the interface colours changes these too.
 11. Add a partner arrow, which points to another player who is off the screen (owner, 2027-01-02).
     - Use the code of the arrow that points to a target off the screen. `target_view::offscreen_arrow` finds the direction, `screens::hud::offscreen_arrow` draws the arrow, and `arrow_clear_of` keeps it off the HUD. The first of them reads the only scene camera, so it must take the camera of the player whose view it is for. Each arrow needs its own `ArrowState`.
     - Draw the arrow in the other player's colour, with their number and the distance in metres beside it. Both arrows can show at once. Keep them from covering each other, and let the target's arrow have its place first.
     - While the other player is on the screen, show their number in their colour over their character in place of the arrow.
     - Add a "Partner arrow" row to the Reticle Settings page (`screens::options::RETICLES`), on while unset. It is a personal setting, so add its key to `settings::PERSONAL_ALONE`. Show the row only while more than one player is on this machine.
-12. Show the other player's health on each HUD. The party portraits already show the health of every party member and the number of the player who plays them (`MemberView::hp`, `MemberView::played_by`). Check that they can be read in a half, and add the player's colour. Build a separate health bar only if they cannot.
+12. Show the other players on the minimap (owner, 2027-01-02). Today it shows only an arrow for the player whose HUD it is on.
+    - Draw the minimap's own arrow for each other player, in that player's colour and with no number, where their character stands. It turns with the way they face. Another player who is past the edge of the minimap has their arrow at the edge, in their direction. The arrow is left out when the other player is in another area.
+    - Add the players to `MinimapView`, which `map_view::minimap` fills, and draw them in `screens::hud::minimap` under the player's own arrow. Use the same arrows on the full map page, in place of the plain circle of a party member that a player controls.
+    - The minimap's code is the same in online co-op, so its players get the arrows too.
+13. Show the other player's health on each HUD. The party portraits already show the health of every party member and the number of the player who plays them (`MemberView::hp`, `MemberView::played_by`). Check that they can be read in a half, and add the player's colour. Build a separate health bar only if they cannot.
 
 **Done when** one player can fight while the other uses every menu, and both players can have a menu open at once. Computer terminals are checked in Phase 7. Headless screenshots must cover each menu at 1920x540 and 1280x400, the party bar with four to six portraits, and character creation.
 
@@ -371,6 +378,7 @@ The first version that two people can try is the end of Phase 5. It has two play
 - Each controller, and the keyboard with the mouse, can be given to any player from 1 to 4 (owner, 2027-01-02).
 - Six additions (owner, 2027-01-02): a pause when a controller disconnects, a colour for each player, an arrow to a partner off the screen, "Go to partner", the partner's health on the HUD, and one full view when one player is left.
 - The partner arrow reuses the arrow for a target off the screen, and has a row of its own in Reticle Settings (owner, 2027-01-02).
+- The minimap and the map show the minimap's own arrow for each other player, in that player's colour and without a number (owner, 2027-01-02).
 - Player colours are given out by the game, from the colours of KOTOR 1's and KOTOR 2's interfaces (owner, 2027-01-02).
 - Menus leave the world running (owner, 2027-01-01). Only a disconnected controller pauses it.
 - Swoop races and turret sections are split from the first release (owner, 2027-01-01).

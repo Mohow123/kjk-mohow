@@ -482,6 +482,16 @@ fn choose(world: &mut World) {
         },
         other => (other, None),
     };
+    // DLSS and FSR keep one history of the frames before, and the views of
+    // several players would each need their own.
+    let (used, fsr_starting) = match asked {
+        Antialias::Upscale(Upscaler::Dlss | Upscaler::Fsr, scale)
+            if crate::split_views::players() > 1 =>
+        {
+            (own_upscaler(scale), None)
+        }
+        _ => (used, fsr_starting),
+    };
     let now = Temporal {
         asked,
         used,
@@ -521,14 +531,22 @@ pub fn own_upscaler(scale: Scale) -> Antialias {
     }
 }
 
-/// Whether a camera draws onto the world's target: the window's, or the
-/// headless frame's image.
+/// Whether a camera draws onto the world's target: the window's, the
+/// headless frame's image, or the first player's image in splitscreen. That
+/// player's HUD and menus draw to the same one. The cameras of the other
+/// players are copies of the scene's (`split_views`).
 fn on_world_target(
     target: Option<&RenderTarget>,
     capture: Option<&console::CaptureTarget>,
+    split: Option<&crate::split_views::FirstImage>,
 ) -> bool {
     match target {
         None | Some(RenderTarget::Window(_)) => true,
+        Some(RenderTarget::Image(image))
+            if split.is_some_and(|split| split.0 == Some(image.handle.id())) =>
+        {
+            true
+        }
         Some(RenderTarget::Image(image)) => matches!(
             capture,
             Some(console::CaptureTarget::Image(handle)) if handle.id() == image.handle.id()
@@ -549,6 +567,7 @@ fn apply(
     lighting: Option<Res<crate::rolloff::LightingMode>>,
     force_hdr: Option<Res<ForceHdrTarget>>,
     capture: Option<Res<console::CaptureTarget>>,
+    split: Option<Res<crate::split_views::FirstImage>>,
     mut cameras: Query<(
         Entity,
         &mut Msaa,
@@ -638,7 +657,7 @@ fn apply(
         sharpened,
     ) in &mut cameras
     {
-        if !on_world_target(target, capture.as_deref()) {
+        if !on_world_target(target, capture.as_deref(), split.as_deref()) {
             continue;
         }
         if *msaa != used.msaa() {
@@ -880,7 +899,8 @@ fn cut(
             Option<&mut Fsr>,
             Has<DlssOn>,
         ),
-        Without<OverlayCamera>,
+        // The views of the other players here forget on their own cuts too.
+        Or<(Without<OverlayCamera>, With<crate::split_views::SplitView>)>,
     >,
     #[cfg(dlss)] mut dlss: Query<&mut bevy::anti_alias::dlss::Dlss>,
 ) {

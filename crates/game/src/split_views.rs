@@ -41,7 +41,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bevy::asset::uuid_handle;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
-use bevy::camera::{CameraMainTextureUsages, CameraUpdateSystems, Hdr, RenderTarget};
+use bevy::camera::{
+    CameraMainTextureUsages, CameraUpdateSystems, Hdr, ImageRenderTarget, RenderTarget,
+};
 use bevy::ecs::component::ComponentId;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
@@ -54,8 +56,11 @@ use bevy::shader::ShaderRef;
 use bevy::transform::TransformSystems;
 
 use crate::lifecycle_view::OverlayCamera;
+use crate::passes::RtGiEnabled;
 use crate::scene::{FlyCamera, encoded_view};
 use crate::shader_checks::load_internal_asset;
+use crate::ui_composite::UiComposite;
+use crate::video_effect::VideoGrade;
 
 const SHADER: Handle<Shader> = uuid_handle!("5b0c7f0e-6a55-4a0e-9d55-2f6f3c1f9a47");
 
@@ -69,12 +74,23 @@ const LAYER: usize = crate::gui_scene::END_LAYER;
 const TEST_ORDER: isize = 4;
 const SCREEN_ORDER: isize = 14;
 
-/// On a camera that draws the HUD or the menus of the first player. While
-/// the window is split it draws over that player's view, into the same
-/// image. Its picture then has the size of that player's part, and the HUD
-/// and the menus are laid out in it as they are in a window of that size.
+/// On a camera that draws over the first player's view: the HUD, the menus,
+/// a fade or a loading screen. While the window is split it draws into the
+/// same image as that view. Its picture then has the size of that player's
+/// part, and the HUD and the menus are laid out in it as they are in a window
+/// of that size. Once one view fills the window again, it draws to the window.
 #[derive(Component)]
 pub(crate) struct PlayerScreen;
+
+/// The image that the first player's view, HUD and menus draw to while the
+/// window is split.
+#[derive(Resource, Default)]
+pub(crate) struct FirstImage(pub(crate) Option<AssetId<Image>>);
+
+/// How many frames the copies take every component of the scene's camera
+/// after a setting changed. The systems that bring a setting to the camera
+/// do it in the same frame or the next (`temporal`, `scene_camera`).
+const COPIED_FRAMES: u32 = 3;
 
 /// How many frames the world is drawn as usual before the views split, so
 /// that the HUD and the menus have taken the screen as their target.
@@ -112,6 +128,15 @@ const WHOLE_FOV: f32 = 65.0;
 /// Called before the game starts.
 pub fn set_players(players: usize) {
     PLAYERS.store(players.max(1) as u32, Ordering::Relaxed);
+}
+
+/// How many players play on this machine. 1 in the performance test, which
+/// adds views and no players.
+pub(crate) fn players() -> usize {
+    if test().is_some() {
+        return 1;
+    }
+    PLAYERS.load(Ordering::Relaxed) as usize
 }
 
 /// The number of views of the performance test, when it is on.
@@ -242,7 +267,9 @@ impl Plugin for SplitViewsPlugin {
             waited: 0,
             drawn: None,
             refused: false,
+            copying: 0,
         })
+        .init_resource::<FirstImage>()
         // A camera given another target takes its size the same frame
         // (`aim`).
         .add_systems(PostUpdate, split.before(CameraUpdateSystems))
@@ -271,6 +298,9 @@ struct Split {
     drawn: Option<Drawn>,
     /// The run upscales with DLSS or FSR, so the test did not start.
     refused: bool,
+    /// For how many more frames the copies take every component of the
+    /// scene's camera (`COPIED_FRAMES`).
+    copying: u32,
 }
 
 struct Drawn {
@@ -295,7 +325,7 @@ struct Drawn {
 
 /// On each copy of the scene's camera: its view's number, from 1.
 #[derive(Component)]
-struct SplitView(u32);
+pub(crate) struct SplitView(u32);
 
 /// Shows one view's image in its part of the screen.
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -378,12 +408,21 @@ fn split(world: &mut World) {
         {
             join(world, main, &drawn);
         }
+        if world.is_resource_changed::<crate::settings::Settings>()
+            || world.is_resource_changed::<crate::temporal::Temporal>()
+        {
+            split.copying = COPIED_FRAMES;
+        }
+        let all = split.copying > 0;
+        split.copying = split.copying.saturating_sub(1);
         if let Some(drawn) = split.drawn.as_mut() {
             resize(world, drawn, grid);
-            copy_components(world, drawn);
+            copy_components(world, drawn, all);
             if test().is_none() {
-                let image = RenderTarget::Image(drawn.images[0].clone().into());
-                aim_screens(world, &image);
+                let scale = world
+                    .get::<Camera>(drawn.screen)
+                    .and_then(Camera::target_scaling_factor);
+                aim_screens(world, &image_target(&drawn.images[0], scale));
             }
             return;
         }
@@ -400,12 +439,18 @@ fn split(world: &mut World) {
             return;
         }
         if vendor_upscaler(world) {
-            warn!("splitscreen does not run with DLSS or FSR");
-            split.refused = true;
+            // With several players here the game uses its own upscaler in
+            // place of either (`temporal::choose`), from the next frame on.
+            if test().is_some() {
+                warn!("the splitscreen test does not run with DLSS or FSR");
+                split.refused = true;
+            }
             return;
         }
         split.drawn = begin(world, main, split.views, grid);
-        if split.drawn.is_some() {
+        if let Some(drawn) = &split.drawn {
+            let first = drawn.images[0].id();
+            world.insert_resource(FirstImage(Some(first)));
             DRAWN.store(split.views, Ordering::Relaxed);
         }
     });
@@ -439,10 +484,20 @@ fn join(world: &mut World, main: Entity, drawn: &Drawn) {
     DRAWN.store(1, Ordering::Relaxed);
 }
 
+/// A camera's target that is `image`, which has as many pixels to a logical
+/// pixel as the window (`scale`). The pointer's place, which the menus read
+/// in the window's logical pixels, then fits what they draw.
+fn image_target(image: &Handle<Image>, scale: Option<f32>) -> RenderTarget {
+    RenderTarget::Image(ImageRenderTarget {
+        handle: image.clone(),
+        scale_factor: scale.unwrap_or(1.0),
+    })
+}
+
 /// The first player's HUD and menus draw to `target`.
 fn aim_screens(world: &mut World, target: &RenderTarget) {
     let image = |target: &RenderTarget| match target {
-        RenderTarget::Image(image) => Some(image.handle.id()),
+        RenderTarget::Image(image) => Some((image.handle.id(), image.scale_factor.to_bits())),
         _ => None,
     };
     let screens: Vec<Entity> = world
@@ -468,8 +523,8 @@ fn aim(world: &mut World, camera: Entity, target: &RenderTarget) {
 }
 
 /// Whether one view fills the window for every player here: a conversation,
-/// a movie, a script's fade, photo mode or a loading screen has it, or no
-/// game is played.
+/// a movie, a script's fade, photo mode, a swoop race, a turret or a loading
+/// screen has it, or no game is played.
 fn whole(world: &World) -> bool {
     use crate::play_view::further::FurtherSeats;
     let Some(presented) = world.get_resource::<crate::sim_host::PresentedSnapshot>() else {
@@ -489,6 +544,7 @@ fn whole(world: &World) -> bool {
     further.is_none()
         || crate::fade_view::covered(&presented.0) > 0.0
         || photo.is_some_and(|photo| photo.is_on())
+        || now.minigame.is_some()
         || movie.is_some_and(|movie| movie.0)
         || loading.is_some_and(|loading| loading.active)
         || seats.into_iter().any(|seat| now.talk_for(seat).is_some())
@@ -508,7 +564,8 @@ fn vendor_upscaler(world: &World) -> bool {
 /// Makes the images, the copies and the camera that shows them.
 fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Drawn> {
     let camera = world.entity(main);
-    let whole = camera.get::<Camera>()?.physical_target_size()?;
+    let lens = camera.get::<Camera>()?;
+    let (whole, scale) = (lens.physical_target_size()?, lens.target_scaling_factor());
     let gap = gap(whole);
     let size = view_size(whole, grid, gap);
     let target = camera.get::<RenderTarget>()?.clone();
@@ -581,7 +638,7 @@ fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Dra
 
     let copies = (1..views).map(|index| world.spawn(SplitView(index)).id());
     let copies = copies.collect();
-    aim(world, main, &RenderTarget::Image(images[0].clone().into()));
+    aim(world, main, &image_target(&images[0], scale));
     let mut drawn = Drawn {
         main,
         copies,
@@ -595,7 +652,7 @@ fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Dra
         components: BTreeSet::new(),
         missing: Vec::new(),
     };
-    copy_components(world, &mut drawn);
+    copy_components(world, &mut drawn, true);
     info!(
         views,
         width = size.x,
@@ -608,6 +665,7 @@ fn begin(world: &mut World, main: Entity, views: u32, grid: UVec2) -> Option<Dra
 /// The scene's camera is gone, so its copies, the images' camera and the
 /// quads go too.
 fn end(world: &mut World, drawn: &Drawn) {
+    world.insert_resource(FirstImage(None));
     for &entity in drawn
         .copies
         .iter()
@@ -655,8 +713,14 @@ fn resize(world: &mut World, drawn: &mut Drawn, grid: UVec2) {
 
 /// Copies the scene camera's components to its copies, when it gained or
 /// lost one since the last time. The settings and the scene add and remove
-/// passes that way (`scene_camera`, `prepasses`).
-fn copy_components(world: &mut World, drawn: &mut Drawn) {
+/// passes that way (`scene_camera`, `prepasses`). With `all` it copies them
+/// also when only their values may have changed.
+///
+/// The copies do not take what belongs to the first player's view: that
+/// player's HUD and menus (`UiComposite`) and the colours of a Force sight
+/// (`VideoGrade`). The light probes are worked out once, for the scene's
+/// camera (`RtGiEnabled`).
+fn copy_components(world: &mut World, drawn: &mut Drawn, all: bool) {
     let of = |world: &World, entity: Entity| -> BTreeSet<ComponentId> {
         world
             .entity(entity)
@@ -667,7 +731,7 @@ fn copy_components(world: &mut World, drawn: &mut Drawn) {
             .collect()
     };
     let now = of(world, drawn.main);
-    if now == drawn.components {
+    if now == drawn.components && !all {
         return;
     }
     let direct = world.register_component::<NoIndirectDrawing>();
@@ -680,6 +744,9 @@ fn copy_components(world: &mut World, drawn: &mut Drawn) {
         world.register_component::<FlyCamera>(),
         world.register_component::<crate::room_queries::QueryView>(),
         world.register_component::<Children>(),
+        world.register_component::<UiComposite>(),
+        world.register_component::<VideoGrade>(),
+        world.register_component::<RtGiEnabled>(),
     ]
     .into();
     for (&copy, image) in drawn.copies.iter().zip(&drawn.images[1..]) {
@@ -693,7 +760,8 @@ fn copy_components(world: &mut World, drawn: &mut Drawn) {
             });
         world
             .entity_mut(copy)
-            .insert((RenderTarget::Image(image.clone().into()), OverlayCamera));
+            .insert((RenderTarget::Image(image.clone().into()), OverlayCamera))
+            .remove::<(UiComposite, VideoGrade, RtGiEnabled)>();
         // Bevy's own marker cannot be cloned.
         if now.contains(&direct) {
             world.entity_mut(copy).insert(NoIndirectDrawing);
@@ -751,6 +819,12 @@ fn follow(
             order: view.0 as isize,
             ..camera.clone()
         };
+        if test().is_none() {
+            // A menu of the first player rests or moves that player's view
+            // alone (`ui_view::rest_scene`, `ui_view::shift_scene`).
+            copy.is_active = true;
+            copy.sub_camera_view = None;
+        }
         let turned = Quat::from_rotation_y((split.turn * view.0 as f32).to_radians());
         *transform = at.with_rotation(turned * at.rotation);
         *projection = lens.clone();
